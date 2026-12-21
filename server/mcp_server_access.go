@@ -31,25 +31,11 @@ type mcpAccess struct {
 	proxies []netip.Prefix
 }
 
+// parseMCPAccessEntry parses one IP or CIDR entry into a canonical prefix.
 func parseMCPAccessEntry(entry string) (netip.Prefix, error) {
 	assert.That(entry != "", "access entry must not be empty")
 	if strings.Contains(entry, "/") {
-		parsed, err := netip.ParsePrefix(entry)
-		if err != nil {
-			return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
-		}
-		bits := parsed.Bits()
-		if parsed.Addr().Is4In6() {
-			if bits < 96 {
-				return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
-			}
-			bits -= 96
-		}
-		prefix := netip.PrefixFrom(parsed.Addr().Unmap(), bits).Masked()
-		if !prefix.IsValid() {
-			return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
-		}
-		return prefix, nil
+		return parseMCPAccessCIDR(entry)
 	}
 	addr, err := netip.ParseAddr(entry)
 	if err != nil {
@@ -61,6 +47,28 @@ func parseMCPAccessEntry(entry string) (netip.Prefix, error) {
 		return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
 	}
 	assert.That(prefix.IsValid(), "parsed prefix must be valid")
+	return prefix, nil
+}
+
+// parseMCPAccessCIDR parses one CIDR entry and maps an IPv4-in-IPv6 prefix to IPv4.
+func parseMCPAccessCIDR(entry string) (netip.Prefix, error) {
+	assert.That(strings.Contains(entry, "/"), "CIDR entry must contain a slash")
+	parsed, err := netip.ParsePrefix(entry)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
+	}
+	bits := parsed.Bits()
+	if parsed.Addr().Is4In6() {
+		if bits < 96 {
+			return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
+		}
+		bits -= 96
+	}
+	prefix := netip.PrefixFrom(parsed.Addr().Unmap(), bits).Masked()
+	if !prefix.IsValid() {
+		return netip.Prefix{}, fmt.Errorf("%q is not a valid IP or CIDR", entry)
+	}
+	assert.That(prefix.IsValid(), "parsed CIDR prefix must be valid")
 	return prefix, nil
 }
 

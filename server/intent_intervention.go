@@ -12,6 +12,7 @@ import (
 
 const maxWorkerMessageBytes = 64 << 10
 
+// validWorkerMessageRequestID reports if id has 1 to 128 safe characters.
 func validWorkerMessageRequestID(id string) bool {
 	if id == "" || len(id) > 128 {
 		return false
@@ -26,7 +27,9 @@ func validWorkerMessageRequestID(id string) bool {
 	return true
 }
 
-func decodeWorkerMessageRequest(w http.ResponseWriter, r *http.Request) (string, string, int, string) {
+// decodeWorkerMessageRequest reads the message and the request ID of the body.
+// A nonzero status and a message describe a bad request.
+func decodeWorkerMessageRequest(w http.ResponseWriter, r *http.Request) (message, requestID string, status int, errMsg string) {
 	assert.That(w != nil && r != nil, "writer and request must not be nil")
 	var req struct {
 		Message   string `json:"message"`
@@ -39,8 +42,8 @@ func decodeWorkerMessageRequest(w http.ResponseWriter, r *http.Request) (string,
 		}
 		return "", "", http.StatusBadRequest, "bad json: " + decErr.Error()
 	}
-	message := strings.TrimSpace(req.Message)
-	requestID := strings.TrimSpace(req.RequestID)
+	message = strings.TrimSpace(req.Message)
+	requestID = strings.TrimSpace(req.RequestID)
 	if message == "" {
 		return "", "", http.StatusBadRequest, "message must not be empty"
 	}
@@ -54,7 +57,9 @@ func decodeWorkerMessageRequest(w http.ResponseWriter, r *http.Request) (string,
 	return message, requestID, 0, ""
 }
 
-func (s *Server) validateWorkerMessageState(t *Task, iid int64) (int, string) {
+// validateWorkerMessageState checks that the worker of the intent can get a message.
+// A nonzero status and a message tell why it cannot.
+func (s *Server) validateWorkerMessageState(t *Task, iid int64) (status int, errMsg string) {
 	assert.That(s != nil && t != nil && iid > 0, "server, task, and intent id must be valid")
 	if s.engine.IsDeleting(t.ID) {
 		return http.StatusConflict, "task is being deleted; cannot send a message to the Worker"
@@ -117,7 +122,7 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if runErr := s.engine.runDetachedIntent(s.ctx, t, iid, requestID, message, agentMessage); runErr != nil {
+	if runErr := s.startDetachedIntent(t, iid, requestID, message, agentMessage); runErr != nil {
 		if errors.Is(runErr, db.ErrIntentStateConflict) {
 			writeErr(w, http.StatusConflict, runErr.Error())
 		} else {
@@ -132,4 +137,11 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 		"accepted":   true,
 		"request_id": requestID,
 	})
+}
+
+// startDetachedIntent runs the intent on the server context, because the run
+// continues after the HTTP request ends.
+func (s *Server) startDetachedIntent(t *Task, iid int64, requestID, message, agentMessage string) error {
+	assert.That(s != nil && s.engine != nil && s.ctx != nil, "server engine and context must not be nil")
+	return s.engine.runDetachedIntent(s.ctx, t, iid, requestID, message, agentMessage)
 }
