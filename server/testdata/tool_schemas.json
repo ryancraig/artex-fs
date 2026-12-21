@@ -151,6 +151,14 @@
             },
             "summary": {
               "type": "string"
+            },
+            "tier": {
+              "enum": [
+                "recon",
+                "exploit",
+                "verify"
+              ],
+              "type": "string"
             }
           },
           "required": [
@@ -176,6 +184,15 @@
       },
       "summary": {
         "description": "[Single] Describe this exploration direction in one sentence: what to do + why. Stating the direction clearly is enough; it does not depend on asset ids.",
+        "type": "string"
+      },
+      "tier": {
+        "description": "Kind of work (optional): recon finds the attack surface, exploit tests one weakness, verify confirms a finding with a new test.",
+        "enum": [
+          "recon",
+          "exploit",
+          "verify"
+        ],
         "type": "string"
       }
     },
@@ -314,6 +331,15 @@
               "type": "integer"
             },
             "summary": {
+              "type": "string"
+            },
+            "tier": {
+              "description": "Kind of work (optional): recon finds the attack surface, exploit tests one weakness, verify confirms a finding with a new test.",
+              "enum": [
+                "recon",
+                "exploit",
+                "verify"
+              ],
               "type": "string"
             }
           },

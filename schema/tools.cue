@@ -72,7 +72,7 @@ import "strings"
 	}
 }
 
-// #IntentTier is the kind of work of an intent. An operator can run each kind on a different LLM profile.
+// Kind of work of the intent: recon, exploit or verify. An operator can run each kind on a different LLM profile.
 #IntentTier: "recon" | "exploit" | "verify"
 
 #IntentItem: {
@@ -81,7 +81,8 @@ import "strings"
 	asset_ids?: [...#IDRef]
 	parent_ids?: [...#IDRef]
 	priority?: int & >=0 & <=10 | *5
-	tier?:     #IntentTier
+	// Kind of work (optional): recon finds the attack surface, exploit tests one weakness, verify confirms a finding with a new test.
+	tier?: #IntentTier
 }
 
 #AddIntentInput: {
