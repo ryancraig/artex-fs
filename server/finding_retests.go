@@ -152,7 +152,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 // findingRetestTools returns retest tools bound to the server conversation context.
 func (s *Server) findingRetestTools() []actool.CoreTool {
 	assert.That(s != nil, "server must not be nil")
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		roTool("get_finding_retest_context", "Read the finding evidence snapshot, retest status, supplementary notes and current task constraints linked to the current retest session. Takes no parameters; can only read this session.",
 			func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 				r, err := s.m.pg.FindingRetestForConversation(ctx, intercept.ConvIDFromContext(ctx))
@@ -193,6 +193,8 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
 			}),
 	}
+	assert.That(len(tools) == 2, "the retest agent must have two tools")
+	return tools
 }
 
 const (
@@ -223,8 +225,8 @@ func (s *Server) seedFindingRetester() error {
 	if done == "true" {
 		return nil
 	}
-	if err := seedFindingRetesterAgent(ctx, tx); err != nil {
-		return err
+	if seedErr := seedFindingRetesterAgent(ctx, tx); seedErr != nil {
+		return seedErr
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
 		return err

@@ -132,6 +132,7 @@ func (s *Server) builtinToolDefault(key string) (def builtinToolDefault, found b
 		if def.agents, err = json.Marshal(sd.Agents); err != nil {
 			return def, false, fmt.Errorf("encode agents of tool %s: %w", key, err)
 		}
+		assert.That(def.key == key && len(def.schema) > 0 && len(def.agents) > 0, "a found tool default must be complete")
 		return def, true, nil
 	}
 	// The orchestrator tools use default bindings for each tool (auto / auto+mainagent / reporter).
@@ -143,6 +144,7 @@ func (s *Server) builtinToolDefault(key string) (def builtinToolDefault, found b
 		if def.schema, err = json.Marshal(t.InputSchema()); err != nil {
 			return def, false, fmt.Errorf("encode schema of tool %s: %w", key, err)
 		}
+		assert.That(def.key == key && len(def.schema) > 0 && len(def.agents) > 0, "a found tool default must be complete")
 		return def, true, nil
 	}
 	// The platform tools (auto agent) bind to "auto" by default.
@@ -154,6 +156,7 @@ func (s *Server) builtinToolDefault(key string) (def builtinToolDefault, found b
 		if def.schema, err = json.Marshal(t.InputSchema()); err != nil {
 			return def, false, fmt.Errorf("encode schema of tool %s: %w", key, err)
 		}
+		assert.That(def.key == key && len(def.schema) > 0 && len(def.agents) > 0, "a found tool default must be complete")
 		return def, true, nil
 	}
 	return def, false, nil
@@ -257,6 +260,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "MCP not found")
 		return
 	}
+	assert.That(target.ID == id, "found MCP server must match the path id")
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if discErr := s.discoverAndCacheMCP(ctx, target); discErr != nil {

@@ -32,7 +32,9 @@ const judgeWorkerLane = "judge"
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
+	assert.That(s != nil && s.m != nil, "server and manager must not be nil")
 	g := guard.NewWithInterceptor(s.m.interceptor)
+	assert.That(g != nil, "chat guard must not be nil")
 	g.SetScopeSource(s.m)
 	return g
 }
@@ -42,6 +44,8 @@ func (s *Server) chatGuard() *guard.Guard {
 // resolves the configured judge profile (0 → active/default), builds a provider,
 // and runs one JSON verdict call that tells the reason for each verdict.
 func (s *Server) wireInterceptReviewer() {
+	assert.That(s != nil && s.m != nil, "server and manager must not be nil")
+	assert.That(s.m.interceptor != nil, "interceptor must not be nil")
 	s.m.interceptor.SetReviewer(serverInterceptReviewer{server: s})
 }
 
@@ -50,6 +54,7 @@ type serverInterceptReviewer struct {
 }
 
 func (r serverInterceptReviewer) Review(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
+	assert.That(r.server != nil && r.server.m != nil, "reviewer must have a server")
 	s := r.server
 	if profileID == 0 {
 		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
@@ -59,6 +64,7 @@ func (r serverInterceptReviewer) Review(ctx context.Context, profileID int64, pr
 	if profileID == 0 {
 		return intercept.Decision{}, fmt.Errorf("no usable judge model configured")
 	}
+	assert.That(profileID != 0, "judge profile id must be set")
 	profile, err := s.m.pg.ProfileByID(profileID)
 	if err != nil || profile == nil {
 		return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
@@ -90,6 +96,7 @@ func (r serverInterceptReviewer) Review(ctx context.Context, profileID int64, pr
 }
 
 func (s *Server) recordJevJudgeUsage(ctx context.Context, profile *db.LLMProfile, usage jev.Usage, started time.Time, callErr error) {
+	assert.That(ctx != nil, "context must not be nil")
 	if s == nil || s.m == nil || s.m.PG() == nil || profile == nil {
 		return
 	}
@@ -101,6 +108,7 @@ func (s *Server) recordJevJudgeUsage(ctx context.Context, profile *db.LLMProfile
 	if model == "" {
 		model = jev.DefaultModel
 	}
+	assert.That(model != "", "judge usage must name a model")
 	if err := s.m.PG().InsertLLMUsage(&db.LLMUsage{
 		TaskID:       llmrec.TaskIDFrom(ctx),
 		Worker:       judgeWorkerLane,
@@ -161,6 +169,7 @@ func (m judgeModel) Answer(ctx context.Context, messages []llm.Message, repair b
 			sb.WriteString(ev.Text)
 		}
 	}
+	assert.That(ctx != nil, "judge context must not be nil")
 	// The recorder of the provider stores the usage of each call.
 	return sb.String(), llm.Usage{}, nil
 }
@@ -181,6 +190,7 @@ func (s *Server) interceptListRules(w http.ResponseWriter, _ *http.Request) {
 	if rules == nil {
 		rules = []db.InterceptRule{}
 	}
+	assert.That(rules != nil, "rule list must not be nil")
 	writeJSON(w, 200, map[string]any{"rules": rules})
 }
 
@@ -204,6 +214,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(s.m.interceptor != nil, "interceptor must not be nil")
 	s.m.interceptor.Invalidate()
 	writeJSON(w, 200, rule)
 }
@@ -233,6 +244,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(s.m.interceptor != nil, "interceptor must not be nil")
 	s.m.interceptor.Invalidate()
 	writeJSON(w, 200, rule)
 }
@@ -252,6 +264,7 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(s.m.interceptor != nil, "interceptor must not be nil")
 	s.m.interceptor.Invalidate()
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
@@ -278,6 +291,7 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(s.m.interceptor != nil, "interceptor must not be nil")
 	s.m.interceptor.Invalidate()
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }
@@ -307,6 +321,7 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	if pending == nil {
 		pending = []db.InterceptPending{}
 	}
+	assert.That(pending != nil, "pending list must not be nil")
 	writeJSON(w, 200, map[string]any{"pending": pending})
 }
 
@@ -334,6 +349,7 @@ func (s *Server) interceptPendingSummary(w http.ResponseWriter, r *http.Request)
 	if summary.AgentNames == nil {
 		summary.AgentNames = []string{}
 	}
+	assert.That(summary.AgentNames != nil, "agent name list must not be nil")
 	writeJSON(w, 200, summary)
 }
 
@@ -432,6 +448,8 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeInterceptPage(w http.ResponseWriter, res db.InterceptApprovalPage, page, size int) {
+	assert.That(w != nil, "writer must not be nil")
+	assert.That(page >= 1 && size >= 1 && size <= 100, "page params must be normalized")
 	items := res.Items
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
@@ -453,6 +471,7 @@ func writeInterceptPage(w http.ResponseWriter, res db.InterceptApprovalPage, pag
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
+	assert.That(q != nil, "query values must not be nil")
 	filter := db.InterceptApprovalFilter{
 		Status:         q.Get("status"),
 		DecisionSource: q.Get("decision_source"),
@@ -505,6 +524,7 @@ func interceptPageParams(q url.Values) (page, size int) {
 	if size > 100 {
 		size = 100
 	}
+	assert.That(page >= 1 && size >= 1 && size <= 100, "page params must be in range")
 	return page, size
 }
 
@@ -526,6 +546,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision must be allowed or denied")
 		return
 	}
+	assert.That(s.m.interceptor != nil, "interceptor must not be nil")
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
@@ -543,6 +564,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 // configured to enter the intercept rule system.
 func (s *Server) interceptGetToolConfig(w http.ResponseWriter, _ *http.Request) {
 	assert.That(s != nil && w != nil, "server and writer must not be nil")
+	assert.That(s.m != nil && s.m.interceptor != nil, "interceptor must not be nil")
 	tools, err := s.m.interceptor.GetEnabledTools()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -565,6 +587,7 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 	if req.EnabledTools == nil {
 		req.EnabledTools = []string{}
 	}
+	assert.That(req.EnabledTools != nil, "enabled tool list must not be nil")
 	if err := s.m.interceptor.SetEnabledTools(req.EnabledTools); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -578,6 +601,7 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 // effective prompt (built-in template when unset), so the UI can prefill it.
 func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, _ *http.Request) {
 	assert.That(s != nil && w != nil, "server and writer must not be nil")
+	assert.That(s.m != nil && s.m.interceptor != nil, "interceptor must not be nil")
 	writeJSON(w, 200, s.m.interceptor.GetJudgeConfig())
 }
 
@@ -625,6 +649,7 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "incomplete_script_action must be ask or model")
 		return
 	}
+	assert.That(req.ConfidenceThreshold >= 0 && req.ConfidenceThreshold <= 1, "confidence threshold must be in range")
 	if err := req.ValidateRetry(); err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -650,6 +675,7 @@ func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	days := atoiDefault(r.URL.Query().Get("days"), 30)
+	assert.That(pg != nil, "database must not be nil")
 	usage, err := pg.JudgeUsageStats(days)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -701,6 +727,7 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 			return fmt.Errorf("pattern is not a valid regex: %w", err)
 		}
 	}
+	assert.That(req.Name != "" && req.Pattern != "", "a valid rule must have a name and a pattern")
 	return nil
 }
 

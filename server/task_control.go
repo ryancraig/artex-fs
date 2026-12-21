@@ -81,6 +81,7 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 	if lifecycle.QueueMode == "bootstrap" {
 		return "bootstrap"
 	}
+	assert.That(t.Store != nil, "task store must not be nil")
 	if lifecycle.FirstRunAt == 0 {
 		goals, err := t.Store.ListByKind(db.KindGoal, 1)
 		if err == nil && len(goals) == 0 {
@@ -94,6 +95,8 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 // accepts only paused tasks, on purpose. Reruns and finding follow-ups use
 // admitTask directly when they must revive a terminal task.
 func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, error) {
+	assert.That(s != nil, "server must not be nil")
+	assert.That(action != "", "control action must not be empty")
 	return s.applyTaskControlWithCause(t, action, agent.AbortPausedByUser)
 }
 
@@ -120,6 +123,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	default:
 		return out, fmt.Errorf("action must be pause|resume")
 	}
+	assert.That(out.ID == t.ID && out.Status != "", "control result must name the task and a status")
 	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "paused", "resume": "resumed"}[action])
 	return out, nil
 }
@@ -142,6 +146,7 @@ func pauseReasonFor(pauseCause error) string {
 // while it works.
 func (s *Server) pauseTask(t *Task, pauseCause error) (taskControlResult, error) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
+	assert.That(s.m != nil && s.engine != nil, "manager and engine must not be nil")
 	out := taskControlResult{ID: t.ID}
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
@@ -175,6 +180,7 @@ func (s *Server) repauseTask(t *Task, pauseCause error) (taskControlResult, erro
 		pauseCause = agent.AbortPausedByUser
 	}
 	reason := pauseReasonFor(pauseCause)
+	assert.That(reason != "" && reason != "paused_by_schedule", "a repause must have a non-schedule reason")
 	if _, err := s.m.pg.ExecContext(context.Background(), `UPDATE tasks SET schedule_paused=false, pause_reason=$2 WHERE id=$1`, t.ID, reason); err != nil {
 		return out, err
 	}
@@ -190,6 +196,7 @@ func (s *Server) repauseTask(t *Task, pauseCause error) (taskControlResult, erro
 	// barrier of the requested cause again while the code holds concMu. Do not
 	// trust that the current barrier is enough.
 	s.engine.Pause(t.ID, pauseCause)
+	assert.That(pauseCause != nil, "pause cause must be set")
 	out.Paused = true
 	out.Status = "paused"
 	return out, nil
@@ -204,6 +211,7 @@ func (s *Server) pauseActiveTask(t *Task, lifecycle taskLifecycleState, pauseCau
 	if pauseCause == nil {
 		pauseCause = agent.AbortPausedByUser
 	}
+	assert.That(pauseCause != nil, "pause cause must be set")
 	s.engine.Pause(t.ID, pauseCause)
 	reason := pauseReasonFor(pauseCause)
 	if err := s.m.ApplyTaskPauseOriginReason(t.ID, reason, errors.Is(pauseCause, agent.AbortPausedBySchedule)); err != nil {
@@ -287,6 +295,7 @@ func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, er
 		out.Status = s.deriveTaskStatus(t)
 		return out, nil
 	}
+	assert.That(isTerminalStatus(lifecycle.Status), "only a terminal task can reopen")
 	return s.reopenTerminalTask(t, lifecycle)
 }
 
@@ -304,6 +313,7 @@ func (s *Server) resumeLiveTask(t *Task, lifecycle taskLifecycleState, cause err
 		return out, fmt.Errorf("the task is already running; no resume is needed")
 	}
 	mode := s.resumeAdmissionMode(t)
+	assert.That(mode != "", "admission mode must not be empty")
 	queued, err := s.admitTask(t, mode)
 	if err != nil {
 		return out, err
@@ -322,6 +332,7 @@ func (s *Server) reopenTerminalTask(t *Task, lifecycle taskLifecycleState) (task
 	if err != nil {
 		return out, err
 	}
+	assert.That(mode == "resume" || mode == "bootstrap", "reopen mode must be resume or bootstrap")
 	queued, err := s.admitTask(t, mode)
 	if err != nil {
 		return out, err
@@ -408,6 +419,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 	default:
 		return out, fmt.Errorf("action must be pause|resume|cancel")
 	}
+	assert.That(out.ID == iid && out.State != "", "intent control result must name the intent and a state")
 	return out, nil
 }
 
@@ -427,6 +439,7 @@ func controlIntentNode(t *Task, iid int64) (*db.Node, error) {
 	if node.Kind != db.KindIntent {
 		return nil, fmt.Errorf("node is not an intent")
 	}
+	assert.That(node.Kind == db.KindIntent, "control node must be an intent")
 	return node, nil
 }
 
@@ -451,6 +464,7 @@ func (s *Server) cancelControlIntent(ctx context.Context, t *Task, node *db.Node
 	if reason == "" {
 		return out, fmt.Errorf("a delete reason is required")
 	}
+	assert.That(reason != "", "delete reason must not be empty")
 	if node.State == "running" {
 		if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
 			return out, err

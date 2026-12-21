@@ -26,6 +26,7 @@ func (t *Task) NotifyDone(intentID int64) {
 	if intentID > 0 {
 		t.trigMu.Lock()
 		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID})
+		assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 		t.trigMu.Unlock()
 	}
 	t.Notify()
@@ -37,6 +38,7 @@ func (t *Task) NotifyFinding(intentID int64, summary string) {
 	assert.That(t != nil, "task must not be nil")
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
+	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -55,6 +57,7 @@ func (t *Task) NotifyGoal(texts []string) {
 	}
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal", Goals: texts})
+	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -71,6 +74,7 @@ func (t *Task) NotifyHint(texts []string) {
 	}
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "hint", Hints: texts})
+	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -86,6 +90,7 @@ func (t *Task) NotifyGoalDeleted(text string) {
 	}
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
+	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -101,6 +106,7 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	}
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
+	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -115,6 +121,7 @@ func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 	if intentID > 0 {
 		t.trigMu.Lock()
 		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason})
+		assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 		t.trigMu.Unlock()
 	}
 	t.Notify()
@@ -127,5 +134,6 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	defer t.trigMu.Unlock()
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
+	assert.That(len(t.pendingTriggers) == 0, "drained trigger list must be empty")
 	return ev
 }

@@ -44,7 +44,9 @@ const (
 // mcpProtocolVersions gives the protocol revisions that this server can speak, newest first.
 // The server answers all of them in the same way, because it has only the tools capability.
 func mcpProtocolVersions() []string {
-	return []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+	versions := []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+	assert.That(len(versions) > 0, "the server must speak at least one protocol version")
+	return versions
 }
 
 // JSON-RPC error codes.
@@ -66,6 +68,7 @@ type mcpStore interface {
 }
 
 func (s *Server) mcpStore() mcpStore {
+	assert.That(s != nil, "server must not be nil")
 	if s.mcpStoreOverride != nil {
 		return s.mcpStoreOverride
 	}
@@ -95,10 +98,14 @@ type mcpRPCResponse struct {
 }
 
 func writeMCPResult(w http.ResponseWriter, id json.RawMessage, result any) {
+	assert.That(w != nil, "writer must not be nil")
+	assert.That(len(id) > 0, "a result must answer a request id")
 	writeJSON(w, http.StatusOK, mcpRPCResponse{JSONRPC: "2.0", ID: id, Result: result})
 }
 
 func writeMCPError(w http.ResponseWriter, status int, id json.RawMessage, code int, msg string) {
+	assert.That(w != nil, "writer must not be nil")
+	assert.That(code < 0 && msg != "", "a JSON-RPC error must have a negative code and a message")
 	if len(id) == 0 {
 		id = json.RawMessage("null")
 	}
@@ -108,6 +115,7 @@ func writeMCPError(w http.ResponseWriter, status int, id json.RawMessage, code i
 // mcpOriginAllowed rejects cross-origin browser requests (DNS rebind attacks and
 // drive-by pages). Non-browser MCP clients send no Origin header.
 func mcpOriginAllowed(r *http.Request) bool {
+	assert.That(r != nil, "request must not be nil")
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
@@ -122,6 +130,7 @@ func mcpOriginAllowed(r *http.Request) bool {
 // mcpBearerToken reads the access token. It accepts only the Authorization header:
 // with cookies and query strings, a browser or a logged URL can carry the token.
 func mcpBearerToken(r *http.Request) string {
+	assert.That(r != nil, "request must not be nil")
 	h := r.Header.Get("Authorization")
 	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
 		return strings.TrimSpace(h[7:])
@@ -130,6 +139,7 @@ func mcpBearerToken(r *http.Request) string {
 }
 
 func mcpRemoteAddr(r *http.Request) string {
+	assert.That(r != nil, "request must not be nil")
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -288,6 +298,8 @@ func (s *Server) authenticateMCPCaller(ctx context.Context, store mcpStore, r *h
 
 // serveMCPToolList answers tools/list with the tools that the caller may call.
 func (s *Server) serveMCPToolList(ctx context.Context, w http.ResponseWriter, token *db.APIToken, id json.RawMessage) {
+	assert.That(s != nil && ctx != nil && w != nil, "server, context, and writer must not be nil")
+	assert.That(token != nil, "an authenticated caller must have a token")
 	out := make([]map[string]any, 0)
 	for _, tool := range s.mcpTools() {
 		if !token.HasScope(tool.Scope) {
@@ -348,6 +360,8 @@ func (s *Server) authenticateMCP(store mcpStore, r *http.Request) (token *db.API
 }
 
 func (s *Server) serveMCPToolCall(ctx context.Context, w http.ResponseWriter, store mcpStore, token *db.APIToken, req mcpRPCRequest, remote string) {
+	assert.That(s != nil && ctx != nil && w != nil, "server, context, and writer must not be nil")
+	assert.That(store != nil && token != nil, "store and caller token must not be nil")
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -420,6 +434,8 @@ func (s *Server) findMCPTool(name string) *mcpTool {
 // runMCPTool executes one tool with a deadline. The caller gets a tool failure
 // as an isError result, never as a transport error.
 func (s *Server) runMCPTool(ctx context.Context, tool *mcpTool, token *db.APIToken, args json.RawMessage) (result actool.Result) {
+	assert.That(s != nil && tool != nil && token != nil, "server, tool, and token must not be nil")
+	assert.That(len(args) > 0 && args[0] == '{', "tool arguments must be a JSON object")
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
 	defer cancel()
 	defer func() {
@@ -443,6 +459,7 @@ func (s *Server) runMCPTool(ctx context.Context, tool *mcpTool, token *db.APITok
 // of a read tool does not go out. The other tools already made their change, and
 // an error could cause the client to do it again: then only the log shows it.
 func checkMCPResult(tool *mcpTool, result actool.Result) actool.Result {
+	assert.That(tool != nil && tool.Name != "", "tool must have a name")
 	if result.IsError || tool.NoResultContract {
 		return result
 	}
@@ -458,6 +475,7 @@ func checkMCPResult(tool *mcpTool, result actool.Result) actool.Result {
 }
 
 func compactJSON(raw []byte) string {
+	assert.That(raw != nil, "raw JSON must not be nil")
 	var buf bytes.Buffer
 	if err := json.Compact(&buf, raw); err != nil {
 		return string(raw)
@@ -466,6 +484,7 @@ func compactJSON(raw []byte) string {
 }
 
 func truncateRunes(s string, limit int) string {
+	assert.That(limit > 0, "rune limit must be positive")
 	r := []rune(s)
 	if len(r) <= limit {
 		return s
@@ -476,6 +495,7 @@ func truncateRunes(s string, limit int) string {
 // --- admin API (JWT + optional Basic Auth, like every other /api route) ---
 
 func (s *Server) getMCPServerSettings(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -498,11 +518,13 @@ func (s *Server) getMCPServerSettings(w http.ResponseWriter, r *http.Request) {
 	if client, ok := access.clientAddr(r); ok {
 		out["client_ip"] = client.String()
 	}
+	assert.That(out["path"] == mcpEndpointPath, "settings must name the MCP endpoint path")
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, out)
 }
 
 func (s *Server) putMCPServerSettings(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -521,6 +543,7 @@ func (s *Server) putMCPServerSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	assert.That(req.Enabled != nil || req.AllowedIPs != nil || req.TrustedProxies != nil, "a settings request must change a field")
 	if req.Enabled != nil {
 		if err := pg.SetBool(db.SettingMCPServerEnabled, *req.Enabled); err != nil {
 			writeErr(w, 500, "save failed: "+err.Error())
@@ -580,6 +603,7 @@ func (s *Server) listMCPServerTokens(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) createMCPServerToken(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -624,6 +648,7 @@ func (s *Server) createMCPServerToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "create failed: "+err.Error())
 		return
 	}
+	assert.That(token != nil && plaintext != "", "a new token must have a row and a plaintext")
 	log.Printf("[mcp-server] created access token #%d «%s» scopes=%v companies=%v", token.ID, token.Name, token.Scopes, token.CompanyIDs)
 	w.Header().Set("Cache-Control", "no-store")
 	// The response has the plaintext exactly once; the database keeps only its hash.
@@ -631,10 +656,12 @@ func (s *Server) createMCPServerToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) revokeMCPServerToken(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	s.mutateMCPServerToken(w, r, "revoked")
 }
 
 func (s *Server) deleteMCPServerToken(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	s.mutateMCPServerToken(w, r, "deleted")
 }
 
@@ -669,6 +696,7 @@ func (s *Server) mutateMCPServerToken(w http.ResponseWriter, r *http.Request, ve
 }
 
 func (s *Server) listMCPServerAudit(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return

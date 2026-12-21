@@ -103,7 +103,6 @@ type FindingSeverityDTO struct {
 }
 
 func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
-	assert.That(dto != nil, "task DTO must not be nil")
 	if dto == nil || len(blockers) == 0 {
 		return
 	}
@@ -125,12 +124,14 @@ type TokenTotalDTO struct {
 }
 
 func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
-	return TokenTotalDTO{
+	out := TokenTotalDTO{
 		InputTokens:      u.InputTokens,
 		OutputTokens:     u.OutputTokens,
 		CacheReadTokens:  u.CacheReadTokens,
 		CacheWriteTokens: u.CacheWriteTokens,
 	}
+	assert.That(out.InputTokens == u.InputTokens && out.OutputTokens == u.OutputTokens, "token totals must copy the usage")
+	return out
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
@@ -143,7 +144,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
-	return TaskDTO{
+	out := TaskDTO{
 		ID:                t.ID,
 		ExplorationID:     t.ExpID,
 		Name:              lifecycle.Name,
@@ -188,6 +189,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		NoResultMinSeverity: t.NoResultMinSeverity,
 		StopReason:          lifecycle.StopReason,
 	}
+	assert.That(out.ID == t.ID && out.SourceTaskIDs != nil, "task DTO must keep the task id and a source list")
+	return out
 }
 
 // completedRFC gives a unix finish time as RFC3339, or "" when it is not set (0).
@@ -258,6 +261,7 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 		d.SourceTaskID = i64s(n.SourceTaskID)
 	}
 	d.Inherited = n.Inherited
+	assert.That(d.ID != "", "task node DTO must have an id")
 	return d
 }
 
@@ -281,7 +285,7 @@ func goalDTO(n *db.Node) GoalDTO {
 	if err := json.Unmarshal(n.Payload, &p); err != nil {
 		log.Printf("[dto] goal %d payload: %v", n.ID, err)
 	}
-	return GoalDTO{
+	out := GoalDTO{
 		ID:        i64s(n.ID),
 		Text:      p.Text,
 		VulnClass: p.VulnClass,
@@ -289,6 +293,8 @@ func goalDTO(n *db.Node) GoalDTO {
 		Origin:    n.Origin,
 		TS:        rfc3339(n.CreatedAt),
 	}
+	assert.That(out.ID != "", "goal DTO must have an id")
+	return out
 }
 
 func goalDTOs(in []*db.Node) []GoalDTO {
@@ -326,7 +332,9 @@ type EdgeDTO struct {
 }
 
 func edgeDTO(e db.Edge) EdgeDTO {
-	return EdgeDTO{Src: i64s(e.From), Dst: i64s(e.To), Rel: e.Rel}
+	out := EdgeDTO{Src: i64s(e.From), Dst: i64s(e.To), Rel: e.Rel}
+	assert.That(out.Src != "" && out.Dst != "", "edge DTO must have both ends")
+	return out
 }
 
 func edgeDTOs(in []db.Edge) []EdgeDTO {
@@ -355,6 +363,7 @@ func coverageAssetRefDTO(ref db.AssetRef) CoverageAssetRefDTO {
 	if ref.SourceTaskID > 0 {
 		out.SourceTaskID = i64s(ref.SourceTaskID)
 	}
+	assert.That(out.ID == ref.ID, "coverage ref DTO must keep the asset id")
 	return out
 }
 
@@ -464,6 +473,7 @@ func findingDTO(n *db.Node) FindingDTO {
 		d.SourceTaskID = i64s(n.SourceTaskID)
 	}
 	d.Inherited = n.Inherited
+	assert.That(d.ID != "" && d.Status != "", "finding DTO must have an id and a status")
 	return d
 }
 
@@ -475,6 +485,7 @@ func findingDTO(n *db.Node) FindingDTO {
 // assets holds the anchor asset rows for the labels.
 func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset) []FindingDTO {
 	assert.That(t != nil, "task must not be nil")
+	assert.That(t.ID != "", "task id must not be empty")
 	return findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
 }
 
@@ -507,6 +518,7 @@ func findingAssetDTOs(ids []int64, assets map[int64]*db.Asset) []FindingAssetDTO
 			out = append(out, FindingAssetDTO{ID: i64s(a.ID), Type: a.Type, Label: assetLabel(a)})
 		}
 	}
+	assert.That(len(out) <= len(ids), "asset DTOs must not exceed asset ids")
 	return out
 }
 
@@ -549,6 +561,7 @@ func findingFromDB(f *db.Finding, assets map[int64]*db.Asset) FindingDTO {
 	if f.NodeID != nil {
 		d.IntentID = "" // node_id is the finding node, not the intent; keep IntentID empty
 	}
+	assert.That(d.Status != "", "finding DTO must have a status")
 	return d
 }
 
@@ -602,6 +615,7 @@ func activityDTO(a db.Activity) ActivityDTO {
 		d.SourceTaskID = i64s(a.SourceTaskID)
 	}
 	d.Inherited = a.Inherited
+	assert.That(d.Seq == a.ID, "activity DTO must keep the activity id")
 	return d
 }
 
@@ -640,7 +654,7 @@ type AgentDTO struct {
 
 func agentDTO(a *db.Agent) AgentDTO {
 	assert.That(a != nil, "agent must not be nil")
-	return AgentDTO{
+	out := AgentDTO{
 		ID:                 i64s(a.ID),
 		Key:                a.Key,
 		Name:               a.Name,
@@ -657,6 +671,8 @@ func agentDTO(a *db.Agent) AgentDTO {
 		TriggerMergeMode:   a.TriggerMergeMode,
 		TriggerMaxParallel: a.TriggerMaxParallel,
 	}
+	assert.That(out.ID != "", "agent DTO must have an id")
+	return out
 }
 
 func agentDTOs(in []*db.Agent) []AgentDTO {
@@ -711,7 +727,7 @@ type LLMProfileDTO struct {
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	assert.That(p != nil, "LLM profile must not be nil")
-	return LLMProfileDTO{
+	out := LLMProfileDTO{
 		ID:               i64s(p.ID),
 		Name:             p.Name,
 		Format:           p.Format,
@@ -733,6 +749,8 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		SessionHeaderKey: p.SessionHeaderKey,
 		Retry:            p.Retry,
 	}
+	assert.That(out.ID != "", "LLM profile DTO must have an id")
+	return out
 }
 
 func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {

@@ -31,6 +31,7 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		cursor int64
 		err    error
 	)
+	assert.That(t.Store != nil, "task store must not be nil")
 	if intentPtr != nil {
 		items, cursor, err = t.Store.ActivityListWithSources(*intentPtr, since, limit)
 	} else {
@@ -113,6 +114,7 @@ func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (store *db.E
 	}
 	for _, source := range sources {
 		if source.Task.TaskID == node.SourceTaskID {
+			assert.That(source.Store != nil, "source store must not be nil")
 			return source.Store, source.Task.TaskID, nil
 		}
 	}
@@ -148,6 +150,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	before := int64(atoiDefault(q.Get("before"), 0))
 	limit := min(atoiDefault(q.Get("limit"), 200), 500) // cap so one request can't pull an unbounded slice
+	assert.That(filter.Main == (filter.MainSeg != nil), "a main session filter must name its segment")
 	store, sourceTaskID, err := activitySessionStore(t, filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -217,6 +220,7 @@ func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	assert.That(t.Store != nil, "task store must not be nil")
 	stats, err := t.Store.TokenStatsByWorker()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -252,6 +256,7 @@ func (s *Server) tokenDailyStats(w http.ResponseWriter, r *http.Request) {
 	if buckets == nil {
 		buckets = []db.DailyTokenBucket{}
 	}
+	assert.That(buckets != nil, "daily bucket list must not be nil")
 	writeJSON(w, 200, buckets)
 }
 
@@ -264,6 +269,7 @@ func (s *Server) conversationTokens(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
+	assert.That(s.m.pg != nil, "database must not be nil")
 	rows, err := s.m.pg.ConversationTokenSummaries()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -281,6 +287,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	if sink == nil {
 		sink = activeLogSink()
 	}
+	assert.That(sink != nil, "log sink must not be nil")
 	lines, cursor := sink.recent(since, limit)
 	writeJSON(w, 200, map[string]any{"items": lines, "cursor": cursor})
 }
@@ -323,6 +330,7 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 			Text:  r.Text,
 		})
 	}
+	assert.That(len(items) == len(rows), "each log row must give one line")
 	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
 }
 
@@ -342,6 +350,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	if sink == nil {
 		sink = activeLogSink()
 	}
+	assert.That(sink != nil, "log sink must not be nil")
 	sub := sink.subscribe()
 	defer sub.Close()
 	lines, cursor := sink.recent(since, 1000)
@@ -399,6 +408,7 @@ func setSSEHeaders(w http.ResponseWriter) {
 // writeSSE writes one SSE frame and flushes it.
 func writeSSE(w http.ResponseWriter, flusher http.Flusher, frame string) error {
 	assert.That(w != nil && flusher != nil, "writer and flusher must not be nil")
+	assert.That(frame != "", "SSE frame must not be empty")
 	_, err := io.WriteString(w, frame)
 	flusher.Flush()
 	return err
@@ -406,6 +416,7 @@ func writeSSE(w http.ResponseWriter, flusher http.Flusher, frame string) error {
 
 // sendLogLine writes one log line as an SSE data frame.
 func sendLogLine(w http.ResponseWriter, flusher http.Flusher, l LogLine) error {
+	assert.That(w != nil && flusher != nil, "writer and flusher must not be nil")
 	b, err := json.Marshal(l)
 	if err != nil {
 		return fmt.Errorf("encode log line %d: %w", l.Seq, err)
@@ -416,6 +427,7 @@ func sendLogLine(w http.ResponseWriter, flusher http.Flusher, l LogLine) error {
 // sendActivity writes one activity as an SSE frame. The standard SSE id: line makes
 // the browser send it back as Last-Event-ID on an automatic reconnect.
 func sendActivity(w http.ResponseWriter, flusher http.Flusher, a db.Activity) error {
+	assert.That(w != nil && flusher != nil, "writer and flusher must not be nil")
 	b, err := json.Marshal(activityDTO(a))
 	if err != nil {
 		return fmt.Errorf("encode activity %d: %w", a.ID, err)
@@ -482,6 +494,7 @@ func activityStreamCursor(r *http.Request) int64 {
 func replayActivityBacklog(w http.ResponseWriter, flusher http.Flusher, t *Task, intentPtr *int64, since int64) (cursorOut int64, ok bool) {
 	assert.That(t != nil && t.Store != nil, "task and its store must not be nil")
 	const replayBatch = 500
+	start := since
 	full := true
 	for full {
 		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
@@ -500,6 +513,7 @@ func replayActivityBacklog(w http.ResponseWriter, flusher http.Flusher, t *Task,
 		}
 		full = len(items) >= replayBatch
 	}
+	assert.That(since >= start, "the replay cursor must not move back")
 	return since, true
 }
 
@@ -545,6 +559,7 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seq := parseInt64Default(r.PathValue("seq"), 0)
+	assert.That(t.Store != nil, "task store must not be nil")
 	d, err := taskActivityDetail(t, seq)
 	if err != nil {
 		writeErr(w, 500, err.Error())

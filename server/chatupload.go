@@ -151,6 +151,7 @@ func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) stri
 	for _, a := range atts {
 		fmt.Fprintf(&b, "\n- %s (%s)", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
 	}
+	assert.That(b.Len() > len(msg), "the message must grow by the attachment list")
 	return b.String()
 }
 

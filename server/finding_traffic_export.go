@@ -79,6 +79,7 @@ func exportReportName(used map[string]int, f *db.Finding) string {
 	if n := used[base]; n > 0 {
 		name = fmt.Sprintf("%s-%d.md", strings.TrimSuffix(base, ".md"), n+1)
 	}
+	assert.That(name != "", "report name must not be empty")
 	used[base]++
 	return name
 }
@@ -105,6 +106,7 @@ func writeFindingReportEntries(zw *zip.Writer, f *db.Finding, name string, now t
 	if len(screenshots) == 0 {
 		return nil
 	}
+	assert.That(len(screenshots) > 0, "a screenshot manifest needs screenshots")
 	manifestPath := fmt.Sprintf("screenshots/%d/manifest.json", f.ID)
 	mw, err := zw.Create(manifestPath)
 	if err != nil {
@@ -139,6 +141,7 @@ func writeTrafficSideEntries(zw *zip.Writer, store *evidence.Store, prefix strin
 	if err != nil {
 		return err
 	}
+	assert.That(body != nil, "evidence body must not be nil")
 	defer func() {
 		err = errors.Join(err, body.Close())
 	}()
@@ -191,6 +194,7 @@ func checkFindingsEvidenceZip(path string) (err error) {
 	if err != nil {
 		return err
 	}
+	assert.That(archive != nil, "zip archive must not be nil")
 	defer func() {
 		err = errors.Join(err, archive.Close())
 	}()
@@ -213,6 +217,7 @@ func readZipEntryToEnd(entry *zip.File) error {
 	if err != nil {
 		return err
 	}
+	assert.That(r != nil, "zip entry reader must not be nil")
 	// One byte more than the header size lets the reader get to the end and check the CRC.
 	_, readErr := io.CopyN(io.Discard, r, int64(entry.UncompressedSize64)+1)
 	if errors.Is(readErr, io.EOF) {
@@ -227,6 +232,7 @@ func copyZipFile(zw *zip.Writer, archivePath, sourcePath string) (err error) {
 	if err != nil {
 		return err
 	}
+	assert.That(in != nil, "source file must not be nil")
 	defer func() {
 		err = errors.Join(err, in.Close())
 	}()
@@ -287,6 +293,7 @@ func isExportScreenshotExt(ext string) bool {
 var exportScreenshotPath = regexp.MustCompile(`^(?:tasks|sessions)/[^/]+/findings/screenshots/.+$`) // semscope: allow(NASA-P10-06) compiled regexp constant
 
 func resolveExportScreenshot(workspaceDir, raw string) (path string, ok bool) {
+	assert.That(workspaceDir != "", "data directory must not be empty")
 	value := strings.TrimSpace(raw)
 	value = strings.TrimPrefix(value, "workspace://")
 	value = strings.TrimPrefix(value, "file://")
@@ -332,6 +339,7 @@ func resolveExportScreenshot(workspaceDir, raw string) (path string, ok bool) {
 // resolved, it is a regular image file inside a findings/screenshots directory of
 // the data directory. It returns the resolved path.
 func containedExportScreenshot(workspaceDir, candidate string) (resolvedPath string, ok bool) {
+	assert.That(workspaceDir != "" && candidate != "", "data directory and candidate must not be empty")
 	if !isExportScreenshotExt(strings.ToLower(filepath.Ext(candidate))) {
 		return "", false
 	}
@@ -354,12 +362,14 @@ func containedExportScreenshot(workspaceDir, candidate string) (resolvedPath str
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
+	assert.That(filepath.IsAbs(resolved) || !filepath.IsAbs(base), "resolved path must be as absolute as the data directory")
 	return resolved, true
 }
 
 // statExportScreenshot gets the file info of the resolved screenshot path.
 // It uses an os.Root at the data directory, so the lookup cannot go out of that directory.
 func statExportScreenshot(workspaceDir, resolved string) (info os.FileInfo, err error) {
+	assert.That(workspaceDir != "" && resolved != "", "data directory and path must not be empty")
 	base, err := filepath.EvalSymlinks(filepath.Clean(workspaceDir))
 	if err != nil {
 		return nil, err

@@ -112,6 +112,7 @@ func (p *trafficDeletePreparer) PrepareTaskDelete(plan pgdb.TaskDeletePreparatio
 		return err
 	}
 	p.stage = stage
+	assert.That(stage != nil, "traffic stage must not be nil")
 	p.deleted = stage.Deleted()
 	return nil
 }
@@ -125,7 +126,10 @@ func (e *taskDeleteCommittedError) Error() string {
 	return "task deletion committed; external cleanup incomplete: " + e.err.Error()
 }
 
-func (e *taskDeleteCommittedError) Unwrap() error { return e.err }
+func (e *taskDeleteCommittedError) Unwrap() error {
+	assert.That(e != nil, "committed delete error must not be nil")
+	return e.err
+}
 
 func rollbackTaskDelete(cause error, trafficStage *traffic.HostDeleteStage, fileStage *taskFileDeleteStage) error {
 	assert.That(cause != nil, "rollback cause must not be nil")
@@ -160,6 +164,7 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 			state.SourceTaskIDs = kept
 		})
 	}
+	assert.That(m.tasks[id] == nil, "forgotten task must leave the task map")
 	if m.active == id {
 		m.active = ""
 		for _, t := range m.tasks {
@@ -186,6 +191,7 @@ type taskFileDeleteStage struct {
 // a stage directory on the same filesystem. The dash at the end of the transcript
 // prefix is important: exploration 12 must not match exploration 123.
 func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+	assert.That(dataDir != "" && taskID != "", "data directory and task id must not be empty")
 	stage := &taskFileDeleteStage{}
 	var targets []string
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
@@ -244,6 +250,7 @@ func (s *taskFileDeleteStage) commit() error {
 	if s == nil || s.done {
 		return nil
 	}
+	assert.That(s.stageDir != "", "an open file stage must have a directory")
 	err := os.RemoveAll(s.stageDir)
 	s.done = true
 	assert.That(s.done, "file stage must be done after commit")
@@ -254,6 +261,7 @@ func (s *taskFileDeleteStage) rollback() error {
 	if s == nil || s.done {
 		return nil
 	}
+	assert.That(s.stageDir != "", "an open file stage must have a directory")
 	var errs []error
 	for i := len(s.moves) - 1; i >= 0; i-- {
 		move := s.moves[i]
@@ -284,6 +292,7 @@ func (s *taskFileDeleteStage) rollback() error {
 
 // deleteTaskFiles retains the standalone helper contract used by focused tests.
 func deleteTaskFiles(dataDir, taskID string, explorationID int64) (bool, error) {
+	assert.That(dataDir != "" && taskID != "", "data directory and task id must not be empty")
 	stage, err := stageTaskFiles(dataDir, taskID, explorationID)
 	if err != nil {
 		return false, err

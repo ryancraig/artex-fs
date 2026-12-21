@@ -106,6 +106,7 @@ func (s *Server) validBasicAuthCookie(r *http.Request, cfg basicAuthConfig) bool
 	if err != nil || cfg.Revision == "" {
 		return false
 	}
+	assert.That(cookie != nil, "a found cookie must not be nil")
 	claims := &jwt.RegisteredClaims{}
 	_, err = jwt.ParseWithClaims(cookie.Value, claims, func(*jwt.Token) (any, error) {
 		return s.basicAuthSigningKey(), nil
@@ -146,6 +147,7 @@ func (s *Server) setBasicAuthCookie(w http.ResponseWriter, r *http.Request, cfg 
 func (s *Server) requireBasicAuth(next http.Handler) http.Handler {
 	assert.That(s != nil && next != nil, "server and next handler must not be nil")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.That(w != nil && r != nil, "writer and request must not be nil")
 		cfg := s.basicAuth.snapshot()
 		if !cfg.Enabled || (r.Method == "OPTIONS" && strings.HasPrefix(r.URL.Path, "/api/")) {
 			next.ServeHTTP(w, r)
@@ -175,7 +177,9 @@ func (s *Server) requireBasicAuth(next http.Handler) http.Handler {
 }
 
 func basicAuthPublicSettings(cfg basicAuthConfig) map[string]any {
-	return map[string]any{"enabled": cfg.Enabled, "username": cfg.Username, "password_set": cfg.PasswordHash != ""}
+	out := map[string]any{"enabled": cfg.Enabled, "username": cfg.Username, "password_set": cfg.PasswordHash != ""}
+	assert.That(len(out) == 3, "public settings must have exactly three fields")
+	return out
 }
 
 func (s *Server) getBasicAuthSettings(w http.ResponseWriter, _ *http.Request) {

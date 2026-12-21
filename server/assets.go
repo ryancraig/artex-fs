@@ -20,6 +20,8 @@ type companyScopeInputs []db.ScopeInput
 const maxCompanyMutationBodyBytes = 2 << 20
 
 func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, definition string, value any) bool {
+	assert.That(w != nil && r != nil, "writer and request must not be nil")
+	assert.That(definition != "" && value != nil, "contract name and target must be set")
 	if err := decodeBody(w, r, maxCompanyMutationBodyBytes, definition, value); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -33,6 +35,7 @@ func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, defini
 }
 
 func (items *companyScopeInputs) UnmarshalJSON(data []byte) error {
+	assert.That(items != nil, "scope input target must not be nil")
 	var rawItems []json.RawMessage
 	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return err
@@ -50,12 +53,14 @@ func (items *companyScopeInputs) UnmarshalJSON(data []byte) error {
 		}
 		out = append(out, structured)
 	}
+	assert.That(len(out) == len(rawItems), "each raw scope item must give one input")
 	*items = out
 	return nil
 }
 
 // assetStore returns the asset store.
 func (s *Server) assetStore() *db.AssetStore {
+	assert.That(s != nil && s.m != nil, "server and manager must not be nil")
 	if s.m.pg == nil {
 		return nil
 	}
@@ -64,6 +69,7 @@ func (s *Server) assetStore() *db.AssetStore {
 
 // companyStore returns the company store.
 func (s *Server) companyStore() *db.CompanyStore {
+	assert.That(s != nil && s.m != nil, "server and manager must not be nil")
 	if s.m.pg == nil {
 		return nil
 	}
@@ -81,6 +87,7 @@ func (s *Server) listCompanies(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, 503, "database unavailable")
 		return
 	}
+	assert.That(cs != nil, "company store must not be nil")
 	companies, err := cs.ListCompanies()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -122,6 +129,7 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	assert.That(cs != nil, "company store must not be nil")
 	res, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNameConflict) {
@@ -165,6 +173,7 @@ func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid id")
 		return
 	}
+	assert.That(cs != nil, "company store must not be nil")
 	c, err := cs.GetCompany(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -213,6 +222,7 @@ func (s *Server) setCompanyAuth(w http.ResponseWriter, r *http.Request) {
 	if !decodeCompanyMutationRequest(w, r, "#SetAuthRequest", &req) {
 		return
 	}
+	assert.That(cs != nil, "company store must not be nil")
 	items, err := db.NormalizeAuth(req.Auth, db.AuthSourceOperator, true)
 	if err != nil {
 		writeErr(w, 400, err.Error())
@@ -256,6 +266,7 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	assert.That(cs != nil, "company store must not be nil")
 	var added, skipped, invalid int
 	var errs []string
 	var mutationErr error
@@ -328,6 +339,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	assert.That(cs != nil, "company store must not be nil")
 	assetsDeleted, err := s.m.DeleteCompanyWithAssets(id, req.DeleteAssets)
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNotFound) {
@@ -337,6 +349,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(assetsDeleted >= 0, "deleted asset count must not be negative")
 	writeJSON(w, 200, map[string]any{"deleted": 1, "assets_deleted": assetsDeleted})
 }
 
@@ -351,6 +364,7 @@ func (s *Server) reattribute(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, 503, "database unavailable")
 		return
 	}
+	assert.That(cs != nil, "company store must not be nil")
 	if err := cs.RecomputeAttribution(); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -417,6 +431,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 
 // parseInt64Default gives the decimal integer in s, or d when s is not a decimal integer.
 func parseInt64Default(s string, d int64) int64 {
+	assert.That(d >= 0, "default must not be negative")
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return d
@@ -476,6 +491,7 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "database unavailable")
 		return
 	}
+	assert.That(as != nil, "asset store must not be nil")
 	var counts map[string]int
 	var err error
 	if taskID := parseInt64Default(r.URL.Query().Get("task_id"), 0); taskID > 0 {
@@ -512,11 +528,13 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "ids required")
 		return
 	}
+	assert.That(as != nil, "asset store must not be nil")
 	deleted, err := as.DeleteByIDs(req.IDs)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(len(req.IDs) > 0, "delete request must name assets")
 	writeJSON(w, 200, map[string]any{"deleted": deleted})
 }
 
@@ -658,6 +676,7 @@ func upsertInsertServiceAsset(as *db.AssetStore, taskID int64, a *insertAssetIte
 	if err != nil {
 		return 0, err
 	}
+	assert.That(a.Type == "service", "asset must be a service")
 	if a.URL == "" {
 		return as.UpsertOtherService(db.UpsertOtherServiceReq{Domain: a.Domain, IP: a.IP, Port: a.Port, ServiceName: a.ServiceName, Auth: a.Auth, TaskID: taskID})
 	}
@@ -694,6 +713,7 @@ func (s *Server) setAssetAuth(w http.ResponseWriter, r *http.Request) {
 	if !decodeCompanyMutationRequest(w, r, "#SetAuthRequest", &req) {
 		return
 	}
+	assert.That(as != nil, "asset store must not be nil")
 	items, err := db.NormalizeAuth(req.Auth, db.AuthSourceOperator, false)
 	if err != nil {
 		writeErr(w, 400, err.Error())
