@@ -12,6 +12,7 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // serverRuntimeHooks implements agent.RuntimeHooks backed by PG and Server state.
@@ -19,12 +20,12 @@ type serverRuntimeHooks struct {
 	pg             *db.DB
 	skillDir       string
 	defaultWorkDir string
-	hostTools      func() ([]actool.CoreTool, map[string][]string)
+	hostTools      func() ([]actool.CoreTool, map[string][]string) // semscope: allow(NASA-P10-09) the server gives this callback because the hooks cannot import the server state
 	domainReg      map[string]actool.CoreTool
 	credentialWake chan struct{}
 }
 
-func newServerRuntimeHooks(pg *db.DB, skillDir, defaultWorkDir string, hostTools func() ([]actool.CoreTool, map[string][]string), domainReg map[string]actool.CoreTool, credWake chan struct{}) *serverRuntimeHooks {
+func newServerRuntimeHooks(pg *db.DB, skillDir, defaultWorkDir string, hostTools func() ([]actool.CoreTool, map[string][]string), domainReg map[string]actool.CoreTool, credWake chan struct{}) *serverRuntimeHooks { // semscope: allow(NASA-P10-09) the server gives this callback because the hooks cannot import the server state
 	return &serverRuntimeHooks{
 		pg:             pg,
 		skillDir:       skillDir,
@@ -170,23 +171,38 @@ func (s *Server) withRuntimeHooks(ctx context.Context) context.Context {
 
 type managerProxyAddr struct{ m *Manager }
 
-func (a managerProxyAddr) Value() string { return a.m.ProxyAddr() }
+func (a managerProxyAddr) Value() string {
+	assert.That(a.m != nil, "proxy address manager must not be nil")
+	return a.m.ProxyAddr()
+}
 
 type managerNoaEnabled struct{ m *Manager }
 
-func (a managerNoaEnabled) Enabled() bool { return a.m.NoaCompactionEnabled() }
+func (a managerNoaEnabled) Enabled() bool {
+	assert.That(a.m != nil, "compaction manager must not be nil")
+	return a.m.NoaCompactionEnabled()
+}
 
 type taskRuntimeNonStreaming struct{ r *taskLLMRuntime }
 
-func (a taskRuntimeNonStreaming) Enabled() bool { return a.r.nonStreaming() }
+func (a taskRuntimeNonStreaming) Enabled() bool {
+	assert.That(a.r != nil, "task LLM runtime must not be nil")
+	return a.r.nonStreaming()
+}
 
 type taskRuntimeMaxTokens struct{ r *taskLLMRuntime }
 
-func (a taskRuntimeMaxTokens) Value() int { return a.r.maxTokens() }
+func (a taskRuntimeMaxTokens) Value() int {
+	assert.That(a.r != nil, "task LLM runtime must not be nil")
+	return a.r.maxTokens()
+}
 
 type taskRuntimeCompactionWindow struct{ r *taskLLMRuntime }
 
-func (a taskRuntimeCompactionWindow) Value() int { return a.r.CompactionWindow() }
+func (a taskRuntimeCompactionWindow) Value() int {
+	assert.That(a.r != nil, "task LLM runtime must not be nil")
+	return a.r.CompactionWindow()
+}
 
 type constraintInjectResolver struct {
 	s      *Server
@@ -194,6 +210,7 @@ type constraintInjectResolver struct {
 }
 
 func (r constraintInjectResolver) Enabled() bool {
+	assert.That(r.s != nil, "constraint resolver server must not be nil")
 	if r.worker {
 		return r.s.constraintInjectWorker()
 	}
@@ -202,30 +219,47 @@ func (r constraintInjectResolver) Enabled() bool {
 
 type engineWorkController struct{ e *Engine }
 
-func (c engineWorkController) KillWork(intentID int64) error { return c.e.KillWork(intentID) }
+func (c engineWorkController) KillWork(intentID int64) error {
+	assert.That(c.e != nil, "work controller engine must not be nil")
+	return c.e.KillWork(intentID)
+}
 
 func (c engineWorkController) SteerWork(intentID int64, msg string) error {
+	assert.That(c.e != nil, "work controller engine must not be nil")
 	return c.e.SteerWork(intentID, msg)
 }
 
 type taskNotifier struct{ t *Task }
 
-func (n taskNotifier) Notify() { n.t.Notify() }
+func (n taskNotifier) Notify() {
+	assert.That(n.t != nil, "notifier task must not be nil")
+	n.t.Notify()
+}
 
 func (n taskNotifier) NotifyFinding(intentID int64, summary string) {
+	assert.That(n.t != nil, "notifier task must not be nil")
 	n.t.NotifyFinding(intentID, summary)
 }
 
-func (n taskNotifier) NotifyGoals(texts []string) { n.t.NotifyGoal(texts) }
+func (n taskNotifier) NotifyGoals(texts []string) {
+	assert.That(n.t != nil, "notifier task must not be nil")
+	n.t.NotifyGoal(texts)
+}
 
-func (n taskNotifier) NotifyHints(texts []string) { n.t.NotifyHint(texts) }
+func (n taskNotifier) NotifyHints(texts []string) {
+	assert.That(n.t != nil, "notifier task must not be nil")
+	n.t.NotifyHint(texts)
+}
 
 type mainTaskResumer struct {
 	s *Server
 	t *Task
 }
 
-func (r mainTaskResumer) ResumeTask() { r.s.reviveTask(r.t) }
+func (r mainTaskResumer) ResumeTask() {
+	assert.That(r.s != nil && r.t != nil, "resumer server and task must not be nil")
+	r.s.reviveTask(r.t)
+}
 
 type orchestratorTaskResumer struct {
 	s *Server
@@ -233,6 +267,7 @@ type orchestratorTaskResumer struct {
 }
 
 func (r orchestratorTaskResumer) ResumeTask() {
+	assert.That(r.s != nil && r.t != nil, "resumer server and task must not be nil")
 	if err := r.s.agentResumeBlocked(r.t); err != nil {
 		log.Printf("[revive] task %s stays paused: %v", r.t.ID, err)
 		return
@@ -246,6 +281,7 @@ type engineActivityEmitter struct {
 }
 
 func (em engineActivityEmitter) Emit(r db.Activity) {
+	assert.That(em.e != nil && em.t != nil, "emitter engine and task must not be nil")
 	em.e.emitActivity(em.t, r)
 }
 
@@ -255,6 +291,7 @@ type engineProxyAwareEmitter struct {
 }
 
 func (em engineProxyAwareEmitter) Emit(r db.Activity) {
+	assert.That(em.e != nil && em.t != nil, "emitter engine and task must not be nil")
 	if r.Kind == "tool_result" && r.IsError && em.e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
 		em.e.proxyFailure(em.t.ID, errors.New(r.Detail+" "+r.Summary))
 	}
@@ -268,6 +305,7 @@ type mainChatEmitter struct {
 }
 
 func (em mainChatEmitter) Emit(rec db.Activity) {
+	assert.That(em.e != nil && em.t != nil, "emitter engine and task must not be nil")
 	rec.MainSeg = em.seg
 	em.e.emitActivity(em.t, rec)
 }
@@ -278,6 +316,7 @@ type convActivityEmitter struct {
 }
 
 func (em convActivityEmitter) Emit(rec db.Activity) {
+	assert.That(em.pg != nil, "conversation emitter database must not be nil")
 	if _, err := em.pg.AppendConvActivity(em.convID, rec); err != nil {
 		log.Printf("[conv %d] append activity failed: %v", em.convID, err)
 	}
@@ -303,6 +342,7 @@ func (u registrySkillUnlocker) UnlockSkill(skillName string) {
 	if u.reg == nil {
 		return
 	}
+	assert.That(u.unlock != nil, "skill unlock set must not be nil")
 	if s, ok := u.reg.Get(skillName); ok {
 		for _, srv := range s.MCPs {
 			u.unlock.Add(u.serverTools[srv]...)

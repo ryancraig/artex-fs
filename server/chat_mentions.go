@@ -19,6 +19,11 @@ const (
 	chatMentionRegexExpr = `@\[((?i:finding|asset|company|endpoint|ip|app|root_domain|domain|subdomain|service)|漏洞|资产|企业|接口|应用|域名|子域名|服务)#([0-9]+)(?: [^\]\r\n]*)?\]`
 )
 
+var chatMentionRe = regexp.MustCompile(chatMentionRegexExpr) // semscope: allow(NASA-P10-06) compiled regexp constant
+
+// chatMentionKind returns the record kind of a mention name, or "" if the name
+// is not known.
+
 func chatMentionKind(name string) string {
 	switch strings.ToLower(name) {
 	case "finding":
@@ -62,6 +67,7 @@ func chatMentionKind(name string) string {
 	}
 }
 
+// chatMentionLabel returns the display name of a record kind.
 func chatMentionLabel(kind string) string {
 	switch kind {
 	case "finding":
@@ -97,15 +103,12 @@ type chatMentionInputError struct{ message string }
 
 func (e *chatMentionInputError) Error() string { return e.message }
 
+// parseChatMentions returns the distinct record mentions of a chat message.
 func parseChatMentions(message string) ([]chatMentionRef, error) {
-	re, err := regexp.Compile(chatMentionRegexExpr)
-	if err != nil {
-		return nil, err
-	}
-	assert.That(re != nil, "chat mention regexp must not be nil")
+	assert.That(chatMentionRe != nil, "chat mention regexp must not be nil")
 	var refs []chatMentionRef
 	seen := map[string]bool{}
-	for _, m := range re.FindAllStringSubmatch(message, -1) {
+	for _, m := range chatMentionRe.FindAllStringSubmatch(message, -1) {
 		id, parseErr := strconv.ParseInt(m[2], 10, 64)
 		if parseErr != nil || id <= 0 {
 			return nil, &chatMentionInputError{"invalid reference ID; select the record again"}
@@ -125,6 +128,7 @@ func parseChatMentions(message string) ([]chatMentionRef, error) {
 	return refs, nil
 }
 
+// searchChatMentions returns one page of the records that a chat message can name.
 func (s *Server) searchChatMentions(w http.ResponseWriter, r *http.Request) {
 	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	kind, query := r.URL.Query().Get("kind"), strings.TrimSpace(r.URL.Query().Get("q"))
@@ -145,7 +149,6 @@ func (s *Server) searchChatMentions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	assert.That(len(page.Items) >= 0, "mention search page items must be valid")
 	writeJSON(w, 200, page)
 }
 
@@ -167,6 +170,7 @@ func (s *Server) prepareChatMentionMessage(w http.ResponseWriter, message string
 	return msg, true
 }
 
+// composeChatMentionMessage adds a JSON snapshot of each named record to message.
 func composeChatMentionMessage(pg *db.DB, message string) (string, error) {
 	refs, err := parseChatMentions(message)
 	if err != nil || len(refs) == 0 {
@@ -209,6 +213,8 @@ func composeChatMentionMessage(pg *db.DB, message string) (string, error) {
 	return b.String(), nil
 }
 
+// buildFindingMentionTopology returns a small sample of the asset graph of a
+// task, or nil if the graph does not load.
 func buildFindingMentionTopology(pg *db.DB, taskID int64) map[string]any {
 	assert.That(pg != nil && taskID > 0, "database and task id must be valid")
 	graph, err := pg.Assets().BuildCoverageGraph(taskID, 0)
@@ -239,56 +245,79 @@ func buildFindingMentionTopology(pg *db.DB, taskID int64) map[string]any {
 	}
 }
 
+// loadChatMention loads the snapshot of one named record. It returns nil if
+// the record does not exist or has a different kind.
 func loadChatMention(pg *db.DB, ref chatMentionRef) (any, error) {
 	assert.That(pg != nil && ref.ID > 0, "database and reference id must be valid")
 	switch ref.Kind {
 	case "finding":
-		f, err := pg.GetFinding(ref.ID)
-		if err != nil || f == nil {
-			return nil, err
-		}
-		assets, err := pg.Assets().GetByIDs(f.AssetIDs)
-		if err != nil {
-			return nil, err
-		}
-		out := map[string]any{"finding": f, "assets": assets}
-		if f.TaskID != nil && *f.TaskID > 0 {
-			if topo := buildFindingMentionTopology(pg, *f.TaskID); topo != nil {
-				out["asset_topology"] = topo
-			}
-		}
-		return out, nil
+		return loadFindingMention(pg, ref.ID)
 	case "company":
-		c, err := pg.Companies().GetCompany(ref.ID)
-		if err != nil || c == nil {
-			return nil, err
-		}
-		scope, err := pg.Companies().GetScope(c.ID)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"company": c, "scope": scope}, nil
+		return loadCompanyMention(pg, ref.ID)
 	default:
-		assets, err := pg.Assets().GetByIDs([]int64{ref.ID})
-		if err != nil || len(assets) == 0 {
-			return nil, err
-		}
-		a := assets[0]
-		if ref.Kind != "asset" && a.Type != ref.Kind {
-			return nil, nil
-		}
-		out := map[string]any{"asset": a}
-		if a.CompanyID != nil {
-			company, compErr := pg.Companies().GetCompany(*a.CompanyID)
-			if compErr != nil {
-				return nil, compErr
-			}
-			out["company"] = company
-		}
-		return out, nil
+		return loadAssetMention(pg, ref)
 	}
 }
 
+// loadFindingMention loads a finding, its assets, and the asset graph sample of
+// its task.
+func loadFindingMention(pg *db.DB, id int64) (any, error) {
+	assert.That(pg != nil && id > 0, "database and finding id must be valid")
+	f, err := pg.GetFinding(id)
+	if err != nil || f == nil {
+		return nil, err
+	}
+	assets, err := pg.Assets().GetByIDs(f.AssetIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"finding": f, "assets": assets}
+	if f.TaskID != nil && *f.TaskID > 0 {
+		if topo := buildFindingMentionTopology(pg, *f.TaskID); topo != nil {
+			out["asset_topology"] = topo
+		}
+	}
+	return out, nil
+}
+
+// loadCompanyMention loads a company and its scope.
+func loadCompanyMention(pg *db.DB, id int64) (any, error) {
+	assert.That(pg != nil && id > 0, "database and company id must be valid")
+	c, err := pg.Companies().GetCompany(id)
+	if err != nil || c == nil {
+		return nil, err
+	}
+	scope, err := pg.Companies().GetScope(c.ID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"company": c, "scope": scope}, nil
+}
+
+// loadAssetMention loads an asset and its company. It returns nil if the asset
+// type is not the kind of the mention.
+func loadAssetMention(pg *db.DB, ref chatMentionRef) (any, error) {
+	assert.That(pg != nil && ref.ID > 0, "database and reference id must be valid")
+	assets, err := pg.Assets().GetByIDs([]int64{ref.ID})
+	if err != nil || len(assets) == 0 {
+		return nil, err
+	}
+	a := assets[0]
+	if ref.Kind != "asset" && a.Type != ref.Kind {
+		return nil, nil
+	}
+	out := map[string]any{"asset": a}
+	if a.CompanyID != nil {
+		company, compErr := pg.Companies().GetCompany(*a.CompanyID)
+		if compErr != nil {
+			return nil, compErr
+		}
+		out["company"] = company
+	}
+	return out, nil
+}
+
+// truncateChatMentionString cuts a long string field of a snapshot.
 func truncateChatMentionString(v string) string {
 	if utf8.RuneCountInString(v) > 16000 {
 		return string([]rune(v)[:16000]) + "\n[field too long, truncated]"
@@ -296,7 +325,9 @@ func truncateChatMentionString(v string) string {
 	return v
 }
 
-func boundChatMentionChild(item any, stack []any) (any, []any) {
+// boundChatMentionChild cuts one value of a snapshot and adds a list or an
+// object to the stack, so the caller visits its children.
+func boundChatMentionChild(item any, stack []any) (bounded any, next []any) {
 	switch v := item.(type) {
 	case string:
 		return truncateChatMentionString(v), stack
@@ -312,6 +343,7 @@ func boundChatMentionChild(item any, stack []any) (any, []any) {
 	}
 }
 
+// boundChatMentionValue cuts the long strings and lists of a snapshot.
 func boundChatMentionValue(value any) any {
 	root, stack := boundChatMentionChild(value, nil)
 	for len(stack) > 0 {

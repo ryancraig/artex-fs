@@ -134,7 +134,7 @@ func (m *Manager) ScopeFor(ctx context.Context) (*guard.ScopeEnforcer, error) {
 func (m *Manager) CheckProxyTarget(host string, port int) string {
 	assert.That(m != nil, "manager must not be nil")
 	now := time.Now()
-	return m.checkSharedTarget(host, port, func(t *Task) bool { return t.scopeActive(now) })
+	return m.checkSharedTarget(host, port, true, now)
 }
 
 // scopeActive reports if an agent can use the scope of the task now. A retest or
@@ -147,8 +147,10 @@ func (t *Task) scopeActive(now time.Time) bool {
 	return now.Unix()-t.scopeUsedAt.Load() < int64(scopeActiveWindow/time.Second)
 }
 
-func (m *Manager) checkSharedTarget(host string, port int, include func(*Task) bool) string {
-	assert.That(m != nil && include != nil, "manager and task filter must not be nil")
+// checkSharedTarget checks a target against the policy file and the stored task
+// scopes. With activeOnly, it uses only the scopes that are active at now.
+func (m *Manager) checkSharedTarget(host string, port int, activeOnly bool, now time.Time) string {
+	assert.That(m != nil, "manager must not be nil")
 	base, err := m.combinedScope(nil)
 	if err != nil {
 		return "the scope policy file did not load: " + err.Error()
@@ -159,7 +161,7 @@ func (m *Manager) checkSharedTarget(host string, port int, include func(*Task) b
 	}
 	for _, task := range m.List() {
 		scope := task.scope.Load()
-		if scope == nil || scope.policy == nil || !include(task) {
+		if scope == nil || scope.policy == nil || (activeOnly && !task.scopeActive(now)) {
 			continue
 		}
 		combined, cerr := m.combinedScope(scope)
@@ -180,7 +182,7 @@ type operatorTargets struct{ m *Manager }
 // CheckProxyTarget implements traffic.TargetChecker.
 func (o operatorTargets) CheckProxyTarget(host string, port int) string {
 	assert.That(o.m != nil, "manager must not be nil")
-	return o.m.checkSharedTarget(host, port, func(*Task) bool { return true })
+	return o.m.checkSharedTarget(host, port, false, time.Now())
 }
 
 // repeaterCheckScope refuses a Repeater target that is not in a stored scope.
@@ -246,33 +248,60 @@ func (s *Server) mcpCheckScopeOwner(ctx context.Context, token *db.APIToken, raw
 	if len(token.CompanyIDs) == 0 {
 		return ""
 	}
-	if _, err := parseTaskScope(string(raw)); err != nil {
-		return err.Error()
+	policy, reason := mcpScopePolicy(raw)
+	if reason != "" {
+		return reason
 	}
-	var policy guard.ScopePolicy
+	cidrs, reason := s.mcpCheckScopeHosts(token, policy)
+	if reason != "" {
+		return reason
+	}
+	return s.mcpCheckScopeCIDRs(ctx, token, cidrs)
+}
+
+// mcpScopePolicy parses the requested scope. It returns a reason if the scope
+// is not valid or names no host and no CIDR.
+func mcpScopePolicy(raw json.RawMessage) (policy guard.ScopePolicy, reason string) {
+	if _, err := parseTaskScope(string(raw)); err != nil {
+		return policy, err.Error()
+	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &policy); err != nil {
-			return "invalid task scope: " + err.Error()
+			return policy, "invalid task scope: " + err.Error()
 		}
 	}
 	if len(policy.AllowedHosts) == 0 && len(policy.AllowedCIDRs) == 0 {
-		return "this access token is restricted to companies; scope must name an allowed host or CIDR"
+		return policy, "this access token is restricted to companies; scope must name an allowed host or CIDR"
 	}
-	cidrs := append([]string(nil), policy.AllowedCIDRs...)
+	return policy, ""
+}
+
+// mcpCheckScopeHosts checks that a permitted company owns each named host. It
+// returns the CIDRs of the scope, with one more CIDR for each IP host.
+func (s *Server) mcpCheckScopeHosts(token *db.APIToken, policy guard.ScopePolicy) (cidrs []string, reason string) {
+	assert.That(s != nil && s.m != nil && token != nil, "server manager and token must not be nil")
+	cidrs = append([]string(nil), policy.AllowedCIDRs...)
 	for _, host := range policy.AllowedHosts {
 		if addr, err := netip.ParseAddr(host); err == nil {
 			cidrs = append(cidrs, netip.PrefixFrom(addr, addr.BitLen()).String())
 			continue
 		}
-		root, _ := db.RootDomain(strings.TrimPrefix(host, "*."))
+		root, isApex := db.RootDomain(strings.TrimPrefix(host, "*."))
+		assert.That(isApex || root != "", "a host below its root domain must have a root domain")
 		owner, err := s.m.pg.Companies().ResolveCompany(root, "")
 		if err != nil {
-			return "company scope check failed: " + err.Error()
+			return nil, "company scope check failed: " + err.Error()
 		}
 		if owner == nil || !mcpCompanyAllowed(token, *owner) {
-			return fmt.Sprintf("scope host %s is outside the companies allowed for this access token", host)
+			return nil, fmt.Sprintf("scope host %s is outside the companies allowed for this access token", host)
 		}
 	}
+	return cidrs, ""
+}
+
+// mcpCheckScopeCIDRs checks that the permitted companies own each CIDR.
+func (s *Server) mcpCheckScopeCIDRs(ctx context.Context, token *db.APIToken, cidrs []string) string {
+	assert.That(s != nil && s.m != nil && token != nil, "server manager and token must not be nil")
 	for _, cidr := range cidrs {
 		owned, err := s.m.pg.Companies().OwnsPrefix(ctx, cidr, token.CompanyIDs)
 		if err != nil {
@@ -305,6 +334,7 @@ func (s *Server) inheritedScope(parentRef string, sourceIDs []int64) string {
 
 // getTaskScope writes the scope of a task.
 func (s *Server) getTaskScope(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	task, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
@@ -315,6 +345,7 @@ func (s *Server) getTaskScope(w http.ResponseWriter, r *http.Request) {
 
 // setTaskScope replaces the scope of a task. The next tool call uses it.
 func (s *Server) setTaskScope(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	task, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
@@ -331,8 +362,8 @@ func (s *Server) setTaskScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.requireTaskScope(scope); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	if scopeErr := s.requireTaskScope(scope); scopeErr != nil {
+		writeErr(w, http.StatusBadRequest, scopeErr.Error())
 		return
 	}
 	id, err := strconv.ParseInt(task.ID, 10, 64)
@@ -340,8 +371,8 @@ func (s *Server) setTaskScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := s.m.pg.SetTaskScopePolicy(r.Context(), id, scope.raw); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if storeErr := s.m.pg.SetTaskScopePolicy(r.Context(), id, scope.raw); storeErr != nil {
+		writeErr(w, http.StatusInternalServerError, storeErr.Error())
 		return
 	}
 	task.scope.Store(scope)
@@ -349,6 +380,7 @@ func (s *Server) setTaskScope(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"task_id": task.ID, "scope": taskScopeJSON(task)})
 }
 
+// taskScopeJSON returns the stored scope of the task, or nil if it has none.
 func taskScopeJSON(task *Task) json.RawMessage {
 	assert.That(task != nil, "task must not be nil")
 	if scope := task.scope.Load(); scope != nil && scope.raw != "" {

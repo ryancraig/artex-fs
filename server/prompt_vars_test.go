@@ -37,7 +37,7 @@ func TestWithGlobalVarsDedupesCollidingNames(t *testing.T) {
 		t.Fatalf("stored var shadowed the global instead of the other way around: %+v", now)
 	}
 	// Every global is present exactly once.
-	for _, g := range globalPromptVars {
+	for _, g := range globalPromptVars() {
 		if counts[g.Name] != 1 {
 			t.Fatalf("global %q present %d times, want 1", g.Name, counts[g.Name])
 		}
@@ -49,8 +49,8 @@ func TestWithGlobalVarsKeepsDistinctVars(t *testing.T) {
 	t.Parallel()
 	stored := []db.PromptVar{{Name: "Goal", Source: "exploration"}}
 	out := withGlobalVars(stored)
-	if len(out) != len(stored)+len(globalPromptVars) {
-		t.Fatalf("len=%d, want %d: %+v", len(out), len(stored)+len(globalPromptVars), out)
+	if len(out) != len(stored)+len(globalPromptVars()) {
+		t.Fatalf("len=%d, want %d: %+v", len(out), len(stored)+len(globalPromptVars()), out)
 	}
 	if out[0].Name != "Goal" {
 		t.Fatalf("stored var order not preserved: %+v", out)

@@ -9,6 +9,7 @@ import (
 	pgdb "github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/guard"
 	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).
@@ -23,6 +24,7 @@ func unixOrZero(t *time.Time) int64 {
 	return t.Unix()
 }
 
+// unixNanoOrZero returns t's unix nanoseconds, or 0 when the time is nil.
 func unixNanoOrZero(t *time.Time) int64 {
 	if t == nil {
 		return 0
@@ -30,7 +32,9 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
+// taskFromPG makes the live task handle of a stored task.
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+	assert.That(pt != nil, "stored task must not be nil")
 	t := &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -61,12 +65,14 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		return t
 	}
 	t.scope.Store(scope)
+	assert.That(t.ID != "", "task id must not be empty")
 	return t
 }
 
-// UpdateTaskMetadata changes task metadata, asset visibility, and worker policy
-// without interrupting any planner, main-agent, or worker call.
+// UpdateTaskMetadata changes task metadata, asset visibility, and worker policy.
+// It does not stop a planner, main-agent, or worker call.
 func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	id, err := strconv.ParseInt(taskID, 10, 64)
@@ -96,6 +102,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 // CreateTask creates a task + its exploration and makes it active.
 // timeoutSeconds is the task-level wall-clock budget (0 = no time limit).
 func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, timeoutSeconds, planHeartbeatSeconds int) (*Task, error) {
+	assert.That(m != nil, "manager must not be nil")
 	var ids []int64
 	if llmProfileID != nil {
 		ids = []int64{*llmProfileID}
@@ -105,7 +112,10 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 	})
 }
 
+// CreateTaskWithOptions creates a task and its exploration with the given
+// options, and makes it the active task.
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()
@@ -120,12 +130,15 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	m.tasks[t.ID] = t
 	m.active = t.ID
 	m.mu.Unlock()
+	assert.That(t.ID != "", "created task id must not be empty")
 	return t, nil
 }
 
-// RenameTaskCategory persists a category name and refreshes every live task DTO
-// that references it. taskStateMu keeps this ordered with task reassignment.
+// RenameTaskCategory saves a category name and updates each live task DTO
+// that uses it. taskStateMu keeps this in order with a move of tasks to other
+// categories.
 func (m *Manager) RenameTaskCategory(id int64, name string) (*pgdb.TaskCategory, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	category, err := m.pg.RenameTaskCategory(id, name)
@@ -146,6 +159,7 @@ func (m *Manager) RenameTaskCategory(id int64, name string) (*pgdb.TaskCategory,
 
 // DeleteTaskCategory moves all affected live tasks to the uncategorized bucket.
 func (m *Manager) DeleteTaskCategory(id int64) (bool, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	deleted, err := m.pg.DeleteTaskCategory(id)
@@ -165,8 +179,9 @@ func (m *Manager) DeleteTaskCategory(id int64) (bool, error) {
 	return true, nil
 }
 
-// SetTaskCategory updates one live task without interrupting its runtime.
+// SetTaskCategory updates one live task. It does not stop the runtime of the task.
 func (m *Manager) SetTaskCategory(taskID string, categoryID *int64) (*pgdb.TaskCategory, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	id, err := strconv.ParseInt(taskID, 10, 64)
@@ -197,6 +212,7 @@ func (m *Manager) SetTaskCategory(taskID string, categoryID *int64) (*pgdb.TaskC
 // single-task update cannot interleave and leave a live DTO stale. The returned
 // set holds the ids that were actually moved; callers report the rest as gone.
 func (m *Manager) SetTasksCategory(taskIDs []string, categoryID *int64) (map[string]bool, *pgdb.TaskCategory, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	numeric := make([]int64, 0, len(taskIDs))
@@ -232,14 +248,16 @@ func (m *Manager) SetTasksCategory(taskIDs []string, categoryID *int64) (map[str
 			state.CategoryName = categoryName
 		})
 	}
+	assert.That(len(updated) <= len(updatedIDs), "updated set must not hold more ids than the database moved")
 	return updated, category, nil
 }
 
-// DeleteCompanyWithAssets keeps the database cascade and live task handles in
-// one manager-level critical section. This closes the gap where a task could
-// commit its company scope immediately before registration and miss the
-// post-delete in-memory sweep.
+// DeleteCompanyWithAssets keeps the database cascade and the live task handles
+// in one critical section of the manager. Without it, a task can commit its
+// company scope before it joins the manager. Then the memory sweep after the
+// delete does not see that task.
 func (m *Manager) DeleteCompanyWithAssets(id int64, deleteAssets bool) (int64, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.companyMu.Lock()
 	defer m.companyMu.Unlock()
 	assetsDeleted, err := m.pg.Companies().DeleteCompanyWithAssets(id, deleteAssets)
@@ -266,12 +284,13 @@ func (m *Manager) DeleteCompanyWithAssets(id int64, deleteAssets bool) (int64, e
 // committed state onto the live task handle. Terminal tasks are editable too —
 // their main-agent conversation keeps running on the chain after the task finishes.
 func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activeProfileID int64) (int64, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return 0, err
 	}
-	if err := m.pg.ReplaceTaskLLMProfiles(n, profileIDs, activeProfileID); err != nil {
-		return 0, err
+	if replaceErr := m.pg.ReplaceTaskLLMProfiles(n, profileIDs, activeProfileID); replaceErr != nil {
+		return 0, replaceErr
 	}
 	pt, err := m.pg.GetTask(n)
 	if err != nil || pt == nil {
@@ -282,11 +301,11 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 		task.setLLMState(pt.LLMProfileID, pt.ActiveLLMProfileID, pt.LLMProfileIDs, pt.LLMChainRevision, pt.LLMFailoverState, pt.LLMFailoverReason)
 	}
 	m.mu.Unlock()
-	// A terminal task does not reopen quota-blocked intents: the task has no workers running any
-	// more, so reopening would only move them from blocked to open -- where nobody executes them and
-	// they no longer satisfy the "re-run intent" eligibility, leaving them in a dead state. To keep
-	// a terminal task going, use re-run intent / add goal; that path admits the task back to the
-	// running state.
+	// A terminal task does not open its quota-blocked intents again. No worker
+	// of the task runs now. So this step only moves the intents from blocked to
+	// open, where no worker runs them. Then they cannot use "re-run intent" and
+	// stay dead. To continue a terminal task, use "re-run intent" or "add goal".
+	// That path puts the task back in the running state.
 	if pgdb.IsTerminal(pt.Status) {
 		return 0, nil
 	}
@@ -302,6 +321,7 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 
 // LoadExisting rebuilds in-memory task handles from the PG task registry.
 func (m *Manager) LoadExisting() []*Task {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	pts, err := m.pg.ListTasks()
 	if err != nil {
 		log.Printf("[manager] reload: %v", err)
@@ -337,7 +357,9 @@ func (m *Manager) LoadExisting() []*Task {
 	return loaded
 }
 
+// Task returns the live task with the id, and reports if it exists.
 func (m *Manager) Task(id string) (*Task, bool) {
+	assert.That(m != nil, "manager must not be nil")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	t, ok := m.tasks[id]
@@ -346,6 +368,7 @@ func (m *Manager) Task(id string) (*Task, bool) {
 
 // ActiveTask returns the currently active task (or nil).
 func (m *Manager) ActiveTask() *Task {
+	assert.That(m != nil, "manager must not be nil")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.active == "" {
@@ -356,6 +379,7 @@ func (m *Manager) ActiveTask() *Task {
 
 // SetActive switches the active task. Returns false if the id is unknown.
 func (m *Manager) SetActive(id string) bool {
+	assert.That(m != nil, "manager must not be nil")
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.tasks[id]; !ok {
@@ -365,24 +389,31 @@ func (m *Manager) SetActive(id string) bool {
 	return true
 }
 
+// ResolveTask returns the task with the id, or the active task for "" or
+// "active". It returns nil if no task matches.
 func (m *Manager) ResolveTask(id string) *Task {
 	if id == "" || id == "active" {
 		return m.ActiveTask()
 	}
-	t, _ := m.Task(id)
-	return t
+	if t, ok := m.Task(id); ok {
+		return t
+	}
+	return nil
 }
 
+// List returns all live tasks: the pinned tasks first, then the other tasks.
 func (m *Manager) List() []*Task {
+	assert.That(m != nil, "manager must not be nil")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
 		out = append(out, t)
 	}
-	// Pinned tasks come first, ordered by pin time descending within the group; ordinary tasks are
-	// ordered by id descending. m.tasks is a map, so it must be re-sorted on every poll, and the id
-	// provides a stable, unique fallback order for tasks created at the same instant.
+	// Pinned tasks come first, from the newest pin time to the oldest. The
+	// other tasks follow, from the highest id to the lowest. m.tasks is a map,
+	// so each poll must sort it again. The id gives a stable and unique order
+	// for tasks that the manager created at the same time.
 	sort.Slice(out, func(i, j int) bool {
 		iState := out[i].lifecycleSnapshot()
 		jState := out[j].lifecycleSnapshot()
@@ -392,9 +423,18 @@ func (m *Manager) List() []*Task {
 		if iState.PinnedAt != jState.PinnedAt {
 			return iState.PinnedAt > jState.PinnedAt
 		}
-		ai, _ := strconv.ParseInt(out[i].ID, 10, 64)
-		aj, _ := strconv.ParseInt(out[j].ID, 10, 64)
-		return ai > aj
+		return taskIDOrder(out[i].ID) > taskIDOrder(out[j].ID)
 	})
+	assert.That(len(out) == len(m.tasks), "list must hold each live task")
 	return out
+}
+
+// taskIDOrder returns the number of a task id for the sort order. An id that
+// is not a number sorts as 0.
+func taskIDOrder(id string) int64 {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }

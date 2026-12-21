@@ -10,7 +10,9 @@ import (
 	"github.com/infrashift/lantern/internal/assert"
 )
 
-func (s *Server) validateFindingReportPreconditions(id int64) (*db.Finding, int, string) {
+// validateFindingReportPreconditions loads the finding and checks that the
+// reporter can run. A nonzero status and a message tell why it cannot.
+func (s *Server) validateFindingReportPreconditions(id int64) (f *db.Finding, status int, errMsg string) {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	f, err := s.m.pg.GetFinding(id)
 	if err != nil {
@@ -91,6 +93,7 @@ func (s *Server) generateFindingReport(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// manualFindingReportMessage writes the reporter prompt for a saved finding.
 func manualFindingReportMessage(f *db.Finding, taskID int64) string {
 	assert.That(f != nil && f.NodeID != nil, "finding and node id must not be nil")
 	var b strings.Builder

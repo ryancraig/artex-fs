@@ -4,9 +4,19 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
+// File modes for the files and folders that the skill file API writes.
+const (
+	skillSubdirMode = 0o750
+	skillFileMode   = 0o600
+)
+
+// fsListFiles returns the relative paths of the files in one skill.
 func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -28,7 +38,9 @@ func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"files": files})
 }
 
+// fsReadFile returns the content of one file of a skill.
 func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -39,7 +51,7 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
+	data, err := os.ReadFile(filepath.Clean(filepath.Join(s.skillDir, name, file)))
 	if os.IsNotExist(err) {
 		writeErr(w, 404, "file not found")
 		return
@@ -51,7 +63,9 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"content": string(data), "file": file})
 }
 
+// fsWriteFile writes the content of one file of a skill.
 func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -76,18 +90,20 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 	fullPath := filepath.Join(skillPath, file)
 	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(fullPath), skillSubdirMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.WriteFile(fullPath, []byte(body.Content), 0o644); err != nil {
+	if err := os.WriteFile(fullPath, []byte(body.Content), skillFileMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// fsCreateDir makes a folder in a skill.
 func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -110,14 +126,16 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(skillPath, dir), skillSubdirMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 201, map[string]any{"dir": dir})
 }
 
+// fsDeletePath deletes a file or a folder of a skill.
 func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
