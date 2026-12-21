@@ -14,10 +14,14 @@
 
 1. Make a branch from `main`. Keep one subject in each branch.
 2. Add tests for the change.
-3. Run `scripts/mk.sh check` and `scripts/mk.sh test`. Both must pass.
+3. Run `scripts/mk.sh check` and `scripts/mk.sh test`. Both must pass. `scripts/install-tools.sh DIR` installs the gate tools at the versions of `tools.lock`, which CI also uses.
 4. If you change `ZMakefile`, make the same change in `Makefile`. The `parity` gate compares them.
 5. Record a design decision as an ADR in `.okfw/decisions`.
 6. Open a pull request. Name each check that you did not run.
+
+## Clean a file of a large package
+
+The gates check each path in `.lint-clean`. A `.go` file can join before the rest of its package: `scripts/lint-go.sh` lints the package and counts only the listed files.
 
 ## Run the store tests
 

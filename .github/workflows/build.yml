@@ -30,6 +30,21 @@ jobs:
           PARITY_STRICT: "1"
         run: scripts/mk.sh vet parity shellcheck englishguard
 
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+      - name: Install the gate tools of tools.lock
+        run: |
+          scripts/install-tools.sh "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run every gate (build, vet, golangci-lint, semscope, lexiscope, wiki, shellcheck, parity, englishguard)
+        run: scripts/mk.sh check
+
   test:
     runs-on: ubuntu-latest
     services:
