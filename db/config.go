@@ -9,7 +9,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // LLMProfile configures one model endpoint and its rate and retry settings.

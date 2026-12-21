@@ -152,3 +152,7 @@ func TestRepositorySourceIsEnglish(t *testing.T) {
 		t.Logf("warning: stale allowlist entry (file not found): %s", rel)
 	}
 }
+
+func readTracked(path string) ([]byte, error) {
+	return os.ReadFile(filepath.Clean(path))
+}

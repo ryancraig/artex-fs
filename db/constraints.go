@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Constraint is one allow or deny rule scoped to an exploration.

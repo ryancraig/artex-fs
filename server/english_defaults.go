@@ -7,10 +7,10 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/traffic"
 )
 
 // reporterToolCallMessageZH matches the legacy Chinese trigger message saved

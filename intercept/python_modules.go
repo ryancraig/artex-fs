@@ -11,7 +11,7 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // semscope: allow(NASA-P10-06) immutable compiled regex

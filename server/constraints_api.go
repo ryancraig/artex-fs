@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Manual constraint CRUD endpoints and prompt-scope toggles.

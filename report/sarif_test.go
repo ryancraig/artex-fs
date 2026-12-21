@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestFindingsSARIFValidatesAndRedactsSecrets(t *testing.T) {
@@ -49,7 +49,7 @@ func TestFindingsSARIFValidatesAndRedactsSecrets(t *testing.T) {
 	}
 
 	raw, err := FindingsSARIF(findings, SARIFOptions{
-		ToolVersion: "v0.3.32-failsafe.3",
+		ToolVersion: "v0.1.0",
 		TaskID:      "42",
 		GeneratedAt: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC),
 		Delegator:   "alice",

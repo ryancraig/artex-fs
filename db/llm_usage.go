@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // LLMUsage is one metered LLM call row.

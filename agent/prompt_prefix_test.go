@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func workerTailFor(runDir string, intent *db.Node) string {

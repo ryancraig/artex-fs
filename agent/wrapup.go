@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/norma/harness"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const genericWrapupTurns = 10

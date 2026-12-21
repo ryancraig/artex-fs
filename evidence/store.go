@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/traffic"
 )
 
 const (

@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Asset is a row in the assets table.

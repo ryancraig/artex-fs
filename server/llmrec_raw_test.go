@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/llmrec"
 )
 
 // Full chain against a real PG: Recorder → norma provider → capturing transport

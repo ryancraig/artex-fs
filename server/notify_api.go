@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/alerts"
+	"github.com/infrashift/lantern/alerts"
+	"github.com/infrashift/lantern/db"
 )
 
 // This file is the HTTP API of the notification feature. All routes are mounted behind requireAuth (see Handler()),
@@ -448,8 +448,8 @@ func notifyTestMessage(baseURL string) alerts.Message {
 			Name:      "Test message · channel configuration OK",
 			VulnClass: "Connectivity test",
 			Severity:  "low",
-			Summary:   "This is a test message from an ARTEX notification channel; receiving it means the channel configuration works.",
-			Assets:    []string{"artex.example.com"},
+			Summary:   "This is a test message from a Lantern notification channel; receiving it means the channel configuration works.",
+			Assets:    []string{"lantern.example.com"},
 			DetailURL: baseURL,
 		}},
 		HomeURL: baseURL,

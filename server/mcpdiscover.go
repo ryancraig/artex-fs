@@ -11,9 +11,9 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/mcphttp"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/mcphttp"
 )
 
 // mcpClient defines the shared interface of a connected MCP server across

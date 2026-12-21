@@ -3,8 +3,8 @@ package agent
 import (
 	"strings"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // constraintBlock formats task constraints as a prompt block for planner and worker runs.

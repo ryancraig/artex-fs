@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // TaskSchedule holds one stored calendar window and its linked task IDs.

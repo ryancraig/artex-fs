@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/alerts"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/alerts"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ErrNotificationChannelNotFound reports that an alert channel does not exist.

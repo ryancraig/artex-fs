@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 // helper: intent/fact node

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // DefaultFailLoopThreshold sets the consecutive identical failure count before

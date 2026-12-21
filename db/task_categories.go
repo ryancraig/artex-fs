@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/ryancraig/lantern/internal/assert"
 )
 
 // Task category name length and batch update limits.

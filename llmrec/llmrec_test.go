@@ -9,7 +9,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 type completeProvider struct{}

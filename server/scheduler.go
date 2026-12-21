@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 // Scheduler drives P3 triggers: on each tick it fires due interval triggers and

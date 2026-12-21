@@ -1,6 +1,6 @@
 # Out-of-band callbacks (OAST)
 
-ARTEX can mint callback tokens so an agent can confirm vulnerability classes that
+Lantern can mint callback tokens so an agent can confirm vulnerability classes that
 only produce a side effect elsewhere: blind SSRF, XXE, blind SQL injection and
 out-of-band command execution.
 
@@ -29,7 +29,7 @@ export LANTERN_OAST_BIND=127.0.0.1:8088                    # optional; loopback 
 
 Without `LANTERN_OAST_PUBLIC_URL`, minted URLs point at the loopback listener and
 are useful only for local testing — a target cannot reach your loopback address.
-Expose the listener with a tunnel or port-forward you control; ARTEX never binds
+Expose the listener with a tunnel or port-forward you control; Lantern never binds
 a public interface itself.
 
 When `LANTERN_OAST_ZONE` is set, tokens also come with a `callback_host` such as

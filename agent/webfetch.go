@@ -3,8 +3,8 @@ package agent
 import (
 	"github.com/Autumn-27/norma/agentcore"
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/webfetch"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/webfetch"
 )
 
 // newAgentSession installs guarded Bash, configurable WebFetch, and untrusted

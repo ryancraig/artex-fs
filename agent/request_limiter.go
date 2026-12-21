@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // RequestLimiter counts HTTP attempts in one-second and one-minute windows.

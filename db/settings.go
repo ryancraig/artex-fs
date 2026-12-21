@@ -6,7 +6,7 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // GetSetting returns the stored value and false when the key is absent.

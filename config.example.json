@@ -5,19 +5,19 @@
   "database": {
     "host": "127.0.0.1",
     "port": 5433,
-    "user": "artex",
+    "user": "lantern",
     "password": "",
-    "dbname": "artex",
+    "dbname": "lantern",
     "sslmode": "disable"
   },
 
   "_comment_database_dsn": "Form (B): delete the database block above and use a complete DSN instead. When dsn is non-empty, the individual fields are ignored.",
   "_example_database_dsn": {
     "database": {
-      "dsn": "postgres://user:pass@db.example.com:5432/artex?sslmode=require"
+      "dsn": "postgres://user:pass@db.example.com:5432/lantern?sslmode=require"
     }
   },
 
   "_comment_skill_dir": "Skill root directory (one skill per subdirectory, containing SKILL.md). Priority: the LANTERN_SKILL_DIR environment variable > this field > default (skills/ next to the executable). Leave empty or delete this field to use the default. Relative paths are resolved against the current working directory.",
-  "skill_dir": "/opt/artex/skills"
+  "skill_dir": "/opt/lantern/skills"
 }

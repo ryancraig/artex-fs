@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 func names(tools []actool.CoreTool) map[string]actool.CoreTool {

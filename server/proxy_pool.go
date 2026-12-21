@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/traffic"
 )
 
 const (

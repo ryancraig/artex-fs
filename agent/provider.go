@@ -20,9 +20,9 @@ import (
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/llmhttp"
-	"github.com/ryancraig/lantern/llmrec"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/llmhttp"
+	"github.com/infrashift/lantern/llmrec"
 )
 
 // Config defines LLM endpoint, credential, rate limit, and retry settings.

@@ -1,4 +1,4 @@
-# golangci-lint gates of ARTEX-FS. ADR-0006 in .okfw/decisions adapts
+# golangci-lint gates of Lantern. ADR-0006 in .okfw/decisions adapts
 # the NASA Power of 10 rules to Go. Zero findings is the only pass for
 # clean paths listed in .lint-clean.
 version: "2"
@@ -26,7 +26,7 @@ linters:
     forbidigo:
       forbid:
         - pattern: ^panic$
-          msg: "return an error; ARTEX-FS does not panic (ADR-0006)"
+          msg: "return an error; Lantern does not panic (ADR-0006)"
     funlen:
       lines: 60
       statements: -1
@@ -69,4 +69,4 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/Autumn-27/artex
+        - github.com/infrashift/lantern

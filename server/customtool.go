@@ -21,12 +21,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/guard"
-	"github.com/ryancraig/lantern/internal/httpidentity"
-	"github.com/ryancraig/lantern/internal/toolguard"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/guard"
+	"github.com/infrashift/lantern/internal/httpidentity"
+	"github.com/infrashift/lantern/internal/toolguard"
 )
 
 // This file implements the custom-tool executor (see the custom-tool design doc). tools

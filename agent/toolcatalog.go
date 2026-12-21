@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ToolSeed describes one built-in tool for database catalog seed writes.

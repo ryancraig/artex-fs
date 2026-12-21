@@ -13,9 +13,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestChatMentionParsing(t *testing.T) {

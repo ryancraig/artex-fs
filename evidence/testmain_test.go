@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 // TestMain initializes a fresh database and holds the shared suite lock.

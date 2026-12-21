@@ -17,11 +17,11 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const basicAuthKey = "auth.http_basic"
-const basicAuthCookie = "artex_basic_auth"
+const basicAuthCookie = "lantern_basic_auth"
 const basicAuthTTL = 12 * time.Hour
 const basicAuthSaveTimeout = 10 * time.Second
 
@@ -110,7 +110,7 @@ func (s *Server) validBasicAuthCookie(r *http.Request, cfg basicAuthConfig) bool
 	_, err = jwt.ParseWithClaims(cookie.Value, claims, func(*jwt.Token) (any, error) {
 		return s.basicAuthSigningKey(), nil
 	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(),
-		jwt.WithAudience("artex-basic-auth"), jwt.WithSubject(cfg.Revision))
+		jwt.WithAudience("lantern-basic-auth"), jwt.WithSubject(cfg.Revision))
 	return err == nil
 }
 
@@ -130,7 +130,7 @@ func (s *Server) setBasicAuthCookie(w http.ResponseWriter, r *http.Request, cfg 
 	if cfg.Enabled {
 		now := time.Now()
 		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-			Subject: cfg.Revision, Audience: jwt.ClaimStrings{"artex-basic-auth"},
+			Subject: cfg.Revision, Audience: jwt.ClaimStrings{"lantern-basic-auth"},
 			IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(basicAuthTTL)),
 		}).SignedString(s.basicAuthSigningKey())
 		if err != nil {

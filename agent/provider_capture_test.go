@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/llmrec"
+	"github.com/infrashift/lantern/llmrec"
 )
 
 // TestRoundTripCapturesRawBodies verifies raw request and SSE response capture.

@@ -13,7 +13,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const (

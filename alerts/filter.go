@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Filter holds the JSONB filter rules for one channel instance.

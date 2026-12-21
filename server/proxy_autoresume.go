@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
+	"github.com/infrashift/lantern/agent"
 )
 
 const (

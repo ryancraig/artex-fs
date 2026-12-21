@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/fingerprint"
-	cueschema "github.com/ryancraig/lantern/internal/schema"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/fingerprint"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 const (

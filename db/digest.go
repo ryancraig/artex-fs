@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // BumpRound increments the planner round counter and returns the new value.

@@ -15,12 +15,12 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/ryancraig/lantern/internal/authz"
+	"github.com/infrashift/lantern/internal/authz"
 )
 
 func TestExtractTokenBearerHeaderOnly(t *testing.T) {
 	reqCookie := httptest.NewRequest(http.MethodGet, "/api/tasks?token=query-tok", nil)
-	reqCookie.AddCookie(&http.Cookie{Name: "artex_token", Value: "cookie-tok"})
+	reqCookie.AddCookie(&http.Cookie{Name: "lantern_token", Value: "cookie-tok"})
 	if got := extractToken(reqCookie); got != "" {
 		t.Fatalf("expected empty token for cookie/query auth, got %q", got)
 	}

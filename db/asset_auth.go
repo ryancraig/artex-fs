@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Credential source constants and size limits for asset and company auth entries.

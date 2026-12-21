@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
 )
 
 type reviewCaptureProvider struct{ request llm.CompletionRequest }

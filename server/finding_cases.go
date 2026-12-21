@@ -12,9 +12,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
 )
 
 type findingCaseFilters struct {

@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 type scriptedLLMProvider struct {

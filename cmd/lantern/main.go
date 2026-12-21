@@ -17,11 +17,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/config"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/toolguard"
-	"github.com/ryancraig/lantern/server"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/config"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/toolguard"
+	"github.com/infrashift/lantern/server"
 )
 
 // version holds the build version set at link time via -ldflags.

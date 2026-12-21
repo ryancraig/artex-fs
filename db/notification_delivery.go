@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // MaxNotifyAttempts limits total delivery tries per alert job.

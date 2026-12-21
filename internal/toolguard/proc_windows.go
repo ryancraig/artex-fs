@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 func setProcessGroup(_ *exec.Cmd) {}

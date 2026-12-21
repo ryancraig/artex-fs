@@ -11,8 +11,8 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 type findingReviewDecision struct {

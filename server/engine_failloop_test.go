@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/agent"
+	"github.com/infrashift/lantern/agent"
 )
 
 func TestSteerHooksBlocksRepeatedFailingToolCall(t *testing.T) {

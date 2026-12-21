@@ -13,11 +13,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/sidequestion"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
 const (

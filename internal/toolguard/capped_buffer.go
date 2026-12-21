@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"io"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // outputCapture keeps the first limit bytes and discards overflow.

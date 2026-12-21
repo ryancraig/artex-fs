@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a reproducible bug in FailSafe ARTEX
+description: Report a reproducible bug in Lantern
 title: "[bug]: "
 labels: ["bug"]
 body:
@@ -18,9 +18,9 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: Commands, configuration, or console steps needed to reproduce the issue.
+      description: Commands, configuration, or API requests needed to reproduce the issue.
       placeholder: |
-        1. Start ARTEX with `docker compose ...`
+        1. Start Lantern with `docker compose ...`
         2. Create a task with ...
         3. Observe ...
     validations:
@@ -29,8 +29,8 @@ body:
     id: version
     attributes:
       label: Version / Commit SHA
-      description: Output of `git rev-parse --short HEAD` or version shown in the console.
-      placeholder: v0.3.32-failsafe.3
+      description: Output of `git rev-parse --short HEAD` or the value of `GET /api/version`.
+      placeholder: v0.1.0-dev
     validations:
       required: true
   - type: dropdown

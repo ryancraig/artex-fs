@@ -3,7 +3,7 @@ package db
 import (
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // LLMHealth holds circuit-breaker state for one LLM profile.

@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Settings keys and agent key for credential intelligence jobs.

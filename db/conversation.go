@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ConvTokenSummary holds summed result-row token totals for one conversation.

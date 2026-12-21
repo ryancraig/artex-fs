@@ -6,7 +6,7 @@ import (
 	"errors"
 	"log"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // sentinelError defines immutable package sentinel errors without package variables.

@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 // With no configuration at all the resolved result must be all zeros -- i.e. the SDK's and

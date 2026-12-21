@@ -20,8 +20,8 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 	"golang.org/x/net/html"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/httpidentity"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/httpidentity"
 )
 
 const (

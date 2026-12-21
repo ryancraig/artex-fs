@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/alerts"
+	"github.com/infrashift/lantern/alerts"
+	"github.com/infrashift/lantern/db"
 )
 
 // This file covers the end-to-end behaviour of notifications: finding persisted → event → fan-out → real HTTP send.
@@ -649,14 +649,14 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 	}
 
 	// Round-trip the three global settings. The trailing slash should be normalized away, otherwise back-links come out as "//function/...".
-	if r := f.request("PUT", "/api/settings", `{"notify_public_base_url":"https://artex.example.com/","notify_digest_interval_min":15,"notify_enabled":true}`); r.Code != 200 {
+	if r := f.request("PUT", "/api/settings", `{"notify_public_base_url":"https://lantern.example.com/","notify_digest_interval_min":15,"notify_enabled":true}`); r.Code != 200 {
 		t.Fatalf("failed to write settings %d: %s", r.Code, r.Body)
 	}
 	t.Cleanup(func() {
 		f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingNotifyPublicBaseURL, settingNotifyDigestMinutes)
 	})
 	payload := f.s.settingsPayload()
-	if payload["notify_public_base_url"] != "https://artex.example.com" {
+	if payload["notify_public_base_url"] != "https://lantern.example.com" {
 		t.Fatalf("back-link address was not normalized: %v", payload["notify_public_base_url"])
 	}
 	if payload["notify_digest_interval_min"] != 15 {
@@ -686,14 +686,14 @@ func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	finding := f.record(t, "finding with back-link", "high")
-	f.deliver(t, chID, "https://artex.example.com")
+	f.deliver(t, chID, "https://lantern.example.com")
 
 	body := hook.last(t)
 	card, _ := body["actionCard"].(map[string]any)
 	if card == nil {
 		t.Fatalf("an ActionCard should be used when there is a back-link, got msgtype=%v", body["msgtype"])
 	}
-	want := fmt.Sprintf("https://artex.example.com/function/findings/detail?id=%d", finding)
+	want := fmt.Sprintf("https://lantern.example.com/function/findings/detail?id=%d", finding)
 	if card["singleURL"] != want {
 		t.Fatalf("wrong back-link\nwant %s\ngot %v", want, card["singleURL"])
 	}

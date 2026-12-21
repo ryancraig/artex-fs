@@ -5,8 +5,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	cueschema "github.com/ryancraig/lantern/internal/schema"
+	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 // JudgeContextBoundary defines the immutable input envelope contract for judge prompts.

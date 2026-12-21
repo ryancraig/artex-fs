@@ -7,18 +7,18 @@ tags:
   - "overview"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "The headless ARTEX-FS runtime, stores, agent loops, and API boundary."
+description: "The headless Lantern runtime, stores, agent loops, and API boundary."
 ---
 
 # System overview
 
 
-ARTEX-FS is a headless autonomous security test server written in Go. Operators and external agents control it through JSON HTTP API routes under `/api/` and the stateless JSON-RPC endpoint `/mcp`.
+Lantern is a headless autonomous security test server written in Go. Operators and external agents control it through JSON HTTP API routes under `/api/` and the stateless JSON-RPC endpoint `/mcp`.
 
 ## Core components
 
-- `cmd/artex`: Starts the HTTP server, the traffic proxy, the task engine, and the optional TLS 1.3 listener.
-- `cmd/artex-gate`: Evaluates exported SARIF 2.1.0 and PentestReport files against a CUE policy gate.
+- `cmd/lantern`: Starts the HTTP server, the traffic proxy, the task engine, and the optional TLS 1.3 listener.
+- `cmd/lantern-gate`: Evaluates exported SARIF 2.1.0 and PentestReport files against a CUE policy gate.
 - `server/`: Serves `/api/` and `/mcp`, enforces authentication and authorization, and manages task lifecycles.
 - `agent/`: Runs the Goals, Planner, Worker, and Retester agents through the tool catalog.
 - `schema/` and `internal/schema/`: Store and verify closed CUE v0.18.0 contracts.

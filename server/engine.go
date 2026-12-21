@@ -11,11 +11,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 

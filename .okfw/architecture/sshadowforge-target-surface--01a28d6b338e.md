@@ -8,13 +8,13 @@ tags:
   - "security"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "The SSH, HTTP, ACP, NATS, and mTLS boundaries that ARTEX-FS tests on SSHadowForge."
+description: "The SSH, HTTP, ACP, NATS, and mTLS boundaries that Lantern tests on SSHadowForge."
 ---
 
 # SSHadowForge target surface
 
 
-ARTEX-FS tests the security posture of SSHadowForge on Docker or Podman stacks.
+Lantern tests the security posture of SSHadowForge on Docker or Podman stacks.
 
 ## Target surfaces
 
@@ -26,4 +26,4 @@ ARTEX-FS tests the security posture of SSHadowForge on Docker or Podman stacks.
 
 ## Isolation rule
 
-ARTEX-FS must never share an ACP instance with the SSHadowForge stack under test. See [ADR-0010](/decisions/adr-0010-opt-in-acp-authentication-and-isolation--01a28d6b33d4.md).
+Lantern must never share an ACP instance with the SSHadowForge stack under test. See [ADR-0010](/decisions/adr-0010-opt-in-acp-authentication-and-isolation--01a28d6b33d4.md).

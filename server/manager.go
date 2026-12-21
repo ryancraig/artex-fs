@@ -16,14 +16,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	pgdb "github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/enrich"
-	"github.com/ryancraig/lantern/guard"
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/oast"
-	"github.com/ryancraig/lantern/traffic"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/agent"
+	pgdb "github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/enrich"
+	"github.com/infrashift/lantern/guard"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/oast"
+	"github.com/infrashift/lantern/traffic"
 )
 
 // Task is one engagement: a description + goal + its own exploration store,

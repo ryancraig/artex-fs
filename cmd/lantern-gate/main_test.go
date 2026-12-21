@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/report"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/report"
 )
 
-func TestArtexGateExitCodesForSARIFAndEnvelope(t *testing.T) {
+func TestLanternGateExitCodesForSARIFAndEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	f := &db.Finding{
 		ID:        1,

@@ -1,4 +1,4 @@
-// Package schema embeds the closed CUE contracts of ARTEX-FS.
+// Package schema embeds the closed CUE contracts of Lantern.
 package schema
 
 import "embed"

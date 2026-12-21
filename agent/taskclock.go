@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // TaskClock carries a task deadline into a worker or planner run.

@@ -15,7 +15,7 @@ HELPER = ROOT / 'skills/api-recon/scripts/ensure-runtime.sh'
 @unittest.skipUnless(NODE, 'Node is required for runtime resolution tests')
 class RuntimePreflightTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='artex-runtime-preflight-')
+        self.tmp = tempfile.TemporaryDirectory(prefix='lantern-runtime-preflight-')
         self.root = Path(self.tmp.name)
         self.trusted = self.root / 'trusted/puppeteer-core'
         self.trusted.mkdir(parents=True)

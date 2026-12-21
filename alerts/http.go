@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // AllowLocalTargetsEnv enables alerts to loopback and link-local addresses when set to "1" or "true".

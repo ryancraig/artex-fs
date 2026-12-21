@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/traffic"
 )
 
 func TestTrafficHARHandlersImportAndExport(t *testing.T) {
@@ -36,8 +36,8 @@ func TestTrafficHARHandlersImportAndExport(t *testing.T) {
 	if w2.Code != http.StatusOK {
 		t.Fatalf("export status=%d body=%s", w2.Code, w2.Body.String())
 	}
-	if w2.Header().Get("X-ARTEX-HAR-Exported") != "1" {
-		t.Fatalf("X-ARTEX-HAR-Exported=%q, want 1", w2.Header().Get("X-ARTEX-HAR-Exported"))
+	if w2.Header().Get("X-Lantern-HAR-Exported") != "1" {
+		t.Fatalf("X-Lantern-HAR-Exported=%q, want 1", w2.Header().Get("X-Lantern-HAR-Exported"))
 	}
 	if !strings.Contains(w2.Body.String(), "https://api.example.com/v1/profile") {
 		t.Fatalf("exported HAR missing imported URL: %s", w2.Body.String())

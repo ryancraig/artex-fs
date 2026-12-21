@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/llmrec"
-	"github.com/ryancraig/lantern/traffic"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/llmrec"
+	"github.com/infrashift/lantern/traffic"
 )
 
 func (s *Server) seedCredentialProcessor() {

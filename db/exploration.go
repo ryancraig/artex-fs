@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ErrIntentStateConflict marks a failed compare-and-set state update.

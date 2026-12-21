@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func verifyTaskSharingToggle(t *testing.T, d *db.DB, tools *ToolSet, taskID, company, foreign int64, enabled bool) {

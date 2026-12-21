@@ -132,7 +132,7 @@ func TestVersionRequiresAuthentication(t *testing.T) {
 			}
 			if token != "" {
 				if tc.cookie {
-					r.AddCookie(&http.Cookie{Name: "artex_token", Value: token})
+					r.AddCookie(&http.Cookie{Name: "lantern_token", Value: token})
 				} else {
 					r.Header.Set("Authorization", "Bearer "+token)
 				}

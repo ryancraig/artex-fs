@@ -46,7 +46,7 @@ func TestBashBackground(t *testing.T) {
 	t.Setenv("AGENT_CORE_DISABLE_BACKGROUND_TASKS", "")
 	t.Setenv(EnvToolMemoryLimitMB, "0")
 	t.Setenv(EnvToolPidsLimit, "0")
-	mgr, err := actool.NewManager("artex-toolguard-" + filepath.Base(filepath.Dir(t.TempDir())))
+	mgr, err := actool.NewManager("lantern-toolguard-" + filepath.Base(filepath.Dir(t.TempDir())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestBashBackgroundMemory(t *testing.T) {
 	t.Setenv("AGENT_CORE_DISABLE_BACKGROUND_TASKS", "")
 	t.Setenv(EnvToolMemoryLimitMB, "16")
 	t.Setenv(EnvToolPidsLimit, "0")
-	mgr, err := actool.NewManager("artex-toolguard-memory-" + filepath.Base(filepath.Dir(t.TempDir())))
+	mgr, err := actool.NewManager("lantern-toolguard-memory-" + filepath.Base(filepath.Dir(t.TempDir())))
 	if err != nil {
 		t.Fatal(err)
 	}

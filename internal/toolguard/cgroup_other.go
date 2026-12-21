@@ -5,7 +5,7 @@ package toolguard
 import (
 	"os/exec"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // CgroupV2Available reports false on non-Linux hosts.

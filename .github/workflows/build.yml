@@ -15,16 +15,16 @@ jobs:
       postgres:
         image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
         env:
-          POSTGRES_USER: artex
+          POSTGRES_USER: lantern
           POSTGRES_PASSWORD: regression-fixture
-          POSTGRES_DB: artex
+          POSTGRES_DB: lantern
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex"
+          --health-cmd "pg_isready -U lantern"
           --health-interval 5s --health-timeout 3s --health-retries 20
     env:
-      LANTERN_TEST_ADMIN_DSN: postgres://artex:regression-fixture@127.0.0.1:5432/artex?sslmode=disable
+      LANTERN_TEST_ADMIN_DSN: postgres://lantern:regression-fixture@127.0.0.1:5432/lantern?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - name: Test entrypoint shutdown and restart handling
@@ -55,16 +55,16 @@ jobs:
       postgres:
         image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
         env:
-          POSTGRES_USER: artex
+          POSTGRES_USER: lantern
           POSTGRES_PASSWORD: e2e-fixture
-          POSTGRES_DB: artex
+          POSTGRES_DB: lantern
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex"
+          --health-cmd "pg_isready -U lantern"
           --health-interval 5s --health-timeout 3s --health-retries 20
     env:
-      LANTERN_PG_DSN: postgres://artex:e2e-fixture@127.0.0.1:5432/artex?sslmode=disable
+      LANTERN_PG_DSN: postgres://lantern:e2e-fixture@127.0.0.1:5432/lantern?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -83,16 +83,16 @@ jobs:
       postgres:
         image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
         env:
-          POSTGRES_USER: artex
+          POSTGRES_USER: lantern
           POSTGRES_PASSWORD: integration-fixture
-          POSTGRES_DB: artex
+          POSTGRES_DB: lantern
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex"
+          --health-cmd "pg_isready -U lantern"
           --health-interval 5s --health-timeout 3s --health-retries 20
     env:
-      LANTERN_PG_DSN: postgres://artex:integration-fixture@127.0.0.1:5432/artex?sslmode=disable
+      LANTERN_PG_DSN: postgres://lantern:integration-fixture@127.0.0.1:5432/lantern?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -121,23 +121,23 @@ jobs:
           file: Dockerfile.safe
           platforms: linux/amd64
           load: true
-          tags: failsafe-security/artex:ci
+          tags: infrashift/lantern:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify implant indicators and runtime user
-        run: make verify IMAGE=failsafe-security/artex:ci
+        run: make verify IMAGE=infrashift/lantern:ci
 
       - name: Verify api-recon preinstalled runtime
         run: |
           docker run --rm --network none --shm-size=1g -v "$PWD/ci:/ci:ro" \
-            --entrypoint node failsafe-security/artex:ci /ci/api-recon-smoke.js
+            --entrypoint node infrashift/lantern:ci /ci/api-recon-smoke.js
 
       - name: Boot and exercise the full image on an internal network
-        run: python3 ci/runtime_smoke.py failsafe-security/artex:ci
+        run: python3 ci/runtime_smoke.py infrashift/lantern:ci
 
       - name: Record image digest
-        run: docker image inspect failsafe-security/artex:ci --format '{{.Id}}' | tee image-id.txt
+        run: docker image inspect infrashift/lantern:ci --format '{{.Id}}' | tee image-id.txt
 
       - uses: actions/upload-artifact@v4
         with:

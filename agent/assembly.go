@@ -8,9 +8,9 @@ import (
 	"runtime/debug"
 
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/toolguard"
-	"github.com/ryancraig/lantern/internal/untrusted"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/toolguard"
+	"github.com/infrashift/lantern/internal/untrusted"
 )
 
 // DeferredInfo carries deferred MCP tool metadata and prompt strings.

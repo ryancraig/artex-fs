@@ -22,12 +22,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept/jev"
-	"github.com/ryancraig/lantern/llmhttp"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept/jev"
+	"github.com/infrashift/lantern/llmhttp"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -1560,7 +1560,7 @@ func skillRelPath(file string) (string, string) {
 		return "", "invalid path: must be relative with no empty segments"
 	}
 	// 4. Normalize as a URL/API path, not as a host filesystem path. API paths
-	//    always use '/', including when ARTEX runs on Windows. Filesystem calls
+	//    always use '/', including when Lantern runs on Windows. Filesystem calls
 	//    below accept this canonical form through filepath.Join.
 	clean := path.Clean(file)
 	if clean == "." || path.IsAbs(clean) || strings.HasPrefix(clean, "..") {

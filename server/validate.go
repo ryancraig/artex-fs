@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	cueschema "github.com/ryancraig/lantern/internal/schema"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 func (s *Server) schemaValidator() (*cueschema.Validator, error) {

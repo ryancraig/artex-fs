@@ -8,7 +8,7 @@ tags:
   - "security"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "ARTEX-FS removes the Next.js console and serves only the API and MCP endpoints."
+description: "Lantern removes the Next.js console and serves only the API and MCP endpoints."
 ---
 
 # ADR-0002: Remove the Web UI and serve a headless API
@@ -19,7 +19,7 @@ description: "ARTEX-FS removes the Next.js console and serves only the API and M
 
 ## Context
 
-The embedded Next.js Web UI adds 182 files, an npm lockfile, static file code, and browser cookie and CORS risks. Operators drive ARTEX-FS from scripts, CI, and external MCP clients.
+The embedded Next.js Web UI adds 182 files, an npm lockfile, static file code, and browser cookie and CORS risks. Operators drive Lantern from scripts, CI, and external MCP clients.
 
 ## Decision
 

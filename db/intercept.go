@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // InterceptRule is one row from intercept_rules.

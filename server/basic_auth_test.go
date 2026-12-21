@@ -383,7 +383,7 @@ func TestBasicAuthExpiredCookieAndSecureFlag(t *testing.T) {
 	cfg := s.basicAuth.snapshot()
 	for _, expires := range []*jwt.NumericDate{nil, jwt.NewNumericDate(time.Now().Add(-time.Minute))} {
 		token, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-			Subject: cfg.Revision, Audience: jwt.ClaimStrings{"artex-basic-auth"}, ExpiresAt: expires,
+			Subject: cfg.Revision, Audience: jwt.ClaimStrings{"lantern-basic-auth"}, ExpiresAt: expires,
 		}).SignedString(s.basicAuthSigningKey())
 		r := httptest.NewRequest("GET", "/", nil)
 		r.AddCookie(&http.Cookie{Name: basicAuthCookie, Value: token})
@@ -527,7 +527,7 @@ func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 	}
 	cfg := s.basicAuth.snapshot()
 	expired, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject: cfg.Revision, Audience: jwt.ClaimStrings{"artex-basic-auth"},
+		Subject: cfg.Revision, Audience: jwt.ClaimStrings{"lantern-basic-auth"},
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Minute)),
 	}).SignedString(s.basicAuthSigningKey())
 	if err != nil {
@@ -556,7 +556,7 @@ func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 	// Reloading the current document can use Basic authorization, while the
 	// admin JWT stays in its cookie for subsequent API requests.
 	r := httptest.NewRequest("GET", "/function/tasks/", nil)
-	r.AddCookie(&http.Cookie{Name: "artex_token", Value: adminJWT})
+	r.AddCookie(&http.Cookie{Name: "lantern_token", Value: adminJWT})
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != 401 || w.Header().Get("WWW-Authenticate") == "" {

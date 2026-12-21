@@ -72,7 +72,7 @@ def run_test(binary, directory, import_path, name):
         (output / (key + '.log')).write_text(log)
         db_skipped = any(reason in log.lower() for reason in (
             'postgres unavailable', 'no database config', 'requires isolated lantern_pg_dsn',
-            'requires isolated artex_pg_dsn'))
+            'requires isolated lantern_pg_dsn'))
         record('failed' if result.returncode or db_skipped else 'passed', label, log)
     except subprocess.TimeoutExpired:
         record('failed', label, 'timeout')

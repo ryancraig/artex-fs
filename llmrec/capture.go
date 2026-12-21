@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 type captureContextKey struct{}

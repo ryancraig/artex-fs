@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // startupSecretEnvVars returns bootstrap variables that only the server reads at

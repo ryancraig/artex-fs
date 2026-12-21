@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Archive package format versions and streamed file paths.

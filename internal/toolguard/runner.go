@@ -10,7 +10,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // RunResult holds the outcome of one guarded subprocess run.

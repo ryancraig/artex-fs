@@ -1,6 +1,6 @@
 package db
 
-import "github.com/ryancraig/lantern/internal/assert"
+import "github.com/infrashift/lantern/internal/assert"
 
 // ToolUsage records one catalog tool invocation without arguments or outputs.
 type ToolUsage struct {

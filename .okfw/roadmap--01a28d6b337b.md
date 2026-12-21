@@ -7,22 +7,33 @@ tags:
   - "plan"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "The six phases that harden ARTEX-FS for SSHadowForge posture checks."
+description: "The six phases that harden Lantern for SSHadowForge posture checks."
 ---
 
 # Roadmap
 
 
-This roadmap tracks the six phases that harden ARTEX-FS into a headless security test server for SSHadowForge.
+This roadmap tracks the six phases that harden Lantern into a headless security test server for SSHadowForge.
 
 ## Phases
 
 - [x] Phase 1: Initialize the OKF wiki, add ZMakefile and Makefile parity, remove the Web UI, and add the CUE v0.18.0 schema validator.
-- [x] Phase 2: Harden the headless API, add opt-in ACP authentication and authorization, and wire CUE schemas into HTTP, MCP, tools, judge, and config.
-- [x] Phase 3: Build OASIS SARIF 2.1.0 output, versioned PentestReport envelopes, CUE policy gates, suppressions, and the artex-gate CLI.
+- [ ] Phase 2: Harden the headless API, add opt-in ACP authentication and authorization, and wire CUE schemas into HTTP, MCP, tools, judge, and config.
+- [x] Phase 3: Build OASIS SARIF 2.1.0 output, versioned PentestReport envelopes, CUE policy gates, suppressions, and the lantern-gate CLI.
 - [x] Phase 4: Add openssh-client and openssl to the runtime image, add typed credentials, and add the SSHadowForge posture skill and compose overlay.
-- [x] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
+- [ ] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
 - [ ] Phase 6: Refactor legacy Go packages and documentation to pass semscope and lexiscope across the full repository.
+
+## Reopened work
+
+A review on 2026-12-21 found that phases 2 and 5 were not complete. These items are open:
+
+- Most HTTP handlers decode JSON without a CUE definition.
+- ACP mode does not agree with the real ACP contract. The plan is to protect `/mcp` only.
+- A task can start without a scope policy, and the scope guard does not read browser tools or bare hosts.
+- The run budget has limits for tokens, cost and tool output, but nothing applies them.
+- The `tier` of an intent has no effect.
+- The worker overview does not become smaller, because the code removes keys that do not exist.
 
 ## Links
 

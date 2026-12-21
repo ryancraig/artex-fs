@@ -19,7 +19,7 @@ description: "The API accepts Bearer headers only, rejects CORS, limits auth rat
 
 ## Context
 
-Without a Web UI, ARTEX-FS can enforce strict machine-to-machine HTTP security controls.
+Without a Web UI, Lantern can enforce strict machine-to-machine HTTP security controls.
 
 ## Decision
 
@@ -27,7 +27,7 @@ Without a Web UI, ARTEX-FS can enforce strict machine-to-machine HTTP security c
 - Remove wildcard CORS and reject cross-origin `Origin` headers with `403 Forbidden`.
 - Set strict security headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`).
 - Bind `127.0.0.1:8787` by default, add HTTP timeouts and header caps, and support optional TLS 1.3 with mutual TLS (`-tls-cert`, `-tls-key`, `-tls-client-ca`).
-- Rate-limit `/api/auth/*`, shorten JWT TTL, verify strict JWT claims, and gate RCE-equivalent admin routes behind `ARTEX_ALLOW_UNSAFE_ADMIN_ENDPOINTS=1`.
+- Rate-limit `/api/auth/*`, shorten JWT TTL, verify strict JWT claims, and gate RCE-equivalent admin routes behind `LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS=1`.
 - Store `.restore-pending` in `keyDir` with an HMAC-SHA256 tag keyed by `jwtKey`.
 
 ## Consequences

@@ -18,8 +18,8 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/replay"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/replay"
 )
 
 // ExchangeMeta is one metadata row from the traffic SQLite index.

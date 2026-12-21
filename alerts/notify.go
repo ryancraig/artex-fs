@@ -6,7 +6,7 @@
 package alerts
 
 import (
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Channel kind identifiers match notification_channels.kind.

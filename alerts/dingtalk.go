@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // dingTalkChannel sends findings to a DingTalk custom robot.

@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	cueschema "github.com/ryancraig/lantern/internal/schema"
-	"github.com/ryancraig/lantern/report"
+	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/internal/schema"
+	"github.com/infrashift/lantern/report"
 )
 
 const (

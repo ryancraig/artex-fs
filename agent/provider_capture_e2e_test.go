@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
-	"github.com/ryancraig/lantern/llmrec"
+	"github.com/infrashift/lantern/llmrec"
 )
 
 // TestCapturePropagatesThroughNormaProvider checks end-to-end wire capture.

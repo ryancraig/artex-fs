@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/traffic"
 )
 
 // importTrafficHAR handles POST /api/traffic/import/har and loads a HAR 1.2 JSON
@@ -66,12 +66,12 @@ func writeHARBytes(w http.ResponseWriter, exported, totalMatched int, truncated 
 	assert.That(w != nil, "response writer must not be nil")
 	stamp := time.Now().UTC().Format("20060102-150405")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="artex-traffic-`+stamp+`.har"`)
-	w.Header().Set("X-ARTEX-HAR-Exported", strconv.Itoa(exported))
-	w.Header().Set("X-ARTEX-HAR-Total-Matched", strconv.Itoa(totalMatched))
+	w.Header().Set("Content-Disposition", `attachment; filename="lantern-traffic-`+stamp+`.har"`)
+	w.Header().Set("X-Lantern-HAR-Exported", strconv.Itoa(exported))
+	w.Header().Set("X-Lantern-HAR-Total-Matched", strconv.Itoa(totalMatched))
 	if truncated {
-		w.Header().Set("X-ARTEX-HAR-Truncated", "true")
-		w.Header().Set("X-ARTEX-HAR-Truncated-Reason", truncatedReason)
+		w.Header().Set("X-Lantern-HAR-Truncated", "true")
+		w.Header().Set("X-Lantern-HAR-Truncated-Reason", truncatedReason)
 	}
 	w.WriteHeader(http.StatusOK)
 	assert.That(len(data) > 0, "HAR payload must not be empty")
@@ -96,7 +96,7 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped && len(taskHosts) == 0 {
-		emptyHAR := []byte(`{"log":{"version":"1.2","creator":{"name":"FailSafe ARTEX","version":"v0.3.32"},"entries":[]}}`)
+		emptyHAR := []byte(`{"log":{"version":"1.2","creator":{"name":"Lantern","version":"v0.3.32"},"entries":[]}}`)
 		writeHARBytes(w, 0, 0, false, "", emptyHAR)
 		return
 	}

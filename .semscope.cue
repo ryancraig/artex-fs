@@ -1,4 +1,4 @@
-// The semscope overlay of ARTEX-FS (zmake semscope). ADR-0006 in
+// The semscope overlay of Lantern (zmake semscope). ADR-0006 in
 // .okfw/decisions adapts the NASA Power of 10 rules to Go.
 package overlay
 

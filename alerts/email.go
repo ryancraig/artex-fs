@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // emailDialTimeout and emailSessionTimeout cap SMTP connect and session duration.

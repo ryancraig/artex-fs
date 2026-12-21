@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // feishuChannel sends interactive cards to a Feishu or Lark custom robot.

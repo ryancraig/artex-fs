@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 func setFileDisposition(w http.ResponseWriter, kind, name string) {

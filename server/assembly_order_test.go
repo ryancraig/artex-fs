@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestDeferredHostToolsOrderDeterministic(t *testing.T) {

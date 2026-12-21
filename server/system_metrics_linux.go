@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const maxCgroupDepth = 64

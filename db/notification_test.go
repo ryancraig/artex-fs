@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/alerts"
+	"github.com/infrashift/lantern/alerts"
 )
 
 // These tests connect to PostgreSQL and skip when no database is available.

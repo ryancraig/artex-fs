@@ -11,7 +11,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // webhookChannel sends findings to a user-configured HTTP endpoint with a JSON template.

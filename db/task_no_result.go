@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // StopReasonNoResult marks tasks stopped when no finding meets the threshold.

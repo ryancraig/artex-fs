@@ -15,16 +15,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/db"
 )
 
-// This file implements ARTEX's MCP server: a stateless Streamable HTTP endpoint, /mcp, that
+// This file implements Lantern's MCP server: a stateless Streamable HTTP endpoint, /mcp, that
 // exposes the allowlisted tools in mcp_server_tools.go to external agents. It supports only
 // initialize / ping / tools/list / tools/call, always answers with application/json, opens no
 // SSE stream and keeps no session.
 //
-// Authentication accepts access tokens only (Authorization: Bearer artex_mcp_...). /mcp does not
+// Authentication accepts access tokens only (Authorization: Bearer lantern_mcp_...). /mcp does not
 // go through the HTTP Basic Auth gate and does not accept the administrator JWT: a request has a
 // single Authorization header, so an external client cannot carry both Basic credentials and a
 // Bearer token.
@@ -158,7 +158,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	token, authErr := s.authenticateMCP(store, r)
 	if authErr != "" {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="artex-mcp"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="lantern-mcp"`)
 		writeErr(w, http.StatusUnauthorized, authErr)
 		return
 	}

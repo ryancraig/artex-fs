@@ -1,7 +1,7 @@
 package alerts
 
 import (
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Snapshot is the JSONB schema of notification_events.snapshot.

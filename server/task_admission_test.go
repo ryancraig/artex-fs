@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 func newAdmissionTestServer(m *Manager, available func(*Task) bool) *Server {

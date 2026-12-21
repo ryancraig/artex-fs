@@ -13,7 +13,7 @@ func TestBlobRangeHandlesMaxInt64WithoutOverflow(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	tr := &Traffic{dir: dir}
-	payload := []byte("hello-artex-blob")
+	payload := []byte("hello-lantern-blob")
 	sum := sha256.Sum256(payload)
 	hash := hex.EncodeToString(sum[:])
 
@@ -29,7 +29,7 @@ func TestBlobRangeHandlesMaxInt64WithoutOverflow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BlobRange failed: %v", err)
 	}
-	if total != int64(len(payload)) || string(got) != "artex-blob" {
-		t.Fatalf("got %q (total=%d), want %q (total=%d)", string(got), total, "artex-blob", len(payload))
+	if total != int64(len(payload)) || string(got) != "lantern-blob" {
+		t.Fatalf("got %q (total=%d), want %q (total=%d)", string(got), total, "lantern-blob", len(payload))
 	}
 }

@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/toolguard"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/toolguard"
 )
 
 type metricValue struct {

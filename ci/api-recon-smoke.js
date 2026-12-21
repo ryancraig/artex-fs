@@ -6,7 +6,7 @@
 //
 //   docker run --rm --shm-size=1g -v "$PWD/ci:/ci:ro" \
 //     --entrypoint node <image> /ci/api-recon-smoke.js
-const modulePath = process.env.ARTEX_PUPPETEER_PATH || '/opt/api-recon-runtime/node_modules/puppeteer-core';
+const modulePath = process.env.LANTERN_PUPPETEER_PATH || '/opt/api-recon-runtime/node_modules/puppeteer-core';
 const chromium = process.env.CHROMIUM || '/usr/bin/chromium';
 const puppeteer = require(modulePath);
 
@@ -24,10 +24,10 @@ const puppeteer = require(modulePath);
     await page.setRequestInterception(true);
     let seen = 0;
     page.on('request', (r) => { seen++; r.continue(); });
-    await page.evaluateOnNewDocument(() => { window.__ARTEX_SMOKE__ = 1; });
+    await page.evaluateOnNewDocument(() => { window.__LANTERN_SMOKE__ = 1; });
     await page.goto('data:text/html,<title>ok</title>', { waitUntil: 'domcontentloaded' });
     const title = await page.title();
-    const flag = await page.evaluate(() => window.__ARTEX_SMOKE__);
+    const flag = await page.evaluate(() => window.__LANTERN_SMOKE__);
     if (title !== 'ok' || flag !== 1 || seen < 1) {
       throw new Error(`smoke assertions failed: title=${title} flag=${flag} requests=${seen}`);
     }

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ErrFindingCaseReviewBusy reports that a task already has a queued or active review.

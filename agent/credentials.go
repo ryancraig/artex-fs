@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/norma/llm"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // CredentialProcessorPrompt returns the system prompt that parses raw credentials.

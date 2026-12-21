@@ -8,8 +8,8 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/sidequestion"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
 // Side-question sentinel errors.

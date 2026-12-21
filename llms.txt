@@ -1,51 +1,33 @@
-# FailSafe ARTEX
+# Lantern
 
-> FailSafe ARTEX is a source-built, audited, English-language distribution of ARTEX (`RuoJi6/ARTEX`, currently `v0.3.32`), an AGPL-3.0 autonomous multi-agent penetration testing platform. Maintained by FailSafe Cyber Frontier Labs.
+> Lantern is a headless server that finds security issues in systems that you have permission to test. AI agents run security tools, and Lantern records the evidence. It is written in Go, with the AGPL-3.0 license.
 
-Use this file as a concise entry point for AI agents and LLMs working with this repository.
+## Start here
 
-## Start Here
+- [README](README.md): purpose, quick start and structure
+- [SECURITY](SECURITY.md): safe deployment and known risks
+- [CONTRIBUTING](CONTRIBUTING.md): rules and gates
+- [Wiki](.okfw/index.md): decisions, roadmap and runbooks
+- [NOTICE](NOTICE.md): origin of the code
 
-- [README](README.md): Project overview, architecture, quick start, key capabilities, upstream deltas, managed runs / GlassBreak, CI checks, and FAQ.
-- [UPSTREAM](UPSTREAM.md): Upstream provenance, deliberate FailSafe hardening deltas, and the audited update policy.
-- [SECURITY](SECURITY.md): Private vulnerability reporting, deployment boundaries, supply-chain controls, and residual risks.
-- [CONTRIBUTING](CONTRIBUTING.md): Contributor guidelines, local testing, English-only guard, and gatekeeper invariants.
-- [CHANGELOG](CHANGELOG.md): Release-by-release history.
+## Code map
 
-## Security Audits & Feature Docs
+- `cmd/lantern/`: the server
+- `cmd/lantern-gate/`: the CI gate for SARIF and PentestReport files
+- `agent/`: the Goals, Planner, Worker, Retester and main agents, with prompts and tools
+- `server/`: the HTTP API, the `/mcp` endpoint, the task engine and the scheduler
+- `schema/`, `internal/schema/`: the closed CUE contracts and the validator
+- `internal/authz/`: caller identity and permission checks
+- `guard/`, `intercept/`: scope checks, command rules and the safety judge
+- `traffic/`, `evidence/`, `replay/`, `oast/`: recorded HTTP traffic and evidence
+- `report/`: SARIF 2.1.0, PentestReport, Markdown and CSV
+- `db/`: the PostgreSQL store
+- `skills/`: instructions and scripts for the agents
 
-- [v0.3.32 Source Import Audit](audit/artex-v0.3.32-audit.md): Full diff review of `v0.3.15` → `v0.3.32`, dependency review, and FailSafe fixes.
-- [v0.3.15 Initial Audit](audit/artex-v0.3.15-audit.md): Initial source audit and November 2026 prebuilt-image backdoor indicators.
-- [Out-of-Band Callbacks (OAST)](docs/oast.md): Opt-in loopback HTTP callback listener (`LANTERN_OAST=1`), `oast_token` and `oast_poll`.
-- [Vulnerability Traffic Evidence](docs/vulnerability-traffic-evidence.md): Recording proxy evidence binding and export flow.
-- [HTTP User-Agent Policy](HTTP_USER_AGENT.md): Outbound User-Agent pool and `LANTERN_HTTP_USER_AGENT` override.
+## Rules that a change must keep
 
-## Codebase Map
-
-- `cmd/artex/`: Main Go entrypoint, flags, signal handling, and update bootstrap.
-- `agent/`: Multi-agent runtime (Goals, Planner, Worker, MainAgent, Retester, provider routing, prompt templates, tool catalog).
-- `server/`: HTTP API, JWT + optional Basic Auth, optional `/mcp` server, task engine/scheduler/orchestration, Repeater, backup/restore, compressed static UI delivery.
-- `db/`: PostgreSQL schema (`schema.sql`), shared/isolated asset store, exploration graph, findings/cases/retests, schedules, intelligence, notifications, OAST persistence.
-- `traffic/` & `evidence/` & `replay/`: Embedded `go-mitmproxy` recorder with SQLite WAL + FTS5 index, HAR 1.2 import/export, evidence store, and `diff_identity` authorization comparison.
-- `guard/` & `intercept/`: Tool-call PreToolUse/PostToolUse hooks, rule matching, static shell/Python script analysis, optional LLM / Jev judge approvals.
-- `oast/`: Phase 1 opt-in loopback HTTP OAST callback fabric.
-- `selfupdate/`: Local bootstrap recovery (`Enabled = false` at compile time; remote checks/downloads disabled).
-- `internal/englishguard/`: CI test enforcing English-only shipped source (`ci/english_allowlist.txt`).
-- `internal/toolguard/`: Per-command memory, timeout, and PID limits for Bash and script tools.
-- `web/`: Next.js 16 / React 19 static-exported console embedded into the Go binary via `-tags embedui`.
-- `skills/`: Agent skills (`api-recon`, `nuclei-scan`, `playwright-cli`, `scopesentry`).
-- `Dockerfile.safe`, `docker-compose.safe.yml`, `Makefile`: Source-built, digest-pinned container distribution and `make verify` checks.
-
-## Non-Negotiable Repository Invariants
-
-1. Build everything from audited source; never reference prebuilt upstream ARTEX images.
-2. Keep `selfupdate.Enabled = false` and `selfupdate.Repo = "failsafe-security/artex"`.
-3. Keep CORS credential-free (`Access-Control-Allow-Credentials` never set), console loopback-bound (`127.0.0.1:8787`), and recording proxy unpublished by default.
-4. Keep shipped code, prompts, UI copy, and docs in English (`go test ./internal/englishguard/...` must pass).
-5. Preserve offensive testing capabilities (root container parity, `nmap -sS`, Node 22, pinned Playwright/Chromium, skills, MCP) unless an explicit capability decision is made.
-
-## External Links
-
-- [FailSafe Website](https://getfailsafe.com)
-- [Managed Runs & GlassBreak](https://getfailsafe.com/contact-us)
-- [Upstream Repository](https://github.com/RuoJi6/ARTEX)
+1. Lantern tests authorized targets only, and it does not hide.
+2. Each JSON boundary has a closed CUE definition.
+3. Code obeys the adapted NASA Power of 10 rules, and prose obeys ASD-STE100.
+4. The API stays on localhost by default, and there is no Web UI and no self-update.
+5. `make check` passes.

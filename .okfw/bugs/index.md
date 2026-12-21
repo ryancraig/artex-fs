@@ -4,5 +4,5 @@
 
 ## Concepts
 
-* [Bug register](bug-register--01a28d6b3407.md) - Known defects and regressions tracked across ARTEX-FS phases.
+* [Bug register](bug-register--01a28d6b3407.md) - Known defects and regressions tracked across Lantern phases.
 

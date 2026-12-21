@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // CgroupV2Available reports whether the process can create per-command Linux
@@ -27,7 +27,7 @@ func CgroupV2Available() bool {
 
 func probeCgroupV2() (parentDir string, controllers map[string]bool) {
 	candidates := candidateCgroupParents()
-	prefix := fmt.Sprintf("artex-probe-%d-", os.Getpid())
+	prefix := fmt.Sprintf("lantern-probe-%d-", os.Getpid())
 	assert.That(prefix != "", "cgroup probe prefix must not be empty")
 	for _, dir := range candidates {
 		ctrls := readSubtreeControllers(dir)
@@ -166,7 +166,7 @@ func newCgroupScope(limitBytes int64, pidsLimit int) *cgroupScope {
 		(limitBytes <= 0 && !ctrls["pids"]) {
 		return nil
 	}
-	dir, err := os.MkdirTemp(parentDir, fmt.Sprintf("artex-cmd-%d-", os.Getpid()))
+	dir, err := os.MkdirTemp(parentDir, fmt.Sprintf("lantern-cmd-%d-", os.Getpid()))
 	if err != nil {
 		return nil
 	}

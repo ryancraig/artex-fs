@@ -9,9 +9,9 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/guard"
-	"github.com/ryancraig/lantern/intercept"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/guard"
+	"github.com/infrashift/lantern/intercept"
 )
 
 type approvalLifecycleCase struct {

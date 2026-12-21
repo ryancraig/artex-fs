@@ -1,4 +1,4 @@
--- ARTEX PostgreSQL schema (single source of truth)
+-- Lantern PostgreSQL schema (single source of truth)
 -- Idempotent: safe to run repeatedly (IF NOT EXISTS / OR REPLACE / DROP TRIGGER IF EXISTS).
 
 -- =====================================================================
@@ -1666,7 +1666,7 @@ CREATE INDEX IF NOT EXISTS idx_task_intelligence_assets ON task_intelligence USI
 ALTER TABLE task_intelligence ADD COLUMN IF NOT EXISTS credential_analysis JSONB;
 
 -- =====================================================================
--- MCP server (ARTEX acting as an MCP server so external agents can orchestrate tasks)
+-- MCP server (Lantern acting as an MCP server so external agents can orchestrate tasks)
 --   api_tokens       access tokens: long-lived, revocable, scope-limited; only the SHA-256 is stored and the plaintext is returned once at creation
 --   api_token_tasks  tasks created by a token, used for the concurrency / per-hour quotas
 --   mcp_audit_log    audit record of every tools/call

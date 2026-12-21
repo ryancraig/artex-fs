@@ -12,14 +12,7 @@ __pycache__/
 *.pyc
 *.pyo
 
-# frontend
-web/node_modules/
-web/out/
-web/.next/
-web/tsconfig.tsbuildinfo
-web/next-env.d.ts
-.vercel/
-web/public/demo-version.json
+# local overrides
 *.local
 
 # development tools
@@ -37,18 +30,7 @@ Thumbs.db
 # local tooling state
 .claude/
 
-# Single-binary build with the embedded frontend
-/artex
-# Intermediate files that one-click update leaves next to the executable
-# (staged binary / backup / failed version / upgrade marker)
-/artex.new
-/artex.new.sha256
-/artex.old
-/artex.failed
-/artex.upgrade.json
-/server/webui/dist/
-server/webui/dist/
-/dist/
+# Release archives
 dist/
 
 # Local runtime configuration and signing material (never commit)
@@ -73,3 +55,6 @@ keys/
 
 # Build output of zmake build
 /bin/
+
+# Test results of ci/go-tests-isolated.py
+/artifacts/

@@ -3,8 +3,8 @@ package server
 import (
 	"sync"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Broadcaster is a per-task in-process pub/sub for live activity events.

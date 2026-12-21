@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"log"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // refreshScopeGuardToolText updates the scope-guard text of the three scope tools

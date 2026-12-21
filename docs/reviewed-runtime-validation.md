@@ -57,7 +57,7 @@ comparison, and CI runs it on Linux.
 - Shell verification failure injection, entrypoint lifecycle and dependency
   preflight regressions run in CI.
 - The full embedded-UI Linux image is built from source and runs `make verify`.
-- An internal-network smoke test boots PostgreSQL and ARTEX, checks the UI,
+- An internal-network smoke test boots PostgreSQL and Lantern, checks the UI,
   authenticated API, rejected unauthenticated access, disabled updater,
   Puppeteer, MCP discovery and actual browser navigation to a local fixture,
   raw SYN scanning of the container's own listening port, graceful SIGTERM and
@@ -78,7 +78,7 @@ Source inspection and known-implant checks are useful evidence but cannot prove
 that a source tree, compiler, dependency, browser, image, or agent has no backdoor.
 This change adds no new model service or agent endpoint, and keeps the console
 loopback-only, proxy unpublished, default seccomp and `no-new-privileges`.
-ARTEX retains intentional shell, root, browser and network execution capabilities.
+Lantern retains intentional shell, root, browser and network execution capabilities.
 Use a disposable execution boundary and enforce engagement network scope outside
 the agent-controlled process. Release signing, SBOM/provenance verification and
 broader isolation remain separate work.

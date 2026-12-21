@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/alerts"
+	"github.com/infrashift/lantern/alerts"
+	"github.com/infrashift/lantern/db"
 )
 
 // Global setting keys (stored in the settings key-value table; no dedicated table needed).
@@ -18,7 +18,7 @@ const (
 	// one-click kill switch during maintenance, not as the feature's enabling condition - the real enabling condition is "is a channel configured".
 	settingNotifyEnabled = "notify_enabled"
 	// settingNotifyPublicBaseURL is the externally reachable address used to build finding-detail back-links
-	// (e.g. https://artex.example.com). When empty, messages carry no back-link button.
+	// (e.g. https://lantern.example.com). When empty, messages carry no back-link button.
 	// The project has no reusable external-address setting, so one is added here.
 	settingNotifyPublicBaseURL = "notify_public_base_url"
 	// settingNotifyDigestMinutes is the digest-mode interval (minutes).

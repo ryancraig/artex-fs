@@ -7,7 +7,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // AgentTrigger holds trigger conditions and messages for one custom agent.

@@ -10,9 +10,9 @@ import (
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	cueschema "github.com/ryancraig/lantern/internal/schema"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 // ToolSet gives an agent access to the asset and task graphs.

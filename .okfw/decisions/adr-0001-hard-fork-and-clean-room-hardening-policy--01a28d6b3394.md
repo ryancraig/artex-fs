@@ -7,7 +7,7 @@ tags:
   - "security"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "ARTEX-FS builds from audited source and enforces Infrashift quality gates."
+description: "Lantern builds from audited source and enforces Infrashift quality gates."
 ---
 
 # ADR-0001: Hard fork and clean-room hardening policy
@@ -18,7 +18,7 @@ description: "ARTEX-FS builds from audited source and enforces Infrashift qualit
 
 ## Context
 
-ARTEX-FS starts from FailSafe ARTEX v0.3.32-failsafe.3. Operators use it to test the security posture of SSHadowForge.
+Lantern starts from FailSafe ARTEX v0.3.32-failsafe.3. Operators use it to test the security posture of SSHadowForge.
 
 ## Decision
 

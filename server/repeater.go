@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/httpidentity"
+	"github.com/infrashift/lantern/internal/httpidentity"
 )
 
 const (

@@ -3,7 +3,7 @@ package server
 import (
 	"sync"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ExitRestart asks the start script to restart Lantern after a backup restore.

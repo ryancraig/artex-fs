@@ -6,9 +6,9 @@ import sys
 import time
 import uuid
 
-IMAGE = sys.argv[1] if len(sys.argv) > 1 else 'failsafe-security/artex:ci'
+IMAGE = sys.argv[1] if len(sys.argv) > 1 else 'infrashift/lantern:ci'
 PG_IMAGE = 'postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab'
-name = 'artex-smoke-' + uuid.uuid4().hex[:10]
+name = 'lantern-smoke-' + uuid.uuid4().hex[:10]
 pg, app, data, keys = (name + suffix for suffix in ('-pg', '-app', '-data', '-keys'))
 
 
@@ -48,17 +48,17 @@ try:
     for volume in (data, keys):
         docker('volume', 'create', volume)
     docker('run', '-d', '--name', pg, '--network', name,
-           '-e', 'POSTGRES_USER=artex', '-e', 'POSTGRES_PASSWORD=smoke-db-fixture',
-           '-e', 'POSTGRES_DB=artex', PG_IMAGE)
+           '-e', 'POSTGRES_USER=lantern', '-e', 'POSTGRES_PASSWORD=smoke-db-fixture',
+           '-e', 'POSTGRES_DB=lantern', PG_IMAGE)
     for attempt in range(60):
-        if docker('exec', pg, 'pg_isready', '-U', 'artex', check=False).returncode == 0:
+        if docker('exec', pg, 'pg_isready', '-U', 'lantern', check=False).returncode == 0:
             break
         time.sleep(1)
     else:
         raise RuntimeError('PostgreSQL did not become ready')
     docker('run', '-d', '--name', app, '--network', name,
            '--security-opt', 'no-new-privileges:true', '--shm-size=1g',
-           '-e', f'LANTERN_PG_DSN=postgres://artex:smoke-db-fixture@{pg}:5432/artex?sslmode=disable',
+           '-e', f'LANTERN_PG_DSN=postgres://lantern:smoke-db-fixture@{pg}:5432/lantern?sslmode=disable',
            '-v', data + ':/app/data', '-v', keys + ':/app/keys',
            '-v', str(Path(__file__).resolve().parent) + ':/ci:ro', IMAGE)
     for attempt in range(90):
@@ -66,13 +66,13 @@ try:
             break
         time.sleep(1)
     else:
-        raise RuntimeError('ARTEX did not become healthy')
+        raise RuntimeError('Lantern did not become healthy')
     expect(api('/'), 200)
     expect(api('/api/tasks'), 401)
-    password = 'ARTEX-smoke-fixture-2026!'
+    password = 'Lantern-smoke-fixture-2026!'
     token = expect(api('/api/auth/init', 'POST', {'password': password}), 200)['token']
-    expect(api('/api/auth/login', 'POST', {'username': 'ARTEX', 'password': 'wrong', 'captcha': 'smoke-canary'}), 401)
-    expect(api('/api/auth/login', 'POST', {'username': 'ARTEX', 'password': password}), 200)
+    expect(api('/api/auth/login', 'POST', {'username': 'LANTERN', 'password': 'wrong', 'captcha': 'smoke-canary'}), 401)
+    expect(api('/api/auth/login', 'POST', {'username': 'LANTERN', 'password': password}), 200)
     expect(api('/api/tasks', token=token), 200)
     update = expect(api('/api/update/check?force=1', token=token), 200)
     assert update['disabled'] is True and update['has_update'] is False
@@ -93,7 +93,7 @@ try:
             break
         time.sleep(1)
     else:
-        raise RuntimeError('ARTEX did not become healthy after restart')
+        raise RuntimeError('Lantern did not become healthy after restart')
     expect(api('/api/tasks', token=token), 200)
     print('Runtime smoke: embedded UI, PostgreSQL, auth, updater, browsers, raw scan, shutdown and persisted JWT passed')
 except Exception:

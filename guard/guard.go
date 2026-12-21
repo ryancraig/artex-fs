@@ -12,8 +12,8 @@ import (
 
 	"github.com/Autumn-27/norma/hook"
 
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const maxGuardAuditEntries = 2000
@@ -174,7 +174,7 @@ func (g *Guard) applyInterceptDecision(ctx context.Context, ev hook.Event, dec i
 // platform stopped the call rather than the target host.
 func systemBlockMessage(reason string) string {
 	assert.That(reason != "", "block reason must not be empty")
-	msg := "[ARTEX platform control - not a target defense] This call was blocked by the platform." +
+	msg := "[Lantern platform control - not a target defense] This call was blocked by the platform." +
 		" Reason: " + reason + ". This operation is prohibited."
 	assert.That(len(msg) > len(reason), "block message must include prefix")
 	return msg

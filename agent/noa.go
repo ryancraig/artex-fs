@@ -6,7 +6,7 @@ import (
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/noaadapter"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // enableNoa turns on model-driven context compact mode when enabled reports true.

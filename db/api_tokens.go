@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // SettingMCPServerEnabled controls access to the /mcp endpoint.
@@ -32,7 +32,7 @@ const (
 // API token prefix and validation bounds.
 const (
 	// APITokenPrefix marks generated MCP API tokens for secret scanners.
-	APITokenPrefix       = "artex_" + "mcp_"
+	APITokenPrefix       = "lantern_" + "mcp_"
 	MaxAPITokenNameRunes = 80
 	MaxAPITokenCompanies = 50
 	MaxAPITokenLimit     = 10000

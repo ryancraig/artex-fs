@@ -19,27 +19,27 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/ryancraig/lantern/internal/authz"
+	"github.com/infrashift/lantern/internal/authz"
 )
 
 const (
-	defaultAPIMaxBodyBytes   = 1 << 20
-	authRateLimitBurst       = 10
-	authRateLimitWindow      = time.Minute
-	authRateLimitMaxBuckets  = 4096
-	restoreHMACFileName      = ".restore-pending.hmac"
-	envAllowUnsafeAdmin      = "LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS"
-	envAuthMode              = "LANTERN_AUTH_MODE"
-	envAdminPassword         = "LANTERN_ADMIN_PASSWORD"
-	envAdminPasswordFile     = "LANTERN_ADMIN_PASSWORD_FILE"
-	envJWTTTL                = "LANTERN_JWT_TTL"
-	envACPJWKSURL            = "ACP_OATHKEEPER_JWKS_URL"
-	envACPIssuer             = "ACP_ISSUER"
-	envACPAudience           = "ACP_AUDIENCE"
-	envACPKetoReadURL        = "ACP_KETO_READ_URL"
-	envACPNamespace          = "ACP_NAMESPACE"
-	defaultHardenedJWTTTL    = 12 * time.Hour
-	maxHardenedJWTTTL        = 24 * time.Hour
+	defaultAPIMaxBodyBytes  = 1 << 20
+	authRateLimitBurst      = 10
+	authRateLimitWindow     = time.Minute
+	authRateLimitMaxBuckets = 4096
+	restoreHMACFileName     = ".restore-pending.hmac"
+	envAllowUnsafeAdmin     = "LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS"
+	envAuthMode             = "LANTERN_AUTH_MODE"
+	envAdminPassword        = "LANTERN_ADMIN_PASSWORD"
+	envAdminPasswordFile    = "LANTERN_ADMIN_PASSWORD_FILE"
+	envJWTTTL               = "LANTERN_JWT_TTL"
+	envACPJWKSURL           = "ACP_OATHKEEPER_JWKS_URL"
+	envACPIssuer            = "ACP_ISSUER"
+	envACPAudience          = "ACP_AUDIENCE"
+	envACPKetoReadURL       = "ACP_KETO_READ_URL"
+	envACPNamespace         = "ACP_NAMESPACE"
+	defaultHardenedJWTTTL   = 12 * time.Hour
+	maxHardenedJWTTTL       = 24 * time.Hour
 )
 
 type rateBucket struct {

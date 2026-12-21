@@ -14,7 +14,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ArchiveSnapshot holds the portable traffic subset for one task archive.

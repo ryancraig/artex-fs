@@ -28,8 +28,8 @@ import (
 	// Register the pure-Go sqlite driver for the traffic index database.
 	_ "modernc.org/sqlite"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const indexSchema = `

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestReviewInputIgnoresAuditHistoryAndPreservesCurrentCall(t *testing.T) {
@@ -18,7 +18,7 @@ func TestReviewInputIgnoresAuditHistoryAndPreservesCurrentCall(t *testing.T) {
 		{Kind: "tool_use", ToolUseID: "created", Tool: "Write", Text: `{"path":"prior-only.txt"}`},
 		{Kind: "tool_result", ToolUseID: "created", Text: "Created a new file"},
 		{Kind: "tool_use", ToolUseID: "denied", Tool: "Bash", Text: `{"command":"delete prior-only.txt"}`},
-		{Kind: "tool_result", ToolUseID: "denied", Text: "[ARTEX platform control - not a target defense] This call was blocked by the platform.", IsError: true},
+		{Kind: "tool_result", ToolUseID: "denied", Text: "[Lantern platform control - not a target defense] This call was blocked by the platform.", IsError: true},
 		{Kind: "tool_use", ToolUseID: "partial", Tool: "Bash", Text: `{}`},
 		{Kind: "tool_result", ToolUseID: "partial", Text: strings.Repeat("partial write ", 10000), IsError: true},
 		{Kind: "tool_result", ToolUseID: "partial", Text: "conflicting result"},

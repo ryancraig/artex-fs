@@ -8,7 +8,7 @@ tags:
   - "lint"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "How semscope and golangci-lint apply each NASA Power of 10 rule to ARTEX-FS Go code."
+description: "How semscope and golangci-lint apply each NASA Power of 10 rule to Lantern Go code."
 ---
 
 # NASA Power of 10 rule map for Go

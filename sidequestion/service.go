@@ -7,7 +7,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Service executes independent side questions without tools or failover chains.

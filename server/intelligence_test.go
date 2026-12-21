@@ -3,7 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 	"strings"
 	"testing"
 )

@@ -24,8 +24,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/httpidentity"
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/internal/httpidentity"
+	"github.com/infrashift/lantern/traffic"
 )
 
 const settingEgressProbeURL = "egress_probe_url"
@@ -56,7 +56,7 @@ func (m *Manager) egressProbes() []string {
 // nor a link-local address.
 //
 // The endpoint requires login but still has to be guarded: an agent can be lured by a target
-// page into calling it, and inside a container "the local machine" is ARTEX itself (the
+// page into calling it, and inside a container "the local machine" is Lantern itself (the
 // management port, cloud metadata at 169.254.169.254). **Private addresses are allowed on
 // purpose**: the main use of a custom probe service is an internal echo server, so blocking
 // 192.168/10/172.16 would defeat the feature.
@@ -554,7 +554,7 @@ func egressWarningDetails(rep egressReport, pending bool, savedProxy string) []p
 	// W5: inside a container 127.0.0.1 is the container itself and cannot reach a proxy on the host.
 	if isLoopbackProxy(rep.Configured) {
 		add("loopback_proxy", nil, "The proxy uses a loopback address (127.0.0.1 / localhost). "+
-			"If ARTEX runs in a container, 127.0.0.1 refers to the container itself and cannot reach a proxy on the host; "+
+			"If Lantern runs in a container, 127.0.0.1 refers to the container itself and cannot reach a proxy on the host; "+
 			"use a reachable host IP instead (such as http://192.168.x.x:port).")
 	}
 

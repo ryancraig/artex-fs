@@ -8,9 +8,9 @@ import (
 	"log"
 	"strings"
 
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
-	"github.com/ryancraig/lantern/internal/assert"
 )
 
 // BackupTable describes one table name, COPY column order, and row count.

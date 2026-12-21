@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	pgdb "github.com/ryancraig/lantern/db"
+	pgdb "github.com/infrashift/lantern/db"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -553,7 +553,7 @@ func (s *Server) stageBackupUpload(ctx context.Context, body io.Reader) (*backup
 func readBackupManifest(root string) (*backupManifest, error) {
 	raw, err := os.ReadFile(filepath.Join(root, backupManifestName))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errors.New("manifest.json is missing (not an ARTEX backup package, or the file is incomplete)")
+		return nil, errors.New("manifest.json is missing (not a Lantern backup package, or the file is incomplete)")
 	}
 	if err != nil {
 		return nil, err
@@ -563,7 +563,7 @@ func readBackupManifest(root string) (*backupManifest, error) {
 		return nil, fmt.Errorf("malformed manifest.json: %w", err)
 	}
 	if manifest.Format < 1 || manifest.Format > backupFormat {
-		return nil, fmt.Errorf("unsupported backup format version %d (the backup may come from a newer ARTEX version)", manifest.Format)
+		return nil, fmt.Errorf("unsupported backup format version %d (the backup may come from a newer Lantern version)", manifest.Format)
 	}
 	if len(manifest.Tables) == 0 {
 		return nil, errors.New("the backup contains no database tables")

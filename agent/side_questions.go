@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/norma/agentcore"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/sidequestion"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
 func attachSideCapture(ctx context.Context, opts *agentcore.Options) context.Context {

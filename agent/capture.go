@@ -10,10 +10,10 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/sidequestion"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
 // captureRun runs one prompt on a new session and emits coalesced activity records.

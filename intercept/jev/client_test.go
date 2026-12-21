@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/intercept"
+	"github.com/infrashift/lantern/intercept"
 )
 
 func mustWriteTestResponse(t *testing.T, w http.ResponseWriter, body string) {

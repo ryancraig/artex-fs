@@ -1,6 +1,6 @@
 ---
 name: nuclei-scan
-description: Use this skill when running targeted Nuclei vulnerability scans and ingesting results cleanly into ARTEX.
+description: Use this skill when running targeted Nuclei vulnerability scans and ingesting results cleanly into Lantern.
 ---
 
 # Nuclei Targeted Vulnerability Scanning
@@ -26,7 +26,7 @@ Run targeted, low-noise Nuclei scans against in-scope HTTP/network services, wri
    - When the task has authenticated cookies/headers, pass `-H "Cookie: ..."` or `-H "Authorization: ..."`.
 
 3. **Ingest deterministically with `ingest_scan_output`**:
-   - Call `ingest_scan_output(path="nuclei.jsonl", format="nuclei")` so ARTEX parses every JSONL hit, upserts discovered services/endpoints into the asset graph, and returns a compact summary of matched templates, severities, and URLs without filling your context window with raw JSON.
+   - Call `ingest_scan_output(path="nuclei.jsonl", format="nuclei")` so Lantern parses every JSONL hit, upserts discovered services/endpoints into the asset graph, and returns a compact summary of matched templates, severities, and URLs without filling your context window with raw JSON.
 
 4. **Verify every hit before calling `report_finding`**:
    - **Never report a raw Nuclei template match directly as a confirmed finding.**

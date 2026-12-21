@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // EnvToolMemoryLimitMB and related constants configure per-command tool guards.

@@ -7,12 +7,12 @@ func TestParseTargetStripsProsePunctuation(t *testing.T) {
 		text string
 		host string
 	}{
-		{`In scope: https://getfailsafe.com, https://app.getfailsafe.com`, "getfailsafe.com"},
-		{`https://getfailsafe.com.`, "getfailsafe.com"},
-		{`(see https://app.getfailsafe.com/login)`, "app.getfailsafe.com"},
-		{`target: https://getfailsafe.com;`, "getfailsafe.com"},
-		{`"https://getfailsafe.com"`, "getfailsafe.com"},
-		{`https://getfailsafe.com/path,`, "getfailsafe.com"},
+		{`In scope: https://example.com, https://app.example.com`, "example.com"},
+		{`https://example.com.`, "example.com"},
+		{`(see https://app.example.com/login)`, "app.example.com"},
+		{`target: https://example.com;`, "example.com"},
+		{`"https://example.com"`, "example.com"},
+		{`https://example.com/path,`, "example.com"},
 	}
 	for _, tc := range cases {
 		_, host, _, ok := parseTarget(tc.text)

@@ -1,53 +1,32 @@
-# Contributing to FailSafe ARTEX
+# Contribute to Lantern
 
-Thank you for contributing to FailSafe ARTEX. We welcome bug fixes, performance improvements, tests, and documentation updates that make ARTEX faster, safer to operate, and more effective for authorized security testing.
+## Rules
 
-## Design Principles
+1. **Sanctioned testing only.** Do not add a feature that hides Lantern from the owner of a target.
+2. **Contracts are CUE.** Each JSON boundary has a closed definition in `schema/`. An unknown field is an error.
+3. **Code obeys the NASA Power of 10 rules.** ADR-0006 in `.okfw/decisions` adapts the rules to Go.
+4. **Documents and code comments obey ASD-STE100.** Add a word to `vocabulary.cue` only when it names a concept, a tool or a standard.
+5. **The language is English.** `internal/englishguard` checks this. Put each exception, with its reason, in `ci/english_allowlist.txt`.
+6. **No secrets in Git.** Keep `.env.safe`, `config.json`, `data/` and keys out of each commit.
+7. **No prebuilt upstream images.** Pin each dependency.
 
-1. **Preserve vulnerability-finding capability.** Security hardening must protect the operator and host without crippling authorized reconnaissance, exploitation verification, or pivoting.
-2. **No backdoors or silent supply-chain drift.** Base images, Playwright packages, and the `api-recon` runtime are pinned explicitly. Never introduce prebuilt upstream ARTEX images, unpinned runtime installers, or remote self-update endpoints.
-3. **English-only shipped source.** All shipped Go code, web console copy, prompts, tool descriptions, skills, and documentation must be in English. `go test ./internal/englishguard/...` enforces this; functional non-English matchers (e.g., provider error strings or target-site heuristics) require a justified entry in [`ci/english_allowlist.txt`](ci/english_allowlist.txt).
-4. **Never commit local run artifacts or secrets.** Keep `.env.safe`, `config.json`, `data/`, keys, and engagement artifacts out of Git.
+## Make a change
 
-## Local Development & Verification
+1. Make a branch from `main`. Keep one subject in each branch.
+2. Add tests for the change.
+3. Run `make check` and `make test`. Both must pass.
+4. Record a design decision as an ADR in `.okfw/decisions`.
+5. Open a pull request. Name each check that you did not run.
 
-### Go Backend
+## Run the store tests
 
-```bash
-# Static analysis
-go vet ./...
-
-# Unit tests (no database required for non-PG packages)
-go test ./intercept/... ./llmhttp/... ./oast/... ./traffic/... ./internal/englishguard/... ./replay/...
-
-# Full suite against a disposable PostgreSQL database
-LANTERN_PG_DSN=postgres://artex:password@127.0.0.1:5432/artex_test?sslmode=disable go test ./...
-```
-
-### Web Console
+Some tests need PostgreSQL. This command gives each test its own database and process:
 
 ```bash
-cd web
-npm ci --ignore-scripts
-npx tsc --noEmit
-npm run build:static
+LANTERN_TEST_ADMIN_DSN='postgres://user:password@127.0.0.1:5432/postgres?sslmode=disable' \
+  python3 ci/go-tests-isolated.py --jobs 4
 ```
 
-### Docker Image & Implant Verification
+## Report a security problem
 
-```bash
-make build
-make verify
-```
-
-## Submitting a Pull Request
-
-1. Fork or branch from `main` with a focused scope — avoid mixing unrelated refactors or upstream syncs into feature/fix PRs.
-2. Add focused tests covering any bug fix or new behavior.
-3. Verify `go vet ./...`, `go test ./internal/englishguard/...`, and affected test suites pass.
-4. Fill out the PR checklist honestly, noting any checks not run locally.
-5. For upstream syncs from `RuoJi6/ARTEX`, follow [`UPSTREAM.md`](UPSTREAM.md) and include an audit report under [`audit/`](audit/).
-
-## Reporting Security Issues
-
-Do **not** open a public issue or PR for security vulnerabilities. Follow [`SECURITY.md`](SECURITY.md) for private disclosure.
+Do not open a public issue. Obey [SECURITY.md](SECURITY.md).

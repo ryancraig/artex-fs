@@ -5,7 +5,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ErrScopeNotDiscovered marks an agent scope write that this task does not back.

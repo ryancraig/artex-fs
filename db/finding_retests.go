@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // FindingRetestAgentKey identifies the retest agent in conversations.

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
+	"github.com/infrashift/lantern/agent"
 )
 
 func TestEngineDeleteBarrierRejectsNewTaskOperations(t *testing.T) {

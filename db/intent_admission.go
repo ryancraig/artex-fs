@@ -3,7 +3,7 @@ package db
 import (
 	"fmt"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // DiscardOpenIntent removes an unclaimed intent and its activity when a task cannot start.

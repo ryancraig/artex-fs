@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // LogLine is one backend log entry returned by the /api/logs endpoints.

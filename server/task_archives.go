@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	pgdb "github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/agent"
+	pgdb "github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/traffic"
 )
 
 const taskArchivePollInterval = 2 * time.Second

@@ -1,6 +1,6 @@
 package agent
 
-import "github.com/ryancraig/lantern/internal/assert"
+import "github.com/infrashift/lantern/internal/assert"
 
 // autoDefaultTmpl defines the built-in system prompt for the Auto operator agent.
 const autoDefaultTmpl = `You are **Auto**, the "operations assistant" of this penetration-testing platform. You do not pentest yourself; instead you **operate the platform with tools** and get things done according to the user's instructions.

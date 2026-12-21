@@ -7,13 +7,13 @@ tags:
   - "quality"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "Known defects and regressions tracked across ARTEX-FS phases."
+description: "Known defects and regressions tracked across Lantern phases."
 ---
 
 # Bug register
 
 
-This register tracks bugs and regressions found during ARTEX-FS hardening and testing.
+This register tracks bugs and regressions found during Lantern hardening and testing.
 
 ## Open bugs
 
@@ -22,4 +22,9 @@ This register tracks bugs and regressions found during ARTEX-FS hardening and te
 | BUG-001 | `Dockerfile.safe` | Runtime image omits `openssh-client` and `openssl`, so SSH and mTLS probes fail. | Closed (Phase 4) |
 | BUG-002 | `config/config.go` | `config.Load()` ignores JSON parse errors and returns a zero struct. | Closed (Phase 2) |
 | BUG-003 | `agent/tools.go` | Multiple tool handlers ignore `json.Unmarshal` errors instead of returning repair errors. | Closed (Phase 2) |
-| BUG-004 | `agent/prompt.go` | Per-second `{{.Now}}` in system prompts breaks LLM prompt-cache reuse. | Closed (Phase 5) |
+| BUG-004 | `agent/prompt.go` | Per-second `{{.Now}}` in system prompts breaks LLM prompt-cache reuse. | Open: the value now changes each hour, and each change breaks the cache |
+| BUG-005 | `db/assets.go` | `rootDomainOrSelf` used the apex result as a success flag, so each subdomain became its own root domain. | Closed |
+| BUG-006 | `schema/tools.cue` | Four input definitions were ambiguous, so valid intents, facts, goals and constraints were refused. | Closed |
+| BUG-007 | `server/finding_workflow.go` | Startup migrations used the server context, so a stop during startup left them incomplete. | Closed |
+| BUG-008 | `server` tests | The test package did not compile, so its tests did not run. | Closed |
+| BUG-009 | `agent/worker.go` | `pruneWorkerOverview` removes keys that do not exist and tests for the wrong list type. | Open |

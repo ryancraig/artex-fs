@@ -8,7 +8,7 @@ tags:
   - "standards"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "The ASD-STE100 rules for ARTEX-FS documents and code comments, and the lexiscope gate."
+description: "The ASD-STE100 rules for Lantern documents and code comments, and the lexiscope gate."
 ---
 
 # ASD-STE100 style guide

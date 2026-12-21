@@ -24,7 +24,7 @@ func singleMsg() Message {
 			Severity:  "high",
 			Summary:   "parameter id\nnot filtered, leading to injection",
 			Assets:    []string{"a.example.com", "b.example.com"},
-			DetailURL: "https://artex.local/function/findings/detail?id=42",
+			DetailURL: "https://lantern.local/function/findings/detail?id=42",
 		}},
 	}
 }
@@ -32,7 +32,7 @@ func singleMsg() Message {
 // batchMsg builds a CJK digest message for byte-limit and rune-limit tests.
 // Tests in pack_test.go match the "漏洞N" item names directly.
 func batchMsg(n int) Message {
-	m := Message{Batch: true, WindowMinutes: 30, HomeURL: "https://artex.local/function/findings"}
+	m := Message{Batch: true, WindowMinutes: 30, HomeURL: "https://lantern.local/function/findings"}
 	for i := 0; i < n; i++ {
 		m.Items = append(m.Items, Item{
 			FindingID: int64(i + 1),
@@ -122,7 +122,7 @@ func TestDingTalkSendsActionCardWhenLinkPresent(t *testing.T) {
 			t.Fatalf("with a deep link an actionCard should be sent, got %v", body["msgtype"])
 		}
 		card := mustMapField(t, body, "actionCard")
-		if card["singleURL"] != "https://artex.local/function/findings/detail?id=42" {
+		if card["singleURL"] != "https://lantern.local/function/findings/detail?id=42" {
 			t.Errorf("deep link lost: %v", card["singleURL"])
 		}
 	})
@@ -214,7 +214,7 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 			t.Fatalf("missing signing parameters: %v", body)
 		}
 		elements := mustSliceField(t, card, "elements")
-		if !hasFeishuActionURL(t, elements, "https://artex.local/function/findings/detail?id=42") {
+		if !hasFeishuActionURL(t, elements, "https://lantern.local/function/findings/detail?id=42") {
 			t.Fatal("the card has no button pointing to the details page")
 		}
 	})
@@ -352,11 +352,11 @@ func TestWebhookValidateCatchesBadConfigEarly(t *testing.T) {
 }
 
 func TestEmailMessageIsWellFormed(t *testing.T) {
-	msg, err := buildEmailMessage("artex@example.com", []string{"a@example.com", "b@example.com"}, singleMsg())
+	msg, err := buildEmailMessage("lantern@example.com", []string{"a@example.com", "b@example.com"}, singleMsg())
 	if err != nil {
 		t.Fatalf("failed to assemble the email: %v", err)
 	}
-	if !strings.HasPrefix(msg, "From: artex@example.com\r\n") {
+	if !strings.HasPrefix(msg, "From: lantern@example.com\r\n") {
 		t.Fatalf("From header is wrong:\n%s", msg)
 	}
 	if !strings.Contains(msg, "To: a@example.com, b@example.com\r\n") {
@@ -398,7 +398,7 @@ func TestEmailEscapesStructuralInjection(t *testing.T) {
 			Severity:  "high",
 			Name:      `<script>alert(1)</script>`,
 			Summary:   "a & b > c",
-			DetailURL: `https://artex.local/x?a="onmouseover=alert(1)`,
+			DetailURL: `https://lantern.local/x?a="onmouseover=alert(1)`,
 		}},
 	}
 	html := htmlBody(m, 0)

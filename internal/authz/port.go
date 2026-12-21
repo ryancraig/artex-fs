@@ -1,10 +1,10 @@
-// Package authz defines caller identity and permission ports for ARTEX-FS.
+// Package authz defines caller identity and permission ports for Lantern.
 package authz
 
 import (
 	"context"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Mode selects the active authentication mechanism.
@@ -17,7 +17,7 @@ const (
 	ModeACP Mode = "acp"
 )
 
-// Action names one ARTEX-FS operation checked by an Authorizer.
+// Action names one Lantern operation checked by an Authorizer.
 type Action string
 
 const (

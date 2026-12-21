@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestFindingFingerprintDeterministicAndCollisionSafe(t *testing.T) {

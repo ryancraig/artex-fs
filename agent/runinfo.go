@@ -3,8 +3,8 @@ package agent
 import (
 	"context"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // RunInfo identifies the task, graph, intent, and directories for one run.

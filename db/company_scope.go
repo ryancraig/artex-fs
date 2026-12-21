@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )

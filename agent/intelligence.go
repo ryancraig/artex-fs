@@ -6,8 +6,8 @@ import (
 	"fmt"
 
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 func intelligenceEnabled(ctx context.Context) bool {

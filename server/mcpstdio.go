@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/internal/toolguard"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/mcp"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/internal/toolguard"
 )
 
 type stdioRPCRequest struct {

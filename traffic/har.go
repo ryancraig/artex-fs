@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const (
@@ -50,13 +50,13 @@ type harCreator struct {
 }
 
 type harEntry struct {
-	ArtexExchangeID string      `json:"_artexExchangeId,omitempty"`
-	StartedDateTime string      `json:"startedDateTime"`
-	Time            float64     `json:"time"`
-	Request         harRequest  `json:"request"`
-	Response        harResponse `json:"response"`
-	Cache           struct{}    `json:"cache"`
-	Timings         harTimings  `json:"timings"`
+	LanternExchangeID string      `json:"_lanternExchangeId,omitempty"`
+	StartedDateTime   string      `json:"startedDateTime"`
+	Time              float64     `json:"time"`
+	Request           harRequest  `json:"request"`
+	Response          harResponse `json:"response"`
+	Cache             struct{}    `json:"cache"`
+	Timings           harTimings  `json:"timings"`
 }
 
 type harRequest struct {
@@ -518,9 +518,9 @@ func buildExportHAREntry(m ExchangeMeta, reqHead string, reqBody []byte, respHea
 		}
 	}
 	entry := harEntry{
-		ArtexExchangeID: m.ID,
-		StartedDateTime: time.Unix(m.TS, 0).UTC().Format(time.RFC3339),
-		Time:            0,
+		LanternExchangeID: m.ID,
+		StartedDateTime:   time.Unix(m.TS, 0).UTC().Format(time.RFC3339),
+		Time:              0,
 		Request: harRequest{
 			Method:      m.Method,
 			URL:         m.URL,
@@ -645,7 +645,7 @@ func decodeHARResponseBody(c harContent) ([]byte, error) {
 func deterministicHARID(entry harEntry, ts int64, method, cleanURL string, reqBody, respBody []byte) string {
 	assert.That(method != "" && cleanURL != "", "HAR ID requires HTTP method and URL")
 	var buf bytes.Buffer
-	_, err := fmt.Fprintf(&buf, "%s|%d|%s|%s|%d|", strings.TrimSpace(entry.ArtexExchangeID), ts, method, cleanURL, entry.Response.Status)
+	_, err := fmt.Fprintf(&buf, "%s|%d|%s|%s|%d|", strings.TrimSpace(entry.LanternExchangeID), ts, method, cleanURL, entry.Response.Status)
 	assert.That(err == nil, "bytes.Buffer Fprintf cannot fail")
 	buf.Write(reqBody)
 	buf.WriteByte('|')

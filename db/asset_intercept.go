@@ -3,7 +3,7 @@ package db
 import (
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // AssetInterceptRule holds one global or task-level target asset intercept rule.

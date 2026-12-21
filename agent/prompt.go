@@ -6,8 +6,8 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/untrusted"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/untrusted"
 )
 
 const opsecPromptBlock = `[OPSEC rules (hard constraints, second only to the authorized scope and the task's operation constraints)]

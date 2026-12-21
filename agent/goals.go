@@ -12,8 +12,8 @@ import (
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const goalsDefaultTmpl = `You are a penetration-testing goal decomposer. Your job is to identify, from the user's input, **the final outcomes to be achieved**, not to plan attack steps.

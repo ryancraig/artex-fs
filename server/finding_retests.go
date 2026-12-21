@@ -14,10 +14,10 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request) {

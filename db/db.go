@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/infrashift/lantern/config"
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // Register the pgx database/sql driver.
-	"github.com/ryancraig/lantern/config"
-	"github.com/ryancraig/lantern/internal/assert"
 )
 
 //go:embed schema.sql

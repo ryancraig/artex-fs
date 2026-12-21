@@ -17,10 +17,10 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/internal/toolguard"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/toolguard"
 )
 
 // WebSearchOpts configures the optional web search backend for agent runs.

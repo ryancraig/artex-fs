@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/infrashift/lantern/db"
 )
 
 // Platform operation tools (for the built-in Auto agent): create/modify skills, custom tools and

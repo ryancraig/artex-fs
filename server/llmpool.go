@@ -6,10 +6,10 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
-	"github.com/ryancraig/lantern/agent"
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	"github.com/ryancraig/lantern/llmpool"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/llmpool"
 )
 
 // Server setup for LLM failover pools.

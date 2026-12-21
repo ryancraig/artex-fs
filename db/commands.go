@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // CommandRecord is one paired tool_use and tool_result row from activity.

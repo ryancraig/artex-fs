@@ -5,7 +5,7 @@ import (
 	"log"
 	"sync"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // taskWorkerPool owns the wanted plan and all live loops.

@@ -11,11 +11,11 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const (
-	backgroundArg     = "--artex-internal-background-tool"
+	backgroundArg     = "--lantern-internal-background-tool"
 	backgroundExe     = "_LANTERN_BG_EXE"
 	backgroundCommand = "_LANTERN_BG_COMMAND"
 	backgroundTimeout = "_LANTERN_BG_TIMEOUT"

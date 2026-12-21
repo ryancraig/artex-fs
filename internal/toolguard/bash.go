@@ -14,10 +14,10 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// NewBash keeps the SDK permission floor and runs commands through ARTEX's guard.
+// NewBash keeps the SDK permission floor and runs commands through Lantern's guard.
 func NewBash() actool.CoreTool {
 	base := actool.NewBash()
 	assert.That(base != nil, "base bash tool must not be nil")

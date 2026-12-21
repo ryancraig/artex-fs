@@ -1,7 +1,7 @@
 package agent
 
 import (
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 // BoolResolver returns a boolean runtime toggle.

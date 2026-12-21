@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/traffic"
 )
 
 func repeaterTestSend(t *testing.T, s *Server, payload any) (int, repeaterSendResponse, string) {
@@ -429,7 +429,7 @@ func TestRepeaterHonorsExplicitHTTPVersion(t *testing.T) {
 	}
 }
 
-func TestRepeaterExplicitHTTP2Cleartext(t *testing.T) {
+func TestRepeaterExplicitHTTP2Clelanternt(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Proto) }))
 	srv.Config.Protocols = new(http.Protocols)

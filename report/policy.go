@@ -7,15 +7,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/internal/assert"
-	cueschema "github.com/ryancraig/lantern/internal/schema"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 const (
-	// EnvelopeAPIVersion is the canonical Infrashift API version for ARTEX reports.
+	// EnvelopeAPIVersion is the canonical Infrashift API version for Lantern reports.
 	EnvelopeAPIVersion = "lantern.infrashift.io/v1"
-	// EnvelopeKind is the canonical kind for ARTEX pentest reports.
+	// EnvelopeKind is the canonical kind for Lantern pentest reports.
 	EnvelopeKind = "PentestReport"
 )
 

@@ -3,7 +3,7 @@ package db
 import (
 	"fmt"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // legacyBuiltinPrefix matches persisted rule names from earlier builds.

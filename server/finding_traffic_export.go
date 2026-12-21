@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/evidence"
-	"github.com/ryancraig/lantern/report"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/evidence"
+	"github.com/infrashift/lantern/report"
 )
 
 type exportedScreenshot struct {

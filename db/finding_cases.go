@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ErrFindingCaseConflict reports a stale version or state conflict on a finding group.

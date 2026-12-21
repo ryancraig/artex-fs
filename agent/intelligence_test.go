@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func verifyDisabledIntelligenceTools(ctx context.Context, t *testing.T, ts *ToolSet) {

@@ -17,8 +17,8 @@ import (
 	"cuelang.org/go/cue/parser"
 	cuejson "cuelang.org/go/encoding/json"
 
-	"github.com/ryancraig/lantern/internal/assert"
-	cueschema "github.com/ryancraig/lantern/schema"
+	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/schema"
 )
 
 const (

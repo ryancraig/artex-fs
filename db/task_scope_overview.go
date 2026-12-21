@@ -1,6 +1,6 @@
 package db
 
-import "github.com/ryancraig/lantern/internal/assert"
+import "github.com/infrashift/lantern/internal/assert"
 
 // TaskCompanyScope holds bounded scope rules for one company linked to a task.
 type TaskCompanyScope struct {

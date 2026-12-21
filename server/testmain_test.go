@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // DirectSourceStore pairs one directly linked source task with its exploration store.

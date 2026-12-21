@@ -14,12 +14,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/guard"
-	"github.com/ryancraig/lantern/intercept"
-	"github.com/ryancraig/lantern/intercept/jev"
-	"github.com/ryancraig/lantern/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/guard"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/intercept/jev"
+	"github.com/infrashift/lantern/llmrec"
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge

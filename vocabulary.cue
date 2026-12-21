@@ -1,4 +1,4 @@
-// The vocabulary of the ARTEX-FS repository: technical terms of this
+// The vocabulary of the Lantern repository: technical terms of this
 // project that the lexiscope rules STE-100-06 and STE-100-07 do not report.
 // The doc-lint gate loads this file over the built-in ste-100 ruleset:
 //
@@ -16,7 +16,7 @@ vocabulary: {
 
 	// Power of 10 and linter terms (ADR-0006).
 	adaptation:  true // a Power of 10 rule as ADR-0006 adapts it for Go
-	deviation:   true // a Power of 10 rule that ARTEX-FS adapts
+	deviation:   true // a Power of 10 rule that Lantern adapts
 	suppression: true // a semscope allow comment or SARIF suppression entry
 	ratchet:     true // the clean-path gate that stops regressions
 	violation:   true // a policy or linter rule breach
@@ -26,7 +26,7 @@ vocabulary: {
 	authorization:  true // permission check (keto-cue or scope policy)
 	delegation:     true // human delegator to AI agent authority chain
 	hardening:      true // security controls on the API, container and runtime
-	isolation:      true // failure-domain separation between ARTEX-FS and targets
+	isolation:      true // failure-domain separation between Lantern and targets
 	specification:  true // formal standard such as OASIS SARIF 2.1.0
 	fingerprint:    true // deterministic SHA-256 finding identifier
 	remediation:    true // fix guidance for a confirmed vulnerability

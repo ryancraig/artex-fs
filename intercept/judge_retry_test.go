@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
+	"github.com/infrashift/lantern/db"
 )
 
 type testReviewerFunc func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)

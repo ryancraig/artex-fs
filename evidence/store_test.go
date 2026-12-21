@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ryancraig/lantern/db"
-	"github.com/ryancraig/lantern/traffic"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/traffic"
 )
 
 type blockingRestoreHook struct {

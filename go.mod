@@ -1,4 +1,4 @@
-module github.com/ryancraig/lantern
+module github.com/infrashift/lantern
 
 go 1.26.10
 

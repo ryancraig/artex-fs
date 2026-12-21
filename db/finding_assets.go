@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // FindingUnassignedAsset is the sentinel key for findings with no linked asset.

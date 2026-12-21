@@ -13,7 +13,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
-	"github.com/ryancraig/lantern/sidequestion"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
 type sideAgentProvider struct {
