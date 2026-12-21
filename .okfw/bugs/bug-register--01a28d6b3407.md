@@ -27,4 +27,4 @@ This register tracks bugs and regressions found during Lantern hardening and tes
 | BUG-006 | `schema/tools.cue` | Four input definitions were ambiguous, so valid intents, facts, goals and constraints were refused. | Closed |
 | BUG-007 | `server/finding_workflow.go` | Startup migrations used the server context, so a stop during startup left them incomplete. | Closed |
 | BUG-008 | `server` tests | The test package did not compile, so its tests did not run. | Closed |
-| BUG-009 | `agent/worker.go` | `pruneWorkerOverview` removes keys that do not exist and tests for the wrong list type. | Open |
+| BUG-009 | `agent/worker_overview.go` | `pruneWorkerOverview` removed keys that do not exist and tested for the wrong list type. It now keeps the intent chain and its assets. It stays off by default until the evaluation set measures it. | Fixed |

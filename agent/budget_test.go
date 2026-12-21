@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/infrashift/lantern/db"
 )
 
 func TestParseRunBudgetDefaultsAndTracking(t *testing.T) {
@@ -31,19 +33,15 @@ func TestParseRunBudgetDefaultsAndTracking(t *testing.T) {
 
 func TestWorkerScopedOverviewAndBudgetTurns(t *testing.T) {
 	t.Setenv("LANTERN_WORKER_SCOPED_OVERVIEW", "1")
-	data := map[string]any{
-		"coverage":  map[string]any{"x": 1},
-		"history":   []any{"old1", "old2"},
-		"dead_ends": []any{"d1"},
-		"findings":  []any{"f1"},
-		"assets":    make([]any, 20),
+	intent := &db.Node{ID: 7, Payload: []byte(`{"summary":"test /search","asset_ids":[100]}`)}
+	rendered := renderWorkerGraphOverview(sampleOverview(), intent)
+	for _, want := range []string{`"goals"`, `"finding_list"`, `"open_intents_omitted":30`, `"cold_digests_omitted":2`, "related to intent 7"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("the scoped overview has no %s: %s", want, rendered)
+		}
 	}
-	rendered := renderWorkerGraphOverview(data)
-	if strings.Contains(rendered, `"history"`) || strings.Contains(rendered, `"dead_ends"`) {
-		t.Fatalf("expected bloated keys pruned in scoped overview: %s", rendered)
-	}
-	if !strings.Contains(rendered, `"findings"`) {
-		t.Fatalf("expected findings retained in scoped overview: %s", rendered)
+	if strings.Contains(rendered, `"coverage"`) || strings.Contains(rendered, `"related_tasks":`) {
+		t.Fatalf("the scoped overview kept a block that it replaces with a count: %s", rendered)
 	}
 
 	budgetPath := filepath.Join(t.TempDir(), "budget.json")

@@ -307,10 +307,14 @@ func renderIntentTask(intent *db.Node) string {
 	return out
 }
 
-func renderWorkerGraphOverview(data map[string]any) string {
+// renderWorkerGraphOverview renders the task overview for the worker of intent.
+// With LANTERN_WORKER_SCOPED_OVERVIEW, it keeps only the parts related to intent.
+func renderWorkerGraphOverview(data map[string]any, intent *db.Node) string {
 	delete(data, "coverage")
-	if isWorkerScopedOverviewEnabled() {
-		pruneWorkerOverview(data)
+	scope := ""
+	if isWorkerScopedOverviewEnabled() && intent != nil {
+		pruneWorkerOverview(data, intent.ID, intentAssetIDs(intent))
+		scope = describeScope(intent.ID) + "\n"
 	}
 	b, err := json.Marshal(data)
 	if err != nil {
@@ -319,7 +323,7 @@ func renderWorkerGraphOverview(data map[string]any) string {
 	assert.That(len(b) > 0, "marshaled worker overview must not be empty")
 	return "\n\n[Global exploration situation (read-only; helps you see your own intent within the big picture)]:\n" +
 		"Below is the current exploration overview of the whole task. It serves two purposes: first, to know what others have already found so that you do not repeat it; second, so that while exploring your own intent you can relate it to the global picture.\n" +
-		"**Thinking divergently is good**: while exploring this intent, feel free to think deeply and make plenty of associations. The only line is — do not actually go and execute other intents (that is the business of other workers, scheduled by the Planner). Whenever an association leads you to a valuable lead (a linkage across assets, a suspected entry to another exploit chain, something suspicious at the global level), **be sure to write it into a fact and hand it to the Planner** — this is an important output of yours, not something optional. Better to report one item too many and let the Planner judge than to swallow it yourself.\n" +
+		scope + "**Thinking divergently is good**: while exploring this intent, feel free to think deeply and make plenty of associations. The only line is — do not actually go and execute other intents (that is the business of other workers, scheduled by the Planner). Whenever an association leads you to a valuable lead (a linkage across assets, a suspected entry to another exploit chain, something suspicious at the global level), **be sure to write it into a fact and hand it to the Planner** — this is an important output of yours, not something optional. Better to report one item too many and let the Planner judge than to swallow it yourself.\n" +
 		string(b)
 }
 
@@ -338,23 +342,6 @@ func effectiveWorkerMaxTurns(configured int) int {
 	}
 	assert.That(b.MaxTurnsPerIntent > 0, "budget max turns must be positive")
 	return b.MaxTurnsPerIntent
-}
-
-func pruneWorkerOverview(data map[string]any) {
-	assert.That(data != nil, "worker overview map must not be nil")
-	const maxItems = 12
-	delete(data, "history")
-	delete(data, "recent_intents")
-	delete(data, "dead_ends")
-	for k, v := range data {
-		if k == "goals" || k == "credentials" || k == "findings" || k == "hints" {
-			continue
-		}
-		if list, ok := v.([]any); ok && len(list) > maxItems {
-			data[k] = list[len(list)-maxItems:]
-		}
-	}
-	assert.That(data["history"] == nil && data["dead_ends"] == nil, "pruned overview must drop history and dead ends")
 }
 
 type intentTaggedEmitter struct {
@@ -420,7 +407,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}()
 
 	alreadyRecorded := w.resumeWorkerSession(s, opts.SessionID, requestID, def.UnlockSkill)
-	input := buildWorkerInput(ctx, tsx, s.Messages(), alreadyRecorded, requestID, message)
+	input := buildWorkerInput(ctx, tsx, intent, s.Messages(), alreadyRecorded, requestID, message)
 	var emitWrap ActivityEmitter
 	if emit != nil {
 		emitWrap = intentTaggedEmitter{intentID: intent.ID, worker: name, inner: emit}
@@ -575,7 +562,7 @@ func (w *Worker) resumeWorkerSession(s *agentcore.Session, sessionID, requestID 
 	return alreadyRecorded
 }
 
-func buildWorkerInput(ctx context.Context, tsx *ToolSet, msgs []llm.Message, alreadyRecorded bool, requestID, message string) string {
+func buildWorkerInput(ctx context.Context, tsx *ToolSet, intent *db.Node, msgs []llm.Message, alreadyRecorded bool, requestID, message string) string {
 	assert.That(ctx != nil, "context must not be nil")
 	assert.That(tsx != nil, "tool set must not be nil")
 	var input string
@@ -584,7 +571,7 @@ func buildWorkerInput(ctx context.Context, tsx *ToolSet, msgs []llm.Message, alr
 			input = "Continue executing."
 		}
 	} else {
-		input = renderWorkerGraphOverview(tsx.graphOverviewDataWithOptions(ctx, false))
+		input = renderWorkerGraphOverview(tsx.graphOverviewDataWithOptions(ctx, false), intent)
 		if strings.TrimSpace(input) == "" {
 			input = "Start executing the intent assigned to you in the system prompt: do only it, produce only facts, assets and findings, and stop when done."
 		}
