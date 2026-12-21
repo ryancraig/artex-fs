@@ -38,6 +38,7 @@ vocabulary: {
 	postcondition:  true // Power of 10 rule 5 check after execution
 	transaction:    true // PostgreSQL or SQLite atomic unit
 	ingestion:      true // deterministic scan-output parsing
+	injection:      true // a weakness class such as SQL injection (CWE-89)
 
 	// Model API request fields.
 	thinking:     true // the thinking field of an Anthropic request

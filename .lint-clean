@@ -5,6 +5,7 @@ README.md
 SECURITY.md
 CONTRIBUTING.md
 HTTP_USER_AGENT.md
+docs
 schema
 internal/assert
 internal/schema
