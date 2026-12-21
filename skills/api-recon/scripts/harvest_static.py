@@ -84,7 +84,7 @@ def origin_of(u):
     p = urllib.parse.urlparse(u)
     return f"{p.scheme}://{p.netloc}"
 
-# ---- chunk manifest parsing -------------------------------------------------
+# ---- parse the chunk manifest -----------------------------------------------
 def matched_block(s, end_brace_idx):
     """Walk back from a '}' index to its matching '{' and return the object body."""
     depth = 0; j = end_brace_idx
@@ -131,7 +131,7 @@ def chunk_urls(base, js_text):
                 out.add(f"{bareorigin}{prefix}{cid}.{h}.js")
     return out
 
-# ---- endpoint / route extraction -------------------------------------------
+# ---- extract endpoints / routes --------------------------------------------
 API_HINT = re.compile(r'/(?:api|rest|service|services|gateway|graphql|v\d|web|admin|backend|open)\b', re.I)
 ASSET_EXT = re.compile(r'\.(js|css|png|jpe?g|svg|gif|woff2?|ttf|ico|map|json|mp4|webp)(\?|$)', re.I)
 
@@ -140,7 +140,7 @@ def extract_endpoints(js_text):
     # quoted ('/...'), double-quoted, and backtick template paths
     for m in re.findall(r'''["'`](/[A-Za-z0-9_\-./{}$:]+)["'`]''', js_text):
         paths.add(m)
-    # concatenation heads:  "/api/x/" + var
+    # heads of concatenated strings:  "/api/x/" + var
     for m in re.findall(r'''["'](/[A-Za-z0-9_\-./]+/)["']\s*\+''', js_text):
         paths.add(m)
     api, other = set(), set()
