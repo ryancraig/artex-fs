@@ -10,7 +10,7 @@ import (
 func TestFindingCaseGuidanceRespectsToolsAndTrafficSwitch(t *testing.T) {
 	tools := []actool.CoreTool{}
 	for _, name := range []string{"search_finding_duplicates", "merge_finding_records", "get_finding_case", "update_finding_case_report"} {
-		tools = append(tools, writeTool(name, name, obj(nil), okToolRunner{}))
+		tools = append(tools, namedTool(name))
 	}
 	_, guide := findingCaseWorkflow("reporter", tools)
 	if !strings.Contains(guide, "cannot simply take the highest severity among the members") || !strings.Contains(guide, "independent report") || !strings.Contains(guide, "The AI makes the final judgment directly and completes the merge") {
@@ -34,7 +34,7 @@ func TestFindingCaseGuidanceRespectsToolsAndTrafficSwitch(t *testing.T) {
 func TestHistoricalFindingReviewFiltersMutationAndProbeTools(t *testing.T) {
 	tools := []actool.CoreTool{}
 	for _, name := range []string{"update_finding_report", "bind_finding_traffic", "report_finding", "suggest_finding_merge", "Bash", "Write", "Edit", "mcp__custom__write", "get_finding_record", "merge_finding_records", "search_finding_duplicates", "get_finding_case", "update_finding_case_report", "complete_finding_case_review"} {
-		tools = append(tools, writeTool(name, name, obj(nil), okToolRunner{}))
+		tools = append(tools, namedTool(name))
 	}
 	out, def, cleanup := AugmentTools(WithFindingCaseReview(t.Context()), "reporter", tools)
 	defer cleanup.Cleanup()
@@ -56,4 +56,10 @@ func TestHistoricalFindingReviewFiltersMutationAndProbeTools(t *testing.T) {
 	if !found["update_finding_report"] || !found["Bash"] || !found["report_finding"] {
 		t.Fatal("normal reporting was restricted")
 	}
+}
+
+// namedTool makes a tool with only a name. It can have a name that is not in
+// the contracts, such as the name of an external tool.
+func namedTool(name string) actool.CoreTool {
+	return actool.Build(actool.Spec{Name: name, Description: name, Run: boundRunner{runner: okToolRunner{}}.call})
 }

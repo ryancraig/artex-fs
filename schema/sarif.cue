@@ -24,7 +24,7 @@ package contracts
 		level?: #SARIFLevel
 	}
 	properties?: {
-		tags?:                [...string & !=""]
+		tags?: [...string & !=""]
 		"security-severity"?: string & =~"^[0-9]+(\\.[0-9]+)?$"
 		...
 	}
@@ -46,14 +46,14 @@ package contracts
 		artifactLocation: #SARIFArtifactLocation
 	}
 	logicalLocations?: [...#SARIFLogicalLocation]
-	message?:          #SARIFMessage
+	message?: #SARIFMessage
 }
 
 #SARIFSuppression: {
 	kind:           "inSource" | "external"
 	status?:        "accepted" | "underReview" | "rejected"
 	justification?: string
-	properties?:    {...}
+	properties?: {...}
 }
 
 #SARIFWebRequest: {
@@ -62,7 +62,7 @@ package contracts
 	version?:  string
 	target?:   string
 	method?:   string
-	headers?:  {[string]: string}
+	headers?: {[string]: string}
 	body?: {
 		text?: string
 	}
@@ -74,32 +74,32 @@ package contracts
 	version?:      string
 	statusCode?:   int & >=100 & <=599
 	reasonPhrase?: string
-	headers?:      {[string]: string}
+	headers?: {[string]: string}
 	body?: {
 		text?: string
 	}
 }
 
 #SARIFResult: {
-	ruleId:               string & !=""
-	ruleIndex:            int & >=0
-	kind?:                #SARIFKind
-	level:                #SARIFLevel
-	rank?:                number & >=-1 & <=100
-	message:              #SARIFMessage
-	locations?:           [...#SARIFLocation]
+	ruleId:    string & !=""
+	ruleIndex: int & >=0
+	kind?:     #SARIFKind
+	level:     #SARIFLevel
+	rank?:     number & >=-1 & <=100
+	message:   #SARIFMessage
+	locations?: [...#SARIFLocation]
 	partialFingerprints?: {[string]: string & !=""}
-	webRequest?:          #SARIFWebRequest
-	webResponse?:         #SARIFWebResponse
-	suppressions?:        [...#SARIFSuppression]
-	properties?:          {...}
+	webRequest?:  #SARIFWebRequest
+	webResponse?: #SARIFWebResponse
+	suppressions?: [...#SARIFSuppression]
+	properties?: {...}
 }
 
 #SARIFInvocation: {
 	executionSuccessful: bool
 	startTimeUtc?:       string & !=""
 	endTimeUtc?:         string & !=""
-	properties?:         {...}
+	properties?: {...}
 }
 
 #SARIFRun: {
@@ -108,18 +108,18 @@ package contracts
 			name:             string & !=""
 			semanticVersion?: string & !=""
 			informationUri?:  string & !=""
-			rules:            [...#SARIFReportingDescriptor]
+			rules: [...#SARIFReportingDescriptor]
 		}
 	}
 	automationDetails?: {
 		id?: string & !=""
 	}
 	invocations?: [...#SARIFInvocation]
-	results:      [...#SARIFResult]
+	results: [...#SARIFResult]
 }
 
 #SARIFLog: {
 	$schema: "https://json.schemastore.org/sarif-2.1.0.json"
 	version: "2.1.0"
-	runs:    [#SARIFRun, ...#SARIFRun]
+	runs: [#SARIFRun, ...#SARIFRun]
 }

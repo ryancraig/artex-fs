@@ -156,22 +156,6 @@ func stripTrafficParameters(root map[string]any) {
 	assert.That(len(stack) <= maxSchemaDepth, "schema traversal remained bounded")
 }
 
-// HintTrafficSchema returns the shared schema for hint traffic references.
-func HintTrafficSchema() map[string]any {
-	out := map[string]any{
-		"type":        "array",
-		"description": "Optional: verified traffic references that correspond to the specific vulnerability in this hint, in order; after the handover, report_finding can pass evidence_hint_id to carry these references.",
-		"items": obj(map[string]any{
-			"traffic_id": str("real traffic ID"),
-			"role":       str("baseline / proof / verification / supporting"),
-			"note":       str("what conclusion this traffic supports"),
-		}, "traffic_id"),
-	}
-	assert.That(out["type"] == "array", "hint traffic schema must be an array")
-	assert.That(out["items"] != nil, "hint traffic schema must define items")
-	return out
-}
-
 func (t *ToolSet) findingRefsFromHint(hintID int64, explicit []db.TrafficRef) ([]db.TrafficRef, error) {
 	assert.That(t != nil, "tool set must not be nil")
 	if hintID <= 0 {

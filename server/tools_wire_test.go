@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 )

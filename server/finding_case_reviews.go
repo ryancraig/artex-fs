@@ -35,12 +35,7 @@ func (s *Server) isHistoricalFindingReview(conv int64) (bool, error) {
 
 func (s *Server) toolCompleteFindingCaseReview() actool.CoreTool {
 	assert.That(s != nil, "server must not be nil")
-	decision := objSchema(map[string]any{
-		"finding_id":          idParam("ID of the selected standalone finding record"),
-		"verdict":             map[string]any{"type": "string", "enum": []string{"independent", "merged"}},
-		"reason":              strParam("Reason for the verdict, citing evidenced commonalities or different code paths; the same class, title or asset alone does not prove a common root cause"),
-		"root_cause_evidence": strParam("Concrete material from the original reports/evidence that supports the same or a different root cause; when the same root cause cannot be confirmed, choose independent and explain why")}, "finding_id", "verdict", "reason", "root_cause_evidence")
-	return wrTool("complete_finding_case_review", "Before a historical/automatic merge review ends, submit the root-cause verdict for every record awaiting one and run acceptance: all records must have been read; a merged record only needs to be in an active case already, and the unified report can be completed later. Do not declare completion if acceptance fails.", objSchema(map[string]any{"summary": strParam("Summary of the review result"), "decisions": map[string]any{"type": "array", "items": decision}}, "summary", "decisions"), func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+	return wrTool("complete_finding_case_review", "Before a historical/automatic merge review ends, submit the root-cause verdict for every record awaiting one and run acceptance: all records must have been read; a merged record only needs to be in an active case already, and the unified report can be completed later. Do not declare completion if acceptance fails.", func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 		var a findingReviewConclusion
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return actool.Errorf(err.Error()), nil

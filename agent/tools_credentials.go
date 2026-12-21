@@ -74,7 +74,6 @@ func (t *ToolSet) listCredentials() actool.CoreTool {
 			"Each entry has type, username, password or token, description (where it works) and status. They are authorized for use on targets inside the test scope. "+
 			"The graph overview lists which ones exist; call this when you are about to use one. "+
 			"Credentials found during testing are not here: they are on the asset they were found on (list_assets with has_auth==true), and new ones are recorded with insert_assets.",
-		obj(map[string]any{}),
 		listCredentialsRunner{ts: t},
 	)
 	assert.That(tool != nil, "list_credentials tool must not be nil")

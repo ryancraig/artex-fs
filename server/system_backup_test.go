@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	pgdb "github.com/infrashift/lantern/db"
 	"io"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	pgdb "github.com/infrashift/lantern/db"
 )
 
 // scratchDSN points the configured server at a fresh database that is dropped

@@ -26,15 +26,15 @@ package contracts
 }
 
 #CreateTaskRequest: {
-	name?:                   string
-	description?:            string
-	goal:                    string & !=""
-	remark?:                 string
-	category_id?:            int & >0
-	company_ids?:            [...int & >0]
-	source_task_ids?:        [...string & !=""]
-	llm_profile_id?:         int & >0
-	llm_profile_ids?:        [...int & >0]
+	name?:        string
+	description?: string
+	goal:         string & !=""
+	remark?:      string
+	category_id?: int & >0
+	company_ids?: [...int & >0]
+	source_task_ids?: [...string & !=""]
+	llm_profile_id?: int & >0
+	llm_profile_ids?: [...int & >0]
 	worker_count?:           int & >=0 & <=50
 	coverage_enabled?:       bool
 	share_global_assets?:    bool
@@ -43,24 +43,24 @@ package contracts
 	no_result_seconds?:      int & >=0
 	no_result_min_findings?: int & >=0
 	no_result_min_severity?: "" | #Severity
-	intercept_rules?:        null | [...#TaskInterceptRuleRequest]
+	intercept_rules?: null | [...#TaskInterceptRuleRequest]
 	plan_heartbeat_seconds?: int & >=0
 	schedule?:               #ScheduleRequest
 	scope?:                  #ScopePolicy
 }
 
 #ScheduleRequest: {
-	name?:              string
-	enabled?:           bool | null
-	timezone_mode?:     string
-	schedule_type?:     string
-	run_date?:          string
-	end_date?:          string
-	weekdays?:          null | [...int & >=1 & <=7]
+	name?:          string
+	enabled?:       bool | null
+	timezone_mode?: string
+	schedule_type?: string
+	run_date?:      string
+	end_date?:      string
+	weekdays?: null | [...int & >=1 & <=7]
 	start_time?:        string
 	end_time?:          string
 	start_immediately?: bool
-	task_ids?:          null | [...int & >0]
+	task_ids?: null | [...int & >0]
 }
 
 #MCPRPCRequest: {
@@ -71,30 +71,45 @@ package contracts
 }
 
 #MCPSpawnTaskInput: {
-	goal!:              string & !=""
-	description?:       string
-	name?:              string
-	company_ids?:       [...int & >0]
-	category_id?:       int & >=0
-	llm_profile_id?:    int & >=0
-	parent_ref?:        "" | #MCPTaskID
-	timeout_seconds?:   int & >=0
+	// Task goal: what to test and what to achieve. Put the target address (URL/domain/IP) here
+	goal!: string & !=""
+	// Task description (a short title)
+	description?: string
+	// Optional: task name
+	name?: string
+	// Ids of the associated companies (see list_companies), at most 32. Required when the token is restricted to companies
+	company_ids?: [...int & >0]
+	// Optional: task category id (see list_task_categories)
+	category_id?: int & >=0
+	// Optional: LLM profile id (see list_llm_profiles); omitted = use the currently active profile
+	llm_profile_id?: int & >=0
+	// Optional: parent task id, to link parent and child
+	parent_ref?: "" | #MCPTaskID
+	// Optional: task-level timeout in seconds; when reached the task wraps up and ends. Omitted or 0 = no limit
+	timeout_seconds?: int & >=0
+	// Optional: can be enabled for simple tasks to skip the first planning round and start testing directly; default false
 	seed_first_intent?: bool
-	scope?:             #ScopePolicy
+	// Authorized scope of the task. It needs an allowed host or CIDR, unless the server has a scope policy file. The policy file also applies, and the stricter policy has priority
+	scope?: #ScopePolicy
 }
 
 // #MCPTaskID accepts a task ID as a number or as a string of digits.
-#MCPTaskID: (int & >0) | (string & =~"^[1-9][0-9]*$")
+#MCPTaskID: (string & =~"^[1-9][0-9]*$") | (int & >0)
 
 #MCPTaskIDInput: {
+	// Task id
 	task_id!: #MCPTaskID
 }
 
 #MCPListTasksInput: {
-	company_id?:  int & >=0
+	// Optional: only list tasks associated with this company (see list_companies)
+	company_id?: int & >=0
+	// Optional: only list tasks in this task category (see list_task_categories)
 	category_id?: int & >=0
-	status?:      string
-	limit?:       int & >=0 & <=500
+	// Optional: filter by status, e.g. running / paused / queued / created / completed / timeout
+	status?: string
+	// Number of entries to return; default 100, maximum 500
+	limit?: int & >=0 & <=500
 }
 
 #MCPGetTaskInput:            #MCPTaskIDInput
@@ -109,8 +124,16 @@ package contracts
 #MCPListTaskCategoriesInput: {}
 #MCPListLlmProfilesInput: {}
 
+#MCPHint: {
+	// Hint text
+	text!: string & !=""
+}
+
 #MCPAddTaskHintInput: {
+	// Task id
 	task_id!: #MCPTaskID
-	text?:    string
-	hints?: [...{text!: string & !=""}]
+	// Hint text (single hint)
+	text?: string
+	// Several hints
+	hints?: [...#MCPHint]
 }

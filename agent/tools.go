@@ -14,6 +14,7 @@ import (
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
 	cueschema "github.com/infrashift/lantern/internal/schema"
+	"github.com/infrashift/lantern/internal/toolcontract"
 )
 
 // ToolSet gives an agent access to the asset and task graphs.
@@ -341,34 +342,6 @@ func pidList(raw []json.RawMessage) []int64 {
 	return out
 }
 
-func obj(props map[string]any, required ...string) map[string]any {
-	m := map[string]any{"type": "object", "properties": props}
-	if len(required) > 0 {
-		m["required"] = required
-	}
-	assert.That(m["type"] == "object", "object schema type must be object")
-	assert.That(len(required) == 0 || m["required"] != nil, "required fields must be recorded")
-	return m
-}
-
-func str(desc string) map[string]any {
-	m := map[string]any{"type": "string", "description": desc}
-	assert.That(m["type"] == "string", "string schema type must be string")
-	return m
-}
-
-func intp(desc string) map[string]any {
-	m := map[string]any{"type": "integer", "description": desc}
-	assert.That(m["type"] == "integer", "integer schema type must be integer")
-	return m
-}
-
-func idp(desc string) map[string]any {
-	m := map[string]any{"type": "integer", "description": desc}
-	assert.That(m["type"] == "integer", "ID schema type must be integer")
-	return m
-}
-
 type toolRunner interface {
 	Run(ctx context.Context, in json.RawMessage) (actool.Result, error)
 }
@@ -395,58 +368,49 @@ func allowToolPermission(context.Context, json.RawMessage, acperm.Context) acper
 	return acperm.Allowed()
 }
 
-func readTool(name, desc string, schema map[string]any, runner toolRunner) actool.CoreTool {
-	assert.That(name != "", "read tool name must not be empty")
-	assert.That(runner != nil, "read tool runner must not be nil")
-	tool := actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
+// boundRunner gives a toolRunner the form that a tool specification needs.
+type boundRunner struct{ runner toolRunner }
+
+func (b boundRunner) call(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+	assert.That(b.runner != nil, "tool runner must not be nil")
+	assert.That(ctx != nil, "tool call context must not be nil")
+	return b.runner.Run(ctx, in)
+}
+
+func readTool(name, desc string, runner toolRunner) actool.CoreTool {
+	assert.That(name != "" && runner != nil, "read tool must have a name and a runner")
+	tool := toolcontract.Build(actool.Spec{
+		Name: name, Description: desc,
 		ReadOnly:    alwaysTrue,
 		Concurrent:  alwaysTrue,
 		Permissions: allowToolPermission,
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			args, err := cueschema.VerifyTool("", name, in)
-			if err != nil {
-				return toolErr("invalid arguments: " + err.Error())
-			}
-			return runner.Run(ctx, args)
-		},
+		Run:         boundRunner{runner: runner}.call,
 	})
 	assert.That(tool != nil, "built read tool must not be nil")
 	return tool
 }
 
-func writeTool(name, desc string, schema map[string]any, runner toolRunner) actool.CoreTool {
-	assert.That(name != "", "write tool name must not be empty")
-	assert.That(runner != nil, "write tool runner must not be nil")
-	tool := actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
+func writeTool(name, desc string, runner toolRunner) actool.CoreTool {
+	assert.That(name != "" && runner != nil, "write tool must have a name and a runner")
+	tool := toolcontract.Build(actool.Spec{
+		Name: name, Description: desc,
 		Permissions: allowToolPermission,
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			args, err := cueschema.VerifyTool("", name, in)
-			if err != nil {
-				return toolErr("invalid arguments: " + err.Error())
-			}
-			return runner.Run(ctx, args)
-		},
+		Run:         boundRunner{runner: runner}.call,
 	})
 	assert.That(tool != nil, "built write tool must not be nil")
 	return tool
 }
 
-func (t *ToolSet) readExpTool(name, desc string, schema map[string]any, runner toolRunner) actool.CoreTool {
+func (t *ToolSet) readExpTool(name, desc string, runner toolRunner) actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	assert.That(runner != nil, "read tool runner must not be nil")
-	tool := readTool(name, desc, schema, expGuardRunner{ts: t, name: name, next: runner})
-	assert.That(tool != nil, "guarded read tool must not be nil")
-	return tool
+	return readTool(name, desc, expGuardRunner{ts: t, name: name, next: runner})
 }
 
-func (t *ToolSet) writeExpTool(name, desc string, schema map[string]any, runner toolRunner) actool.CoreTool {
+func (t *ToolSet) writeExpTool(name, desc string, runner toolRunner) actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	assert.That(runner != nil, "write tool runner must not be nil")
-	tool := writeTool(name, desc, schema, expGuardRunner{ts: t, name: name, next: runner})
-	assert.That(tool != nil, "guarded write tool must not be nil")
-	return tool
+	return writeTool(name, desc, expGuardRunner{ts: t, name: name, next: runner})
 }
 
 func toolErr(msg string) (actool.Result, error) {

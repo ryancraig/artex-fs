@@ -55,14 +55,14 @@ package contracts
 }
 
 #InsertAsset: {
-	type?:           string
-	domain?:         string
-	icp?:            string
-	record_type?:    string
-	record_value?:   #StringList
-	ip?:             string
-	bound_domains?:  #StringList
-	open_ports?:     null | [...#PortService]
+	type?:          string
+	domain?:        string
+	icp?:           string
+	record_type?:   string
+	record_value?:  #StringList
+	ip?:            string
+	bound_domains?: #StringList
+	open_ports?: null | [...#PortService]
 	app_name?:       string
 	bundle_id?:      string
 	category?:       string
@@ -84,7 +84,7 @@ package contracts
 
 #InsertAssetsRequest: {
 	task_id?: int & >=0
-	assets?:  null | [...#InsertAsset]
+	assets?: null | [...#InsertAsset]
 }
 
 #AttachTaskAssetsRequest: {
@@ -268,9 +268,9 @@ package contracts
 }
 
 #FindingCaseRequest: {
-	task_id?:         #RequestID
-	finding_id?:      #RequestID
-	finding_ids?:     null | [...#RequestID]
+	task_id?:    #RequestID
+	finding_id?: #RequestID
+	finding_ids?: null | [...#RequestID]
 	case_id?:         #RequestID
 	filters?:         null | #FindingFilters
 	version?:         int & >=0
@@ -294,8 +294,8 @@ package contracts
 }
 
 #DeleteFindingsRequest: {
-	scope?:   string
-	ids?:     null | [...#RequestID]
+	scope?: string
+	ids?: null | [...#RequestID]
 	filters?: null | #FindingFilters
 }
 
@@ -344,13 +344,13 @@ package contracts
 }
 
 #ChatRequest: {
-	message?:     string
+	message?: string
 	attachments?: null | [...#ChatAttachment]
-	seg?:         null | int
+	seg?: null | int
 }
 
 #ConversationMessageRequest: {
-	message?:     string
+	message?: string
 	attachments?: null | [...#ChatAttachment]
 }
 
@@ -452,25 +452,25 @@ package contracts
 #CustomToolRequest: {
 	key?:         string
 	description?: string
-	schema?:      null | {...}
-	agents?:      #StringList
-	enabled?:     bool
-	kind!:        #CustomToolKind
-	exec?:        null | {...}
-	deferred?:    bool
+	schema?: null | {...}
+	agents?:  #StringList
+	enabled?: bool
+	kind!:    #CustomToolKind
+	exec?: null | {...}
+	deferred?: bool
 }
 
 #TestToolRequest: {
-	kind!:   #CustomToolKind
-	exec?:   null | {...}
+	kind!: #CustomToolKind
+	exec?: null | {...}
 	params?: null | {[string]: _}
 }
 
 #UpdateToolRequest: {
 	description?: string
-	schema?:      null | {...}
-	agents?:      #StringList
-	enabled?:     bool
+	schema?: null | {...}
+	agents?:  #StringList
+	enabled?: bool
 }
 
 #MCPServerRequest: {
@@ -607,9 +607,9 @@ package contracts
 }
 
 #CreateMCPTokenRequest: {
-	name?:               string
-	scopes?:             null | [...string]
-	company_ids?:        null | [...int]
+	name?: string
+	scopes?: null | [...string]
+	company_ids?: null | [...int]
 	max_active_tasks?:   int
 	max_tasks_per_hour?: int
 	expires_in_days?:    int
@@ -627,11 +627,11 @@ package contracts
 }
 
 #AlertChannelRequest: {
-	name?:         null | string
-	kind?:         null | string
-	enabled?:      null | bool
-	mode?:         null | "realtime" | "digest"
-	config?:       null | {[string]: _}
+	name?:    null | string
+	kind?:    null | string
+	enabled?: null | bool
+	mode?:    null | "realtime" | "digest"
+	config?: null | {[string]: _}
 	filter?:       null | #AlertFilter
 	rate_per_min?: null | int
 }
@@ -701,17 +701,17 @@ package contracts
 	egress_probe_url?:                     null | string
 	python_interpreter?:                   null | string
 	workers?:                              null | int
-	worker_pools?:                         null | [...#WorkerPool]
-	task_concurrency_enabled?:             null | bool
-	task_concurrency_limit?:               null | int
-	llm_pool_enabled?:                     null | bool
-	llm_pool_bind_fallback?:               null | bool
-	constraints_inject_planner?:           null | bool
-	constraints_inject_worker?:            null | bool
-	noa_compaction?:                       null | bool
-	notify_enabled?:                       null | bool
-	notify_public_base_url?:               null | string
-	notify_digest_interval_min?:           null | int
+	worker_pools?: null | [...#WorkerPool]
+	task_concurrency_enabled?:   null | bool
+	task_concurrency_limit?:     null | int
+	llm_pool_enabled?:           null | bool
+	llm_pool_bind_fallback?:     null | bool
+	constraints_inject_planner?: null | bool
+	constraints_inject_worker?:  null | bool
+	noa_compaction?:             null | bool
+	notify_enabled?:             null | bool
+	notify_public_base_url?:     null | string
+	notify_digest_interval_min?: null | int
 }
 
 #TestWebSearchRequest: {
@@ -727,13 +727,13 @@ package contracts
 }
 
 #TaskTemplateRequest: {
-	name?:            null | string
-	description?:     null | string
-	goal?:            null | string
-	remark?:          null | string
-	category_id?:     null | int & >=0
+	name?:        null | string
+	description?: null | string
+	goal?:        null | string
+	remark?:      null | string
+	category_id?: null | int & >=0
 	intercept_rules?: null | [...#TaskInterceptRuleRequest]
-	worker_count?:    null | int
+	worker_count?: null | int
 }
 
 #RepeaterRequest: {

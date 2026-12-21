@@ -11,6 +11,7 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/authz"
@@ -37,12 +38,7 @@ type mcpTool struct {
 	Name        string
 	Scope       string
 	Description string
-	Schema      map[string]any
 	Run         func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error)
-}
-
-func intParam(desc string) map[string]any {
-	return map[string]any{"type": "integer", "description": desc}
 }
 
 func (s *Server) mcpTools() []mcpTool {
@@ -51,18 +47,11 @@ func (s *Server) mcpTools() []mcpTool {
 			Name: "list_tasks", Scope: db.APIScopeRead,
 			Description: "List tasks, newest first. Can be filtered by company, task category and status; \"the tasks of a project\" means the tasks under a company or a category. " +
 				"Each entry has id/name/description/goal/status/run duration/companies/category/finding count. " + mcpUntrustedNote,
-			Schema: objSchema(map[string]any{
-				"company_id":  intParam("Optional: only list tasks associated with this company (see list_companies)"),
-				"category_id": intParam("Optional: only list tasks in this task category (see list_task_categories)"),
-				"status":      map[string]any{"type": "string", "description": "Optional: filter by status, e.g. running / paused / queued / created / completed / timeout"},
-				"limit":       intParam("Number of entries to return; default 100, maximum 500"),
-			}),
 			Run: s.mcpListTasks,
 		},
 		{
 			Name: "get_task", Scope: db.APIScopeRead,
 			Description: "Show the progress of one task: status, run duration, completed goals, running workers, finding counts by severity, and the pause/stop reason. Use it to poll task progress. " + mcpUntrustedNote,
-			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
 			Run: func(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 				t, failure := s.mcpTask(token, in)
 				if t == nil {
@@ -75,7 +64,6 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "get_task_graph", Scope: db.APIScopeRead,
 			Description: "Read the exploration-graph overview of the given task: asset counts, directions still to explore, findings and coverage. " + mcpUntrustedNote,
-			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
 			Run: func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 				return s.mcpDelegate(ctx, token, in, s.toolGetTaskGraph())
 			},
@@ -83,31 +71,26 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "list_task_findings", Scope: db.APIScopeRead,
 			Description: "List the confirmed findings of the given task: id, vulnerability class, severity, summary and status. Raw request/response traffic is not included. " + mcpUntrustedNote,
-			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
 			Run:         s.mcpListTaskFindings,
 		},
 		{
 			Name: "export_task_sarif", Scope: db.APIScopeRead,
 			Description: "Export confirmed findings of a task as an OASIS SARIF 2.1.0 JSON log validated against schema/sarif.cue. Sensitive traffic headers are redacted. " + mcpUntrustedNote,
-			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
 			Run:         s.mcpExportTaskSARIF,
 		},
 		{
 			Name: "export_task_envelope", Scope: db.APIScopeRead,
 			Description: "Export confirmed findings of a task as a versioned lantern.infrashift.io/v1 PentestReport envelope with CUE policy gate evaluation. " + mcpUntrustedNote,
-			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
 			Run:         s.mcpExportTaskReport,
 		},
 		{
 			Name: "list_companies", Scope: db.APIScopeRead,
 			Description: "List companies (id, name, asset count, scope rule count). Associate companies with a new task through company_ids; the task's asset scope follows its companies.",
-			Schema:      objSchema(map[string]any{}),
 			Run:         s.mcpListCompanies,
 		},
 		{
 			Name: "list_task_categories", Scope: db.APIScopeRead,
 			Description: "List task categories (id, name, task count). Use category_id to categorize a new task.",
-			Schema:      objSchema(map[string]any{}),
 			Run: func(context.Context, *db.APIToken, json.RawMessage) (actool.Result, error) {
 				categories, err := s.m.pg.ListTaskCategories()
 				if err != nil {
@@ -123,7 +106,6 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "list_llm_profiles", Scope: db.APIScopeRead,
 			Description: "List the available LLM profiles: id, name, model, and whether it is the currently active profile. Pass llm_profile_id when creating a task to select one. API keys are not included.",
-			Schema:      objSchema(map[string]any{}),
 			Run: func(ctx context.Context, _ *db.APIToken, in json.RawMessage) (actool.Result, error) {
 				return s.toolListLLMProfiles().Call(ctx, in, nil)
 			},
@@ -132,24 +114,11 @@ func (s *Server) mcpTools() []mcpTool {
 			Name: "spawn_task", Scope: db.APIScopeTaskCreate,
 			Description: "Create a task and start it immediately; returns task_id. The task launches real security testing against the target and must only be used for authorized targets. " +
 				"Use company_ids to associate companies and category_id to place it in a task category.",
-			Schema: objSchema(map[string]any{
-				"goal":              strParam("Task goal: what to test and what to achieve. Put the target address (URL/domain/IP) here"),
-				"description":       strParam("Task description (a short title)"),
-				"name":              strParam("Optional: task name"),
-				"company_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": fmt.Sprintf("Ids of the associated companies (see list_companies), at most %d. Required when the token is restricted to companies", db.MaxTaskCompanyCount)},
-				"category_id":       intParam("Optional: task category id (see list_task_categories)"),
-				"llm_profile_id":    intParam("Optional: LLM profile id (see list_llm_profiles); omitted = use the currently active profile"),
-				"parent_ref":        strParam("Optional: parent task id, to link parent and child"),
-				"timeout_seconds":   intParam("Optional: task-level timeout in seconds; when reached the task wraps up and ends. Omitted or 0 = no limit"),
-				"seed_first_intent": map[string]any{"type": "boolean", "description": "Optional: can be enabled for simple tasks to skip the first planning round and start testing directly; default false"},
-				"scope":             scopeSchema(),
-			}, "goal"),
 			Run: s.mcpSpawnTask,
 		},
 		{
 			Name: "pause_task", Scope: db.APIScopeTaskControl,
 			Description: "Pause the given task (stops its planning and execution); it can be resumed later with resume_task.",
-			Schema:      objSchema(map[string]any{"task_id": strParam("Id of the task to pause")}, "task_id"),
 			Run: func(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 				return s.mcpControlTask(token, in, "pause")
 			},
@@ -157,7 +126,6 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "resume_task", Scope: db.APIScopeTaskControl,
 			Description: "Resume a paused task, or reopen in place a finished task (done/failed/timeout) that still has unfinished goals or open intents. When concurrency is full the task is queued (status=queued).",
-			Schema:      objSchema(map[string]any{"task_id": strParam("Id of the task to resume/reopen")}, "task_id"),
 			Run: func(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 				return s.mcpControlTask(token, in, "resume")
 			},
@@ -165,12 +133,7 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "add_task_hint", Scope: db.APIScopeTaskControl,
 			Description: "Add strategic hints to a running task (for example \"focus on the login endpoint\"); the task reads them in its next planning round. Use text for a single hint and the hints array for several.",
-			Schema: objSchema(map[string]any{
-				"task_id": strParam("Task id"),
-				"text":    strParam("Hint text (single hint)"),
-				"hints":   map[string]any{"type": "array", "description": "Several hints", "items": objSchema(map[string]any{"text": strParam("Hint text")}, "text")},
-			}, "task_id"),
-			Run: s.mcpAddTaskHint,
+			Run:         s.mcpAddTaskHint,
 		},
 	}
 }

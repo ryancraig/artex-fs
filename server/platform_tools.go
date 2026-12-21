@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/db"
 )
 
@@ -46,9 +47,6 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 			"The host is matched exactly (lower-cased, whitespace trimmed); no fuzzy or wildcard matching.\n"+
 			"Passing a root domain (e.g. example.com) also deletes its subdomains and their services/endpoints; passing a subdomain (e.g. a.example.com) or an IP deletes only that host itself and its services/endpoints.\n"+
 			"⚠️ Hard delete; acts on the global asset library (shared across tasks); cannot be undone.",
-		objSchema(map[string]any{
-			"host": strParam("The host to delete: domain/subdomain/IP. Exact match, e.g. example.com or a.example.com or 1.2.3.4"),
-		}, "host"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			as := s.assetStore()
 			if as == nil {
@@ -82,11 +80,6 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 func (s *Server) toolCreateSkill() actool.CoreTool {
 	return wrTool("create_skill",
 		"Create a new skill (writes SKILL.md, per the agentskills.io spec). name: lower-case letters/digits/hyphens.",
-		objSchema(map[string]any{
-			"name":         strParam("Skill name (starts with a lower-case letter; letters/digits/hyphens)"),
-			"description":  strParam("Skill description (required; says what it does / when to use it)"),
-			"instructions": strParam("Markdown body instructions (optional)"),
-		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, Description, Instructions string }
 			_ = json.Unmarshal(in, &a)
@@ -124,11 +117,6 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 	return wrTool("update_skill_file",
 		"Write/overwrite one file inside a skill (default SKILL.md). Used to modify the skill content or add scripts/references.",
-		objSchema(map[string]any{
-			"name":    strParam("Skill name"),
-			"file":    strParam("Relative path (optional, default SKILL.md, e.g. scripts/run.py)"),
-			"content": strParam("Full file content"),
-		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, File, Content string }
 			_ = json.Unmarshal(in, &a)
@@ -171,19 +159,6 @@ type customToolToolInput struct {
 	Enabled     *bool           `json:"enabled"`
 }
 
-func customToolSchema(keyDesc string) map[string]any {
-	return objSchema(map[string]any{
-		"key":         strParam(keyDesc),
-		"description": strParam("Description sent to the model"),
-		"kind":        strParam("shell | command | script (Python only) | http. shell = bash environment declaration (only tells the model the tool can be called directly in bash; no exec/schema needed); the other three require exec"),
-		"exec":        map[string]any{"type": "object", "description": "Execution spec (not needed for the shell kind): command→{command}; script→{code}; http→{method,url,headers,body,proxy,use_recording_proxy}"},
-		"schema":      map[string]any{"type": "object", "description": "Parameter JSON Schema (may be left empty for shell/command/script; required for http and must contain properties)"},
-		"agents":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Agent keys to bind to (optional)"},
-		"deferred":    map[string]any{"type": "boolean", "description": "Whether the tool is deferred (no effect for the shell kind; turn on only for rarely used command/script/http tools)"},
-		"enabled":     map[string]any{"type": "boolean", "description": "Whether it is enabled (default true)"},
-	}, "key", "kind")
-}
-
 func toDBTool(a customToolToolInput) *db.Tool {
 	enabled := true
 	if a.Enabled != nil {
@@ -197,7 +172,6 @@ func toDBTool(a customToolToolInput) *db.Tool {
 
 func (s *Server) toolCreateCustomTool() actool.CoreTool {
 	return wrTool("create_custom_tool", "[IMPORTANT] When you install a tool the platform does not have, call this tool to register the installed tool with the platform so the platform can invoke it! Creates a custom tool (shell/command/script/http). shell = bash environment declaration; only key+description+agents are needed, no exec/schema.",
-		customToolSchema("Tool key (starts with a lower-case letter; letters/digits/underscores)"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
 			_ = json.Unmarshal(in, &a)
@@ -223,7 +197,6 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 
 func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 	return wrTool("update_custom_tool", "Modify an existing custom tool (by key).",
-		customToolSchema("Key of the custom tool to modify"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
 			_ = json.Unmarshal(in, &a)
@@ -258,25 +231,6 @@ type mcpToolInput struct {
 	Insecure  *bool           `json:"insecure"`
 }
 
-func mcpSchema(withID bool) map[string]any {
-	props := map[string]any{
-		"name":      strParam("MCP server name"),
-		"transport": strParam("stdio | http / sse"),
-		"command":   strParam("Launch command for stdio (e.g. npx)"),
-		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Array of command arguments"},
-		"env":       map[string]any{"type": "object", "description": "Environment variables {KEY:VALUE}"},
-		"url":       strParam("URL for http/sse"),
-		"enabled":   map[string]any{"type": "boolean", "description": "Whether it is enabled (default true)"},
-		"insecure":  map[string]any{"type": "boolean", "description": "http: skip TLS certificate verification (set true for self-signed certificates, default false)"},
-	}
-	required := []string{"name", "transport"}
-	if withID {
-		props["id"] = map[string]any{"type": "integer", "description": "ID of the MCP server to modify"}
-		required = []string{"id", "name", "transport"}
-	}
-	return objSchema(props, required...)
-}
-
 func (a mcpToolInput) toDB() *db.MCPServer {
 	enabled := true
 	if a.Enabled != nil {
@@ -294,7 +248,6 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 
 func (s *Server) toolCreateMCP() actool.CoreTool {
 	return wrTool("create_mcp", "Create an MCP server (stdio/http/sse). After creation its tools must be granted per agent visibility.",
-		mcpSchema(false),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
@@ -312,7 +265,6 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 
 func (s *Server) toolUpdateMCP() actool.CoreTool {
 	return wrTool("update_mcp", "Modify an existing MCP server (by id).",
-		mcpSchema(true),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)

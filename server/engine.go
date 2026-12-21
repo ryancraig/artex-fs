@@ -13,10 +13,11 @@ import (
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // isFKViolation reports whether err is a Postgres foreign-key violation (SQLSTATE

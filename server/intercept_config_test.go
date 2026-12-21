@@ -10,9 +10,10 @@ import (
 	"sync"
 	"testing"
 
+	"modernc.org/sqlite"
+
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
-	"modernc.org/sqlite"
 )
 
 func TestJudgeConfigIncompleteScriptDefaultAndOverride(t *testing.T) {

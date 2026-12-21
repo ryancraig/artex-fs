@@ -76,10 +76,6 @@ func (t *ToolSet) ingestScanOutput() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	tool := writeTool("ingest_scan_output",
 		"Parse a structured scanner output file in the current workspace (nmap -oX XML, nuclei -jsonl, httpx -json, or ffuf -of json), deterministically upsert discovered in-scope assets into the asset graph, and return a compact summary (hosts, open services, endpoints, nuclei hits, and filtered-only inconclusive nmap hosts). Use this instead of reading large raw scanner outputs into context.",
-		obj(map[string]any{
-			"path":   str("Path to the scanner output file inside the current working directory (relative or absolute within workspace)"),
-			"format": map[string]any{"type": "string", "enum": []string{"auto", "nmap", "nuclei", "httpx", "ffuf"}, "description": "Scanner output format (default auto)"},
-		}, "path"),
 		ingestScanOutputRunner{ts: t},
 	)
 	assert.That(tool != nil, "ingest_scan_output tool must not be nil")

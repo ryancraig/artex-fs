@@ -35,7 +35,10 @@ Lantern embeds closed CUE v0.18.0 schemas in `schema/` and validates JSON payloa
 
 - A handler reads a JSON body only with `decodeBody` or `decodeOptionalBody`. Each call names a definition.
 - The contract name of a tool comes from the tool name. For example, `list_facts` uses `#ListFactsInput`. The MCP tool `list_tasks` uses `#MCPListTasksInput`.
-- `server/contracts_test.go` fails when a handler has no contract, when no code uses a definition, or when a tool schema and its contract have different fields.
-- Custom tools and external MCP servers have their own JSON Schema. The CUE contracts do not apply to them.
+- `server/contracts_test.go` fails when a handler has no contract, or when no code uses a definition.
+- Models and MCP clients can read only JSON Schema. `ToolSchema` makes it from the CUE contract, and each description comes from a CUE comment. Do not write a tool schema in Go.
+- `internal/toolcontract` builds each tool. It sets the schema and checks the input.
+- `server/testdata/tool_schemas.json` holds the text that the models see. To change it, change the contract and run the test with `UPDATE_TOOL_SCHEMAS=1`.
+- Custom tools and external MCP servers have their own JSON Schema. The shell, file and web tools use the schema of the agent library. The CUE contracts do not apply to them.
 
 Related: [ADR-0004](/decisions/adr-0004-cue-v0-18-0-closed-contract-schemas--01a28d6b33a9.md).

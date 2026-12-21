@@ -19,6 +19,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/toolcontract"
 	"github.com/infrashift/lantern/replay"
 )
 
@@ -558,20 +559,9 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 func (t *Traffic) buildSearchTool() actool.CoreTool {
 	assert.That(t != nil, "traffic store must not be nil")
-	built := actool.Build(actool.Spec{
+	built := toolcontract.Build(actool.Spec{
 		Name:        "traffic_search",
 		Description: TrafficSearchDescription,
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"host":          map[string]any{"type": "string", "description": "Filter by host (required; e.g. '107.172.96.177', '107.172.96.177:8082' or 'http://107.172.96.177:8082/path')"},
-				"contains":      map[string]any{"type": "string", "description": "URL substring filter (optional, e.g. 'api' / 'login')"},
-				"body_contains": map[string]any{"type": "string", "description": "Full-text body search (optional, at least 3 characters), matching request/response headers and bodies, e.g. 'password' / 'root:x:0' / 'internal test'"},
-				"limit":         map[string]any{"type": "integer", "description": "Entries per page, default 3, max 10"},
-				"page":          map[string]any{"type": "integer", "description": "Page number, starting at 0, default 0 (paginated by ts descending)"},
-			},
-			"required": []any{"host"},
-		},
 		ReadOnly:    isReadOnlyTool,
 		Permissions: allowReadOnlyTool,
 		Run:         t.runSearchTool,
@@ -622,14 +612,9 @@ func (t *Traffic) runSearchTool(ctx context.Context, in json.RawMessage, _ *acto
 
 func (t *Traffic) buildGetTool() actool.CoreTool {
 	assert.That(t != nil, "traffic store must not be nil")
-	built := actool.Build(actool.Spec{
+	built := toolcontract.Build(actool.Spec{
 		Name:        "traffic_get",
 		Description: "Fetch the raw request/response of one captured exchange by id (truncated when too large). The id is the same as the traffic ID shown on the traffic page and the id returned by traffic_search; keep it complete, it is not a list row number. When the ID is already known, read it directly without searching again or re-requesting the target.",
-		Schema: map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "The complete traffic ID from the traffic page or returned by traffic_search (not a list row number)"}},
-			"required":   []any{"id"},
-		},
 		ReadOnly:    isReadOnlyTool,
 		Permissions: allowReadOnlyTool,
 		Run:         t.runGetTool,
@@ -655,18 +640,9 @@ func (t *Traffic) runGetTool(ctx context.Context, in json.RawMessage, _ *actool.
 
 func (t *Traffic) buildBlobTool() actool.CoreTool {
 	assert.That(t != nil, "traffic store must not be nil")
-	built := actool.Build(actool.Spec{
+	built := toolcontract.Build(actool.Spec{
 		Name:        "traffic_blob",
 		Description: "Read the raw content of an oversized request/response body in segments. The part shown in traffic_get as '…[truncated] @blob sha256:<hash>' is stored here; pass that hash in to fetch the full content. Returns at most 8KB per call; use offset to keep reading (the result reports the total length). Suited to browsing backup files, source-code leaks, large JSON exports and other responses above the inline threshold.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"hash":   map[string]any{"type": "string", "description": "The 64-character hex value after @blob sha256: in traffic_get"},
-				"offset": map[string]any{"type": "integer", "description": "Starting byte offset, default 0"},
-				"length": map[string]any{"type": "integer", "description": "Number of bytes to read in this call, default and maximum 8192"},
-			},
-			"required": []any{"hash"},
-		},
 		ReadOnly:    isReadOnlyTool,
 		Permissions: allowReadOnlyTool,
 		Run:         t.runBlobTool,
@@ -705,22 +681,13 @@ func (t *Traffic) runBlobTool(_ context.Context, in json.RawMessage, _ *actool.T
 
 func (t *Traffic) buildDiffIdentityTool() actool.CoreTool {
 	assert.That(t != nil, "traffic store must not be nil")
-	built := actool.Build(actool.Spec{
+	built := toolcontract.Build(actool.Spec{
 		Name: "diff_identity",
 		Description: "Compare two ALREADY-RECORDED exchanges for the same endpoint captured under different identities " +
 			"(baseline vs comparison) and classify the authorization outcome deterministically: shared, candidate_bola, " +
 			"enforced, session_expired, not_comparable or inconclusive. Read-only: it never sends a new request, so it " +
 			"cannot mutate target state. Use traffic_search to find both IDs. Request credentials, cookies and response " +
 			"headers are never included in the result.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"baseline_id":   map[string]any{"type": "string", "description": "traffic ID recorded under the baseline (original) identity"},
-				"comparison_id": map[string]any{"type": "string", "description": "traffic ID recorded under the other identity"},
-				"note":          map[string]any{"type": "string", "description": "optional analyst note describing the two identities or the suspected object"},
-			},
-			"required": []any{"baseline_id", "comparison_id"},
-		},
 		ReadOnly:    isReadOnlyTool,
 		Permissions: allowReadOnlyTool,
 		Run:         t.runDiffIdentityTool,

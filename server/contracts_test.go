@@ -1,7 +1,7 @@
 package server
 
 import (
-	"fmt"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,6 +12,8 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	cueschema "github.com/infrashift/lantern/internal/schema"
+	"github.com/infrashift/lantern/oast"
+	"github.com/infrashift/lantern/traffic"
 )
 
 func readSources(t *testing.T, pattern string) map[string]string {
@@ -80,6 +82,10 @@ func TestEachDefinitionHasAUser(t *testing.T) {
 	defined := regexp.MustCompile(`(?m)^(#\w+):`)
 	for _, match := range defined.FindAllStringSubmatch(contracts.String(), -1) {
 		used := regexp.MustCompile(regexp.QuoteMeta(match[1]) + `\b`)
+		// A tool with a definition for the model alone has the suffix Schema.
+		if base, ok := strings.CutSuffix(match[1], "Schema"); ok && strings.Contains(code.String(), `"`+base+`Input"`) {
+			continue
+		}
 		if !strings.Contains(code.String(), `"`+match[1]+`"`) && len(used.FindAllString(contracts.String(), 2)) < 2 {
 			t.Errorf("no code uses %s", match[1])
 		}
@@ -111,25 +117,6 @@ func TestRequestContractsAreClosed(t *testing.T) {
 	}
 }
 
-// TestMCPToolSchemasAgreeWithContracts compares each schema that a client sees
-// with the CUE contract that the server applies.
-func TestMCPToolSchemasAgreeWithContracts(t *testing.T) {
-	validator, err := cueschema.Shared()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &Server{}
-	for _, tool := range s.mcpTools() {
-		definition := cueschema.ToolDefinition("MCP", tool.Name)
-		fields, ferr := validator.Fields(definition)
-		if ferr != nil {
-			t.Errorf("%s: %v", tool.Name, ferr)
-			continue
-		}
-		compareToolSchema(t, tool.Name, tool.Schema, fields)
-	}
-}
-
 // contractTools returns each built-in tool that an agent can use.
 func contractTools() []actool.CoreTool {
 	s := &Server{m: &Manager{}}
@@ -138,63 +125,46 @@ func contractTools() []actool.CoreTool {
 	tools = append(tools, s.orchestrationTools()...)
 	tools = append(tools, s.platformTools()...)
 	tools = append(tools, s.findingRetestTools()...)
+	tools = append(tools, traffic.SeedToolMetas()...)
+	tools = append(tools, oast.SeedToolMetas()...)
 	return append(tools, s.toolCompleteFindingCaseReview())
 }
 
-// TestAgentToolSchemasAgreeWithContracts compares each schema that the model
-// sees with the CUE contract that the tool applies.
-func TestAgentToolSchemasAgreeWithContracts(t *testing.T) {
-	validator, err := cueschema.Shared()
+// TestToolSchemasComeFromContracts keeps the text that the models and the MCP
+// clients see. When you change a contract, run this test with
+// UPDATE_TOOL_SCHEMAS=1 and read the difference.
+func TestToolSchemasComeFromContracts(t *testing.T) {
+	schemas := map[string]any{}
+	for _, tool := range contractTools() {
+		schemas[tool.Name()] = tool.InputSchema()
+	}
+	for _, tool := range (&Server{}).mcpTools() {
+		schema, err := cueschema.ToolSchema("MCP", tool.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		schemas["mcp/"+tool.Name] = schema
+	}
+	got, err := json.MarshalIndent(schemas, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range contractTools() {
-		fields, ferr := validator.Fields(cueschema.ToolDefinition("", tool.Name()))
-		if ferr != nil {
-			t.Errorf("%s: %v", tool.Name(), ferr)
-			continue
-		}
-		if tool.Name() == "record_fact" {
-			// The host adds this field to the schema when the setting is on.
-			delete(fields, "intelligence")
-		}
-		compareToolSchema(t, tool.Name(), tool.InputSchema(), fields)
-	}
-}
-
-func compareToolSchema(t *testing.T, name string, schema map[string]any, fields map[string]bool) {
-	t.Helper()
-	properties, ok := schema["properties"].(map[string]any)
-	if !ok {
-		t.Errorf("%s: the schema has no properties", name)
-		return
-	}
-	required := map[string]bool{}
-	switch list := schema["required"].(type) {
-	case []string:
-		for _, field := range list {
-			required[field] = true
-		}
-	case []any:
-		for _, field := range list {
-			required[fmt.Sprint(field)] = true
+	for _, key := range []string{"$ref", "$defs", "$schema", "anyOf", "oneOf", "allOf", "prefixItems"} {
+		if strings.Contains(string(got), `"`+key+`":`) {
+			t.Errorf("a tool schema has %s, which some model providers refuse", key)
 		}
 	}
-	for field := range properties {
-		if _, exists := fields[field]; !exists {
-			t.Errorf("%s: the contract has no field %q", name, field)
+	const golden = "testdata/tool_schemas.json"
+	if os.Getenv("UPDATE_TOOL_SCHEMAS") == "1" {
+		if err := os.WriteFile(golden, append(got, '\n'), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for field, need := range fields {
-		if _, exists := properties[field]; !exists {
-			t.Errorf("%s: the tool schema has no field %q", name, field)
-		}
-		// A batch tool needs this field only when the list is absent. A tool
-		// schema cannot tell that to the model, but its description does.
-		conditional := need && (properties["goals"] != nil || properties["intents"] != nil ||
-			properties["facts"] != nil || properties["constraints"] != nil)
-		if need != required[field] && !conditional {
-			t.Errorf("%s: field %q is required in only one of the two", name, field)
-		}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(want) != string(got)+"\n" {
+		t.Errorf("the tool schemas differ from %s", golden)
 	}
 }

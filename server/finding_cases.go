@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
 )
@@ -271,16 +272,14 @@ func (s *Server) updateCaseReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) findingCaseTools() []actool.CoreTool {
-	props := map[string]any{"finding_id": idParam("Standalone findings record ID, not the exploration node ID"), "finding_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "List of standalone finding record IDs"}, "task_id": idParam("ID of the shared source task"), "case_id": idParam("Finding case ID"), "version": idParam("The version actually read from get_finding_case"), "page": idParam("Page number, starting at 1, 20 per page"), "title": strParam("Name of the shared actual defect"), "reason": strParam("Concrete evidence and the reason for merging; the same class alone is not enough"), "report": strParam("Complete unified Markdown report covering the evidence of all members"), "severity": strParam("critical|high|medium|low"), "severity_reason": strParam("Severity rationale based on verified impact; do not simply take the highest severity")}
 	specs := []struct {
 		name, desc string
-		required   []string
 	}{
-		{"search_finding_duplicates", "Read-only search of candidate summaries and assets within the same task, sorted by score and returning score, tier and hit_reasons: strong = same vulnerability class and overlapping assets; weak = not both the same vulnerability class and overlapping assets, so check against hit_reasons and treat it as a reference only. Findings of different severity can still be duplicates. Supports paging; read details as needed.", []string{"finding_id"}},
-		{"get_finding_record", "Read the complete original evidence and report of a standalone finding; returns the exploration node ID so the execution records can be traced.", []string{"finding_id"}},
-		{"merge_finding_records", "Merge directly when the AI judges from the evidence that the records are the same actual defect; all original records are kept. Never merges across tasks, never changes the original severity, and cannot bypass the merge block set after a manual removal.", []string{"task_id", "finding_ids", "title", "reason"}},
-		{"get_finding_case", "Read a finding case and a page of its members. Note the version first, then read the members' original reports, evidence and traffic; if the version changes, read again.", []string{"case_id"}},
-		{"update_finding_case_report", "Save the unified report and the severity rationale; version must come from an actual read. The original reports are kept and no new finding is created.", []string{"case_id", "version", "title", "report", "severity", "severity_reason"}},
+		{"search_finding_duplicates", "Read-only search of candidate summaries and assets within the same task, sorted by score and returning score, tier and hit_reasons: strong = same vulnerability class and overlapping assets; weak = not both the same vulnerability class and overlapping assets, so check against hit_reasons and treat it as a reference only. Findings of different severity can still be duplicates. Supports paging; read details as needed."},
+		{"get_finding_record", "Read the complete original evidence and report of a standalone finding; returns the exploration node ID so the execution records can be traced."},
+		{"merge_finding_records", "Merge directly when the AI judges from the evidence that the records are the same actual defect; all original records are kept. Never merges across tasks, never changes the original severity, and cannot bypass the merge block set after a manual removal."},
+		{"get_finding_case", "Read a finding case and a page of its members. Note the version first, then read the members' original reports, evidence and traffic; if the version changes, read again."},
+		{"update_finding_case_report", "Save the unified report and the severity rationale; version must come from an actual read. The original reports are kept and no new finding is created."},
 	}
 	out := []actool.CoreTool{}
 	for _, spec := range specs {
@@ -297,18 +296,10 @@ func (s *Server) findingCaseTools() []actool.CoreTool {
 			raw, _ := json.Marshal(v)
 			return actool.Text(string(raw)), nil
 		}
-		schemaProps := map[string]any{}
-		for _, key := range spec.required {
-			schemaProps[key] = props[key]
-		}
-		if spec.name == "search_finding_duplicates" || spec.name == "get_finding_case" {
-			schemaProps["page"] = props["page"]
-		}
-		schema := objSchema(schemaProps, spec.required...)
 		if strings.HasPrefix(spec.name, "get_") || strings.HasPrefix(spec.name, "search_") {
-			out = append(out, roTool(spec.name, spec.desc, schema, handler))
+			out = append(out, roTool(spec.name, spec.desc, handler))
 		} else {
-			out = append(out, wrTool(spec.name, spec.desc, schema, handler))
+			out = append(out, wrTool(spec.name, spec.desc, handler))
 		}
 	}
 	out = append(out, s.toolCompleteFindingCaseReview())
@@ -384,9 +375,6 @@ func (s *Server) performFindingCaseTool(ctx context.Context, name string, a find
 		return map[string]bool{"ok": err == nil}, err
 	}
 	return nil, errors.New("unknown finding case tool")
-}
-func idParam(desc string) map[string]any {
-	return map[string]any{"type": "integer", "description": desc}
 }
 func (s *Server) seedFindingCaseTools() {
 	_, _ = s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='failed',error='interrupted by a service restart; submit the review again' WHERE state IN ('queued','running')`)

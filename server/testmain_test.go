@@ -6,8 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/infrashift/lantern/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/infrashift/lantern/db"
 )
 
 // TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire

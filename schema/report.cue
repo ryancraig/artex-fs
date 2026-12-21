@@ -18,7 +18,7 @@ package contracts
 	evidence?:       string
 	traffic_count:   int & >=0
 	retest_verdict?: #RetestVerdict
-	assets?:         [...string & !=""]
+	assets?: [...string & !=""]
 }
 
 #SuppressedFinding: {
@@ -39,23 +39,23 @@ package contracts
 }
 
 #PentestReport: {
-	apiVersion:   #APIVersion
-	kind:         #ReportKind
-	task_id:      string & !=""
-	name?:        string
-	goal:         string & !=""
-	status:       string & !=""
-	generated_at: string & !=""
-	attribution?: #ActorAttribution
+	apiVersion:     #APIVersion
+	kind:           #ReportKind
+	task_id:        string & !=""
+	name?:          string
+	goal:           string & !=""
+	status:         string & !=""
+	generated_at:   string & !=""
+	attribution?:   #ActorAttribution
 	http_identity?: #HTTPIdentity
-	findings:     [...#ReportFinding]
-	suppressed?:  [...#SuppressedFinding]
-	filtered?:    [...#ReportFinding]
+	findings: [...#ReportFinding]
+	suppressed?: [...#SuppressedFinding]
+	filtered?: [...#ReportFinding]
 	gate: {
 		passed:         bool
 		blocking_count: int & >=0
-		fail_on:        [...#Severity]
-		min_poe_level:  #POELevel
+		fail_on: [...#Severity]
+		min_poe_level: #POELevel
 	}
 	usage?: {
 		input_tokens:       int & >=0
@@ -66,7 +66,7 @@ package contracts
 }
 
 #PolicyGate: {
-	fail_on:       [...#Severity] | *["critical", "high"]
+	fail_on: [...#Severity] | *["critical", "high"]
 	min_poe_level: #POELevel | *1
 }
 
@@ -90,11 +90,16 @@ package contracts
 #ScopeHost: string & =~"^(\\*\\.)?[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?$"
 
 #ScopePolicy: {
+	// Host names. Use *.example.com for the subdomains of example.com
 	allowed_hosts: [...#ScopeHost] | *[]
+	// IP ranges in CIDR notation
 	allowed_cidrs: [...string & !=""] | *[]
+	// Ports. An empty list allows each port
 	allowed_ports: [...int & >=1 & <=65535] | *[]
-	denied_hosts:  [...#ScopeHost] | *["metadata.google.internal"]
-	denied_cidrs:  [...string & !=""] | *["169.254.169.254/32"]
+	// Host names that the task must not use
+	denied_hosts: [...#ScopeHost] | *["metadata.google.internal"]
+	// IP ranges that the task must not use
+	denied_cidrs: [...string & !=""] | *["169.254.169.254/32"]
 }
 
 #RunBudget: {

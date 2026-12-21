@@ -154,7 +154,7 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 	assert.That(s != nil, "server must not be nil")
 	return []actool.CoreTool{
 		roTool("get_finding_retest_context", "Read the finding evidence snapshot, retest status, supplementary notes and current task constraints linked to the current retest session. Takes no parameters; can only read this session.",
-			objSchema(map[string]any{}), func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 				r, err := s.m.pg.FindingRetestForConversation(ctx, intercept.ConvIDFromContext(ctx))
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -178,11 +178,7 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
 			}),
 		wrTool("record_finding_retest_result", "Save the single verdict for the current retest session; the original finding evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the finding status to fixed; other verdicts keep the original status. You must provide evidence from the checks actually performed this time; if it cannot be confirmed, state the blocking reason.",
-			objSchema(map[string]any{
-				"verdict":  map[string]any{"type": "string", "enum": []string{"reproduced", "fixed", "inconclusive"}},
-				"summary":  strParam("Summary of this retest's verdict"),
-				"evidence": strParam("Markdown: the actual steps, observations, controls and basis for the verdict this time; if it cannot be confirmed, list what was checked and the blocking reason"),
-			}, "verdict", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 				var a struct {
 					Verdict  string `json:"verdict"`
 					Summary  string `json:"summary"`

@@ -39,7 +39,6 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	tool := t.readExpTool("graph_overview",
 		"(Exploration graph) Distilled summary of the exploration situation: asset counts, sites with no endpoints, frontier, findings, hints (strategic hints from the human/main agent, which must be taken into account when generating intents). Call it first when planning.",
-		obj(map[string]any{}),
 		graphOverviewRunner{ts: t})
 	assert.That(tool != nil, "graph overview tool must not be nil")
 	return tool

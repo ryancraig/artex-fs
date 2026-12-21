@@ -16,6 +16,7 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/db"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 )
@@ -230,10 +231,16 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 			if !token.HasScope(tool.Scope) {
 				continue
 			}
+			schema, err := cueschema.ToolSchema("MCP", tool.Name)
+			if err != nil {
+				log.Printf("[mcp-server] tool schema: %v", err)
+				writeMCPError(w, http.StatusOK, req.ID, rpcInternalError, "the tool contracts are not available")
+				return
+			}
 			out = append(out, map[string]any{
 				"name":        tool.Name,
 				"description": tool.Description,
-				"inputSchema": tool.Schema,
+				"inputSchema": schema,
 				"annotations": map[string]any{
 					"readOnlyHint":    tool.Scope == db.APIScopeRead,
 					"destructiveHint": false,

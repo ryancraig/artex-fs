@@ -12,9 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/mcphttp"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // mcpMemoryStore backs the endpoint without PostgreSQL.

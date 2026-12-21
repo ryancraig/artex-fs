@@ -13,6 +13,7 @@ import (
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/toolcontract"
 )
 
 const (
@@ -52,23 +53,13 @@ func oastToolConcurrent(json.RawMessage) bool {
 
 func (o *OAST) mintTool() actool.CoreTool {
 	assert.That(o != nil, "OAST receiver must not be nil")
-	tool := actool.Build(actool.Spec{
+	tool := toolcontract.Build(actool.Spec{
 		Name: "oast_token",
 		Description: "Mint a unique out-of-band callback token for the current task. Inject the returned " +
 			"callback_url (or callback_host when present) into a payload that makes the target issue an " +
 			"HTTP request — blind SSRF, XXE, blind SQLi/RCE that supports HTTP exfiltration. Then call " +
 			"oast_poll with the token to check for interactions. The token is bound to this task and " +
 			"expires; unknown or expired callbacks are not recorded.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"label": map[string]any{"type": "string", "description": "optional note describing where the token will be injected"},
-				"ttl_minutes": map[string]any{
-					"type":        "integer",
-					"description": "token lifetime in minutes, default 60, maximum 1440",
-				},
-			},
-		},
 		ReadOnly:    oastToolMutates,
 		Concurrent:  oastToolConcurrent,
 		Permissions: allowOASTTool,
@@ -105,21 +96,12 @@ func (o *OAST) runMint(ctx context.Context, in json.RawMessage) actool.Result {
 
 func (o *OAST) pollTool() actool.CoreTool {
 	assert.That(o != nil, "OAST receiver must not be nil")
-	tool := actool.Build(actool.Spec{
+	tool := toolcontract.Build(actool.Spec{
 		Name: "oast_poll",
 		Description: "List out-of-band callbacks already received for a token minted by oast_token. " +
 			"Read-only and safe to repeat: pass the previous next_after_id to fetch only new callbacks. " +
 			"An interaction proves the target made the request; correlate it with the injected payload " +
 			"before recording a fact or finding. Callback bodies are previews, capped at 8 KiB.",
-		Schema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"token":    map[string]any{"type": "string", "description": "token returned by oast_token"},
-				"after_id": map[string]any{"type": "integer", "description": "return interactions with id greater than this; use next_after_id from the previous poll"},
-				"limit":    map[string]any{"type": "integer", "description": "maximum interactions to return, default 20, max 100"},
-			},
-			"required": []any{"token"},
-		},
 		ReadOnly:    oastToolReadOnly,
 		Concurrent:  oastToolConcurrent,
 		Permissions: allowOASTTool,

@@ -18,8 +18,9 @@ import (
 	"sync"
 	"time"
 
-	pgdb "github.com/infrashift/lantern/db"
 	"github.com/klauspost/compress/zstd"
+
+	pgdb "github.com/infrashift/lantern/db"
 )
 
 // One-click backup / restore (data migration).

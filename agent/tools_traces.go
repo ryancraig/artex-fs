@@ -45,7 +45,6 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	tool := t.writeExpTool("kill_work",
 		"Terminate a running intent (work). Used to stop an exploration that has drifted off course or is pointless; the terminated intent is marked stopped and is not re-claimed automatically. First use get_worker_output to see what it is doing, then decide.",
-		obj(map[string]any{"intent_id": idp("Id of the intent to terminate (= the work handle)")}, "intent_id"),
 		killWorkRunner{ts: t})
 	assert.That(tool != nil, "kill_work tool must not be nil")
 	return tool
@@ -88,10 +87,7 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	tool := t.writeExpTool("steer_work",
 		"Inject a course-correction instruction into a running intent (work) in real time, without interrupting it or losing its progress: the worker receives your instruction before its next action and adjusts accordingly. Use it for IN-INTENT corrections such as 'stop going down X, focus on Y'; if the whole direction is wrong, use kill_work and then issue a new intent instead. It is advisable to check what it is doing with get_worker_output first.",
-		obj(map[string]any{
-			"intent_id": idp("Id of the intent to correct (= the work handle)"),
-			"message":   str("Course-correction instruction for the worker, stating clearly what to stop and what to turn to"),
-		}, "intent_id", "message"), steerWorkRunner{ts: t})
+		steerWorkRunner{ts: t})
 	assert.That(tool != nil, "steer_work tool must not be nil")
 	return tool
 }
@@ -174,7 +170,6 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	tool := t.readExpTool("get_worker_output",
 		"Get the final output conclusion of an intent (work) of this task or a directly linked task. Linked-task results carry source_task_id/inherited=true and are read-only. A work that ended normally returns its summary; a terminated (stopped) / abnormal work returns its last output as of the abort.",
-		obj(map[string]any{"intent_id": idp("Intent id (= the work handle)")}, "intent_id"),
 		getWorkerOutputRunner{ts: t})
 	assert.That(tool != nil, "get_worker_output tool must not be nil")
 	return tool
@@ -311,12 +306,7 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 			"② intent_id + q → returns only the summaries of steps matching the keyword (searches both the summary and the full output; still gives only summary, use ③ to see the content);\n"+
 			"③ intent_id + step_ids → returns the full content (detail) of those steps; at most 5 per call - beyond that only the first 5 are returned and notice/omitted_step_ids tells you which were not fetched.\n"+
 			"Typical flow: first use ①/② to locate the step_id of a suspicious step, then use ③ to fetch its full output. Thinking steps are not included. Historical traces of directly linked tasks are supported; their results carry source_task_id/inherited=true and are read-only.",
-		obj(map[string]any{
-			"intent_id": idp("Intent id (= the work handle)"),
-			"q":         str("Keyword: return only steps whose summary/full output matches it (optional; mutually exclusive with step_ids)"),
-			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "step_ids whose full content to fetch (from the results of ①/②; at most 5 per call - if more are passed only the first 5 are returned and the rest are listed in omitted_step_ids)"},
-			"limit":     intp("Maximum number of results for the summary stream/search (optional)"),
-		}, "intent_id"), getWorkerTraceRunner{ts: t})
+		getWorkerTraceRunner{ts: t})
 	assert.That(tool != nil, "get_worker_trace tool must not be nil")
 	return tool
 }
@@ -366,10 +356,7 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 		"[Normally not recommended, because the system already provides most of the information] Search by keyword (q) in THE EXECUTION PROCESS OF THE OTHER WORKS OF THIS TASK - used to recover something a worker saw but never wrote into a fact (a path/token/error message, etc.). "+
 			"The steps of your own intent are excluded automatically (those are already in your context). "+
 			"Returns only the summaries of matching steps (summary ≤100 characters), each with its intent_id; from there use get_worker_trace(intent_id, step_ids=[...]) to fetch the full content.",
-		obj(map[string]any{
-			"q":     str("Keyword (searched in the summary + full output of every work step)"),
-			"limit": intp("Maximum number of results, default 100 (optional)"),
-		}, "q"), searchAllWorkerTracesRunner{ts: t})
+		searchAllWorkerTracesRunner{ts: t})
 	assert.That(tool != nil, "search_all_worker_traces tool must not be nil")
 	return tool
 }
@@ -441,10 +428,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 		"[Normally not recommended, because the system already provides most of the information] List an index of THE WORKS (INTENTS) THAT HAVE ALREADY RUN in this task: intent_id + one-sentence direction (summary) + state. "+
 			"You (the worker) cannot see the exploration graph; use this to discover which works are worth looking through - then use get_worker_trace(intent_id) to see their steps and get_worker_trace(intent_id, step_ids=[...]) to fetch details. "+
 			"Lists only those that have executed (running/done/exhausted/blocked/stopped), not open ones that have not run yet. Note: your task boundary is still the intent you were assigned; looking at other works is only for reusing observations / avoiding duplicated effort.",
-		obj(map[string]any{
-			"q":     str("Filter by keyword in summary (optional)"),
-			"limit": intp("Maximum number of results, default 50 (optional)"),
-		}), listWorkerTracesRunner{ts: t})
+		listWorkerTracesRunner{ts: t})
 	assert.That(tool != nil, "list_worker_traces tool must not be nil")
 	return tool
 }

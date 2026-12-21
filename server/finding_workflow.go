@@ -13,6 +13,7 @@ import (
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 	"github.com/infrashift/lantern/traffic"
 )
 
@@ -39,33 +40,38 @@ func (s *Server) upgradeTrafficSearchDescription() {
 	}
 }
 
-func applyFindingWorkflowSchemaPatch(key string, schema map[string]any) {
+// applyFindingWorkflowSchemaPatch adds the traffic fields of the contract to a
+// schema from an older database. It does not change a field that exists.
+func applyFindingWorkflowSchemaPatch(key string, schema map[string]any) error {
 	assert.That(key != "" && schema != nil, "tool key and schema must be valid")
+	contract, err := cueschema.ToolSchema("", key)
+	if err != nil {
+		return err
+	}
+	current := objectProperty(contract, "properties")
 	props := objectProperty(schema, "properties")
 	if key == "report_finding" {
-		if _, exists := props["evidence_hint_id"]; !exists {
-			props["evidence_hint_id"] = map[string]any{"type": "integer", "description": "Optional: the hint ID in this task that corresponds to this finding; the traffic_refs saved on that hint are read and bound together. Omit when there is no hint"}
+		addMissingFields(props, current, "evidence_hint_id")
+		return nil
+	}
+	addMissingFields(props, current, "traffic_refs")
+	hints, want := objectProperty(props, "hints"), objectProperty(current, "hints")
+	addMissingFields(hints, want, "type")
+	items, wantItems := objectProperty(hints, "items"), objectProperty(want, "items")
+	addMissingFields(items, wantItems, "type")
+	addMissingFields(objectProperty(items, "properties"), objectProperty(wantItems, "properties"), "text", "asset_ids", "traffic_refs")
+	assert.That(props["traffic_refs"] != nil, "the patch must add the traffic field")
+	return nil
+}
+
+func addMissingFields(target, source map[string]any, names ...string) {
+	assert.That(target != nil && source != nil, "schemas must not be nil")
+	for _, name := range names {
+		assert.That(source[name] != nil, "the contract must have the field "+name)
+		if _, exists := target[name]; !exists {
+			target[name] = source[name]
 		}
-		return
 	}
-	if _, exists := props["traffic_refs"]; !exists {
-		props["traffic_refs"] = agent.HintTrafficSchema()
-	}
-	hints := objectProperty(props, "hints")
-	if _, exists := hints["type"]; !exists {
-		hints["type"] = "array"
-	}
-	items := objectProperty(hints, "items")
-	if _, ok := items["type"]; !ok {
-		items["type"] = "object"
-	}
-	itemProps := objectProperty(items, "properties")
-	for name, value := range map[string]any{"text": strParam("Hint text"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
-		if _, exists := itemProps[name]; !exists {
-			itemProps[name] = value
-		}
-	}
-	assert.That(props != nil, "schema properties must remain non-nil")
 }
 
 func (s *Server) upgradeFindingWorkflowSchemas() bool {
@@ -84,7 +90,10 @@ func (s *Server) upgradeFindingWorkflowSchemas() bool {
 			log.Printf("[evidence] invalid schema for %s: %v", key, unmarshalErr)
 			return false
 		}
-		applyFindingWorkflowSchemaPatch(key, schema)
+		if patchErr := applyFindingWorkflowSchemaPatch(key, schema); patchErr != nil {
+			log.Printf("[evidence] patch schema %s: %v", key, patchErr)
+			return false
+		}
 		raw, marshalErr := json.Marshal(schema)
 		if marshalErr != nil {
 			log.Printf("[evidence] marshal schema %s: %v", key, marshalErr)
@@ -196,7 +205,6 @@ func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write 
 func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 	assert.That(s != nil, "server must not be nil")
 	return wrTool("bind_finding_traffic", "Bind verified real HTTP traffic to an already recorded finding. finding_id uses the standalone finding record ID; do not pass the exploration node ID. References in one batch all succeed or all fail, and duplicate references do not overwrite existing notes. Binding marks an existing report as pending update; do not re-probe the target or create duplicate findings just to add traffic.",
-		objSchema(map[string]any{"finding_id": strParam("Standalone finding record ID, read from the finding_id field of list_task_findings / get_task_node_detail"), "traffic_refs": agent.HintTrafficSchema()}, "finding_id", "traffic_refs"),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 			if !s.m.pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding) {
 				return actool.Errorf("Automatic agent traffic binding is disabled; enable it in system settings, or bind manually from the page."), nil

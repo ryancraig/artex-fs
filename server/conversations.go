@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
+
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"

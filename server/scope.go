@@ -204,25 +204,6 @@ func (s *Server) toolScope(ctx context.Context) (*guard.ScopeEnforcer, error) {
 	return guard.LoadScopePolicyFromEnv()
 }
 
-// scopeSchema describes the scope argument of spawn_task.
-func scopeSchema() map[string]any {
-	list := func(item, description string) map[string]any {
-		return map[string]any{"type": "array", "items": map[string]any{"type": item}, "description": description}
-	}
-	return map[string]any{
-		"type": "object",
-		"description": "Authorized scope of the task. It needs an allowed host or CIDR, unless the server has a scope policy file. " +
-			"The policy file also applies, and the stricter policy has priority",
-		"properties": map[string]any{
-			"allowed_hosts": list("string", "Host names. Use *.example.com for the subdomains of example.com"),
-			"allowed_cidrs": list("string", "IP ranges in CIDR notation"),
-			"allowed_ports": list("integer", "Ports. An empty list allows each port"),
-			"denied_hosts":  list("string", "Host names that the task must not use"),
-			"denied_cidrs":  list("string", "IP ranges that the task must not use"),
-		},
-	}
-}
-
 // requireTaskScope refuses a task that has no allowed target.
 func (s *Server) requireTaskScope(scope *taskScope) error {
 	assert.That(s != nil && s.m != nil, "server manager must not be nil")

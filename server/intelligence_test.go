@@ -3,9 +3,10 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/infrashift/lantern/db"
 	"strings"
 	"testing"
+
+	"github.com/infrashift/lantern/db"
 )
 
 func TestIntelligenceHTTPSettingsAndScope(t *testing.T) {

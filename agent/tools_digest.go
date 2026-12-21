@@ -130,13 +130,6 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
 	tool := t.writeExpTool("expand_digest",
 		"Expand a cold digest: returns a compact list of the members it folds (id/summary/state/confidence), in the same shape as the overview's recent_facts/recent_done_intents. For the full detail/evidence of one member use node_detail(member_id).",
-		map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"id": map[string]any{"type": "integer", "description": "digest node id (from the overview's cold_digests)"},
-			},
-			"required": []any{"id"},
-		},
 		expandDigestRunner{ts: t},
 	)
 	assert.That(tool != nil, "expand_digest tool must not be nil")

@@ -11,8 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	pgdb "github.com/infrashift/lantern/db"
 	"github.com/klauspost/compress/zstd"
+
+	pgdb "github.com/infrashift/lantern/db"
 )
 
 func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {

@@ -4,31 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 
 	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 func intelligenceEnabled(ctx context.Context) bool {
 	assert.That(ctx != nil, "context must not be nil")
 	return RuntimeHooksFrom(ctx).IntelligenceEnabled()
-}
-
-func intelligenceSchema() map[string]any {
-	out := obj(map[string]any{
-		"kind":       map[string]any{"type": "string", "enum": []string{"credential", "lead", "sensitive_data"}},
-		"title":      str("Short title; must not contain the raw text of passwords, tokens or sensitive data"),
-		"content":    str("The information actually obtained. For credentials, store the account/password/token etc. as a JSON string; for sensitive data give only a few samples, the count and the file location - pasting a whole database is forbidden"),
-		"evidence":   str("Real source: the command/request/response/file location and the key observation; fabrication is forbidden"),
-		"confidence": map[string]any{"type": "string", "enum": []string{"observed", "inferred"}},
-		"status":     str("Credential: unverified/verified/invalid; lead: pending/in_progress/dismissed/converted; sensitive data: suspected/confirmed/dismissed. Defaults conservatively when omitted; verified requires evidence of a real successful authentication"),
-		"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
-	}, "kind", "title", "content", "evidence", "confidence")
-	assert.That(out != nil, "intelligence schema must not be nil")
-	assert.That(out["type"] == "object", "intelligence schema must be an object")
-	return out
 }
 
 func (t *ToolSet) saveIntelligence(ctx context.Context, nodeID int64, in db.IntelligenceInput) (int64, error) {
@@ -60,7 +47,7 @@ func (t *ToolSet) saveIntelligence(ctx context.Context, nodeID int64, in db.Inte
 
 func (t *ToolSet) recordIntelligence() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
-	tool := writeTool("record_intelligence", "Record credentials, important leads or sensitive data actually obtained in the current task. The task and the execution source are bound by the system; discovering a credential does not mean it has been verified. Duplicate records are deduplicated. insert_assets.auth already registers credentials automatically, so there is no need to call this again for them.", intelligenceSchema(), recordIntelligenceRunner{ts: t})
+	tool := writeTool("record_intelligence", "Record credentials, important leads or sensitive data actually obtained in the current task. The task and the execution source are bound by the system; discovering a credential does not mean it has been verified. Duplicate records are deduplicated. insert_assets.auth already registers credentials automatically, so there is no need to call this again for them.", recordIntelligenceRunner{ts: t})
 	assert.That(tool != nil, "record_intelligence tool must not be nil")
 	return tool
 }
@@ -109,6 +96,9 @@ func intelligenceWorkflow(ctx context.Context, tools []actool.CoreTool) (outTool
 	return out, guide
 }
 
+// applyIntelligenceFactSchema removes the intelligence fields from the schema of
+// record_fact when the setting is off. A schema from the database can be older
+// than the contract, so the field comes from the contract when it is on.
 func applyIntelligenceFactSchema(tool actool.CoreTool, enabled bool) (actool.CoreTool, bool) {
 	assert.That(tool != nil, "record_fact tool must not be nil")
 	raw, err := json.Marshal(tool.InputSchema())
@@ -124,17 +114,46 @@ func applyIntelligenceFactSchema(tool actool.CoreTool, enabled bool) (actool.Cor
 		return DecorateTool(tool, tool.Description(), schema), false
 	}
 	delete(props, "intelligence")
-	attached := false
 	if enabled {
-		props["intelligence"] = map[string]any{
-			"type":        "array",
-			"maxItems":    20,
-			"description": "Write intelligence back together with the fact in one call; the fields are the same as record_intelligence; there is no need to call that tool separately",
-			"items":       intelligenceSchema(),
+		field, ferr := contractField("record_fact", "intelligence")
+		if ferr != nil {
+			log.Printf("[tools] record_fact schema: %v", ferr)
+			return tool, false
 		}
-		attached = true
+		props["intelligence"] = field
+	} else {
+		deleteItemField(props["facts"], "intelligence")
 	}
 	out := DecorateTool(tool, tool.Description(), schema)
 	assert.That(out != nil, "decorated record_fact tool must not be nil")
-	return out, attached
+	return out, enabled
+}
+
+func contractField(tool, field string) (any, error) {
+	assert.That(tool != "" && field != "", "tool and field must have a name")
+	schema, err := cueschema.ToolSchema("", tool)
+	if err != nil {
+		return nil, err
+	}
+	props, ok := schema["properties"].(map[string]any)
+	assert.That(ok, "a tool schema must have properties")
+	return props[field], nil
+}
+
+// deleteItemField removes a field from the items of a list schema.
+func deleteItemField(list any, field string) {
+	assert.That(field != "", "field must have a name")
+	schema, ok := list.(map[string]any)
+	if !ok {
+		return
+	}
+	items, ok := schema["items"].(map[string]any)
+	if !ok {
+		return
+	}
+	props, ok := items["properties"].(map[string]any)
+	if ok {
+		delete(props, field)
+	}
+	assert.That(props[field] == nil, "the field must not stay in the schema")
 }

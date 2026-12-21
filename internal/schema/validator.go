@@ -51,6 +51,7 @@ type Validator struct {
 	ctx    *cue.Context
 	schema cue.Value
 	checks int
+	tools  map[string][]byte
 }
 
 // shared builds the validator of the process at its first use.
@@ -124,7 +125,7 @@ func buildEmbeddedInstance() (*build.Instance, error) {
 		if rerr != nil {
 			return nil, fmt.Errorf("read embedded schema %s: %w", name, rerr)
 		}
-		file, perr := parser.ParseFile(name, raw)
+		file, perr := parser.ParseFile(name, raw, parser.ParseComments)
 		if perr != nil {
 			return nil, fmt.Errorf("parse embedded schema %s: %w", name, perr)
 		}

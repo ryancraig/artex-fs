@@ -117,103 +117,14 @@ type assetInputItem struct {
 	Params        []map[string]any `json:"params"`
 }
 
-func insertAssetsItemSchema() map[string]any {
-	return obj(map[string]any{
-		"type": map[string]any{
-			"type":        "string",
-			"enum":        []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"},
-			"description": "Asset type",
-		},
-		"domain":      str("Root domain or subdomain (required for root_domain/subdomain)"),
-		"icp":         str("ICP filing number (optional)"),
-		"record_type": str("DNS record type: A/AAAA/CNAME/MX, etc. (optional for subdomain)"),
-		"record_value": map[string]any{
-			"type":        "array",
-			"items":       map[string]any{"type": "string"},
-			"description": "List of DNS record values (optional for subdomain, e.g. [\"1.2.3.4\",\"2.3.4.5\"])",
-		},
-		"ip": str("IP address; must be an IPv4/IPv6 address, never a hostname (for a hostname use the domain field with type=subdomain); required for type ip; optional for types service/endpoint, where it links the IP"),
-		"bound_domains": map[string]any{
-			"type":        "array",
-			"items":       map[string]any{"type": "string"},
-			"description": "List of domains bound to this IP (optional for type ip)",
-		},
-		"open_ports": map[string]any{
-			"type":        "array",
-			"description": "List of open ports (optional for type ip)",
-			"items": obj(map[string]any{
-				"port":    intp("Port number"),
-				"service": str("Service name, e.g. http/ssh/mysql (optional)"),
-			}, "port"),
-		},
-		"app_name":       str("App name (required for type app)"),
-		"bundle_id":      str("Bundle ID (optional for type app)"),
-		"category":       str("App category (optional)"),
-		"description":    str("App description (optional)"),
-		"app_icp":        str("App ICP filing (optional)"),
-		"company_id":     intp("Id of the owning company (optional for type app; an app cannot be attributed automatically through scope, so it must be specified explicitly. The id is returned by add_company_scope)"),
-		"url":            str("Full URL including scheme and port (required for an HTTP service; service_type is set to http automatically)"),
-		"status_code":    intp("HTTP response status code, e.g. 200/301/403/404 (optional)"),
-		"content_length": map[string]any{"type": "integer", "description": "HTTP response body size in bytes (optional)"},
-		"page_title":     str("Content of the page <title> (optional)"),
-		"favicon_mmh3":   str("favicon MMH3 hash (optional)"),
-		"technologies": map[string]any{
-			"type":        "array",
-			"items":       map[string]any{"type": "string"},
-			"description": "List of fingerprints / tech stack, e.g. [\"Nginx\",\"Vue\",\"Bootstrap\"] (optional)",
-		},
-		"auth":         insertAssetsAuthSchema(),
-		"service_name": str("Service name, e.g. ssh/mysql/redis (required for a non-HTTP service)"),
-		"port":         intp("Port number (required for a non-HTTP service)"),
-		"method":       str("HTTP method: GET/POST/PUT/PATCH/DELETE, etc. (required for endpoint)"),
-		"params": map[string]any{
-			"type":        "array",
-			"description": "List of request parameters; each entry has location(query/body/header/path)/name/value/type (optional; appended, not overwritten)",
-			"items":       map[string]any{"type": "object"},
-		},
-	}, "type")
-}
-
-func insertAssetsAuthSchema() map[string]any {
-	return map[string]any{
-		"type": "array",
-		"description": "Credentials you found that work on, or belong to, this service (optional, type service only). Record every credential here, in these fields, and nowhere else in a different shape. " +
-			"Appended to what is stored; a credential already stored is not duplicated.",
-		"items": obj(map[string]any{
-			"type": map[string]any{
-				"type":        "string",
-				"enum":        db.AuthTypes(),
-				"description": "What the secret is. password: an account password; token: a bearer/session/JWT token; api_key; cookie; ssh_key: a private key; hash: e.g. an NT hash; other.",
-			},
-			"username":    str("Account name, including any domain or realm (alice@corp.example). Leave out for a bare token or key."),
-			"password":    str("The password (type password)."),
-			"token":       str("Any secret that is not a password: token, API key, cookie value, private key, hash."),
-			"description": str("Where you found it and what it gives access to, in one sentence."),
-			"status": map[string]any{
-				"type":        "string",
-				"enum":        db.AuthStatuses(),
-				"description": "valid = you logged in with it in this run; invalid = you tried and it was rejected; unverified = not tried (default).",
-			},
-		}),
-	}
-}
-
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	assert.That(t != nil, "tool set must not be nil")
-	schema := obj(map[string]any{
-		"assets": map[string]any{
-			"type":        "array",
-			"description": "Array of assets; each element is one asset record",
-			"items":       insertAssetsItemSchema(),
-		},
-	}, "assets")
 	tool := writeTool(
 		"insert_assets",
 		"Record newly discovered assets in bulk; one call may mix several types (see the type enum).\n"+
 			"Required fields per type: root_domain→domain; ip→ip (must be IPv4/IPv6, not a hostname); subdomain→domain; app→app_name; service(HTTP)→url; service(non-HTTP)→service_name+port (at least one of ip/domain); endpoint→url+method. See each field's own description for the rest.\n"+
 			"auth/technologies/params are merged by appending and do not overwrite existing values.\n"+
 			"Returns: {results:[{index,id,type}], errors:[{index,error}]}",
-		schema,
 		insertAssetsRunner{ts: t},
 	)
 	assert.That(tool != nil, "insert_assets tool must not be nil")
@@ -417,12 +328,6 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 			"Guardrails: bare TLDs and over-wide ranges are rejected (IPv4 prefix must be /16-/32, IPv6 prefix must be /32-/128); invalid lines are skipped and returned in errors.\n"+
 			"Inside a task: only a company the operator linked to this task can be changed (no company is created), and each line must be something this task found "+
 			"(recorded as an asset by this task) or that the task goal/description names; other lines are rejected and returned in errors.",
-		obj(map[string]any{
-			"company": str("Company name (created if missing, reused if it exists; names are unique)"),
-			"scope":   str("Asset scope, one entry per line: domain / URL / IP / CIDR / ICP filing / company keyword"),
-			"reason":  str("Basis for ownership (evidence/source); always fill this in"),
-			"logo":    str("Company logo URL (optional; only takes effect when a new company is created)"),
-		}, "company", "scope"),
 		addCompanyScopeRunner{ts: t},
 	)
 	assert.That(tool != nil, "add_company_scope tool must not be nil")
@@ -511,12 +416,6 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 			"Companies cannot be added with this tool: a company is linked to the task by the operator.\n"+
 			"value: for root_domain/subdomain pass the domain; for ip/cidr pass the IP or range; for icp/keyword pass the ICP filing number or company keyword.\n"+
 			"Always give a reason stating the basis (auditable). For several entries use the entries array.",
-		obj(map[string]any{
-			"entries": map[string]any{"type": "array", "description": "Batch: [{kind, value}]. kind is one of root_domain/subdomain/ip/cidr/icp/keyword.", "items": map[string]any{"type": "object"}},
-			"kind":    str("[Single] root_domain / subdomain / ip / cidr / icp / keyword"),
-			"value":   str("[Single] domain / IP / CIDR / ICP / keyword"),
-			"reason":  str("Basis for adding it (for auditing); always fill this in"),
-		}),
 		addTaskScopeRunner{ts: t},
 	)
 	assert.That(tool != nil, "add_task_scope tool must not be nil")
@@ -573,11 +472,6 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 		"Query assets within the scope of THIS TASK AND DIRECTLY LINKED TASKS that are not yet covered by a fact anchor (linked scope is read-only; this is for you to judge whether to test them and does not decide for you).\n"+
 			"Optionally filter by asset type: root_domain/subdomain/service/app/endpoint/ip.\n"+
 			"Pagination: page starts at 1, page_size defaults to 10. Returns {assets:[{id,type,label}], total, page, page_size}. Available in a task context only.",
-		obj(map[string]any{
-			"type":      str("Asset type filter (optional): root_domain/subdomain/service/app/endpoint/ip"),
-			"page":      intp("Page number, starting at 1 (default 1)"),
-			"page_size": intp("Items per page (default 10)"),
-		}),
 		listUntestedAssetsRunner{ts: t},
 	)
 	assert.That(tool != nil, "list_untested_assets tool must not be nil")
@@ -628,14 +522,6 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			"When id/ids is not passed, dsl must be non-empty (an unconditional full query is not allowed).\n"+
 			"Available fields: domain (root/sub/service domain), root_domain, ip, url, page_title, icp, service_name, app_name, method (e.g. GET/POST), service_type (http|other), record_type (e.g. A/CNAME), technology (array; = fuzzy, == exact), port/status_code/company_id (integers), has_auth (true|false: whether the asset has credentials).\n"+
 			"Examples: status_code>=400 AND technology=shiro ; (port==80 OR port==443) AND technology=nginx",
-		obj(map[string]any{
-			"dsl":    str(`DSL query expression (see the tool description for syntax/fields). Must be non-empty when id/ids is not passed.`),
-			"type":   str("Asset type filter: root_domain|ip|subdomain|app|service|endpoint (a separate field that can be combined with dsl; type alone is not enough to query, dsl is still required)"),
-			"id":     intp("Fetch directly by a single asset id (optional; mutually exclusive with dsl/type)"),
-			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Fetch directly by several asset ids (optional; mutually exclusive with dsl/type)"},
-			"limit":  intp("Maximum number of results, default 10 (optional)"),
-			"offset": intp("Pagination offset, default 0 (optional)"),
-		}),
 		listAssetsRunner{ts: t},
 	)
 	assert.That(tool != nil, "list_assets tool must not be nil")
@@ -691,9 +577,6 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			"to get a company_id (used when insert_assets links an app, or when list_assets filters by company_id). "+
 			"Seeing a company here does not put it in the test scope: scope tools only work on a company the operator linked to the task. "+
 			"Optionally search does a fuzzy filter on the company name (case-insensitive); leave it empty to return all.",
-		obj(map[string]any{
-			"search": str("Fuzzy filter on the company name (optional, case-insensitive); leave empty to return all"),
-		}),
 		listCompaniesRunner{ts: t},
 	)
 	assert.That(tool != nil, "list_companies tool must not be nil")
