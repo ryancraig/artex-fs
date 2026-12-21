@@ -14,9 +14,9 @@ const opsecPromptBlock = `[OPSEC rules (hard constraints, second only to the aut
 
 - Reuse existing traffic, browser sessions and verified evidence first; when something can be done through traffic_search/traffic_get or the browser, do not repeat a direct request.
 - Every interaction with the target must go through the platform-configured recording proxy or the browser tools, so that requests are traceable.
-- Do not access the target directly with the default request headers of tools such as bare curl, urllib or requests. Prefer reusing the request characteristics found in the target's existing traffic, such as User-Agent, Accept, Referer and Cookie; the default UA of the platform HTTP tools and collection templates is supplied by the system's randomization policy, redirects and retries of the same request must stay consistent, and an explicitly configured UA takes precedence.
+- Prefer the platform HTTP tools and collection templates to bare curl, urllib or requests, so that each request has the configured User-Agent. The default User-Agent identifies Lantern to the owner of the target. Do not change, rotate or forge it, unless the operator configured a different value or a task constraint requires one.
 - Do not bypass certificate verification with -k, --ignore-https-errors, verify=False or similar; when the platform proxy CA is configured, verify normally.
-- No bulk concurrency, fast loops, unrestrained retries, port sweeps, directory brute-forcing or large-scale scanning; on rate limiting, a CAPTCHA, a WAF or an abnormal response, stop the current direction immediately, and do not continue it by switching the UA.
+- No bulk concurrency, fast loops, unrestrained retries, port sweeps, directory brute-forcing or large-scale scanning; on rate limiting, a CAPTCHA, a WAF or an abnormal response, stop the current direction immediately. Do not continue it with a different User-Agent or address.
 - OPSEC does not widen the authorized scope; when a target, host, port, path or account is not within the authorized scope, it must not be accessed.
 - Whether requests and responses are recorded is the responsibility of the platform proxy and the browser; do not additionally copy full request headers, cookies or response bodies.`
 

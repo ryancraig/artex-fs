@@ -49,12 +49,13 @@ func TestFindingsSARIFValidatesAndRedactsSecrets(t *testing.T) {
 	}
 
 	raw, err := FindingsSARIF(findings, SARIFOptions{
-		ToolVersion: "v0.1.0",
-		TaskID:      "42",
-		GeneratedAt: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC),
-		Delegator:   "alice",
-		Actor:       "posture-bot",
-		SessionID:   "acp-sess-1",
+		HTTPIdentity: CurrentHTTPIdentity(),
+		ToolVersion:  "v0.1.0",
+		TaskID:       "42",
+		GeneratedAt:  time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC),
+		Delegator:    "alice",
+		Actor:        "posture-bot",
+		SessionID:    "acp-sess-1",
 	})
 	if err != nil {
 		t.Fatalf("FindingsSARIF failed: %v", err)
@@ -104,10 +105,11 @@ func TestBuildPentestReportPolicyGateAndSuppressions(t *testing.T) {
 	now := time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)
 
 	rawFail, err := BuildPentestReport([]*db.Finding{f}, EnvelopeOptions{
-		TaskID:      "7",
-		Goal:        "Verify SSHadowForge mTLS",
-		GeneratedAt: now,
-		Attribution: &ActorAttribution{Delegator: "alice", Actor: "posture-bot"},
+		HTTPIdentity: CurrentHTTPIdentity(),
+		TaskID:       "7",
+		Goal:         "Verify SSHadowForge mTLS",
+		GeneratedAt:  now,
+		Attribution:  &ActorAttribution{Delegator: "alice", Actor: "posture-bot"},
 	})
 	if err != nil {
 		t.Fatalf("BuildPentestReport failed: %v", err)
@@ -125,6 +127,7 @@ func TestBuildPentestReportPolicyGateAndSuppressions(t *testing.T) {
 		t.Fatalf("ParseSuppressions failed: %v", err)
 	}
 	rawPass, err := BuildPentestReport([]*db.Finding{f}, EnvelopeOptions{
+		HTTPIdentity: CurrentHTTPIdentity(),
 		TaskID:       "7",
 		Goal:         "Verify SSHadowForge mTLS",
 		GeneratedAt:  now,

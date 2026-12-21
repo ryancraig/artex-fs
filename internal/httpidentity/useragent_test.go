@@ -9,27 +9,46 @@ import (
 )
 
 func TestApplyOnWire(t *testing.T) {
-	pool := userAgentPool()
-	for _, tc := range []struct{ name, value, want string }{
-		{"empty", "", ""},
-		{"configured", " Captured-UA/1.0 ", "Captured-UA/1.0"},
-		{"whitespace", "   ", ""},
-		{"injection", "ok\r\nX-Injected: yes", ""},
-		{"non-ascii", "客户端", ""},
+	const identity = "Lantern/v1.2.3 (authorized security test)"
+	for _, tc := range []struct{ name, value, mode, want, wantMode string }{
+		{"default", "", "", identity, ModeLantern},
+		{"explicit default", "", "lantern", identity, ModeLantern},
+		{"unknown mode", "", "stealth", identity, ModeLantern},
+		{"browser pool", "", " Browser-Pool ", "", ModeBrowserPool},
+		{"configured", " Captured-UA/1.0 ", "browser-pool", "Captured-UA/1.0", ModeCustom},
+		{"whitespace", "   ", "", identity, ModeLantern},
+		{"injection", "ok\r\nX-Injected: yes", "", identity, ModeLantern},
+		{"non-ascii", "客户端", "", identity, ModeLantern},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runApplyOnWireCase(t, pool, tc.value, tc.want)
+			t.Setenv(EnvVersion, "v1.2.3")
+			t.Setenv(envMode, tc.mode)
+			t.Setenv(envUserAgent, tc.value)
+			if got := Mode(); got != tc.wantMode {
+				t.Errorf("Mode() = %q, want %q", got, tc.wantMode)
+			}
+			checkOnWire(t, tc.want)
 		})
 	}
 }
 
-func runApplyOnWireCase(t *testing.T, pool [userAgentPoolSize]string, value, want string) {
+func TestDefaultRejectsUnsafeVersion(t *testing.T) {
+	for _, version := range []string{"", "bad version", "v1\r\nX: y"} {
+		t.Setenv(EnvVersion, version)
+		if got := Default(); got != "Lantern/dev (authorized security test)" {
+			t.Errorf("Default() with version %q = %q", version, got)
+		}
+	}
+}
+
+// checkOnWire sends one request. An empty want accepts any value of the pool.
+func checkOnWire(t *testing.T, want string) {
 	t.Helper()
-	t.Setenv("LANTERN_HTTP_USER_AGENT", value)
+	pool := userAgentPool()
 	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		got := r.UserAgent()
 		if want == "" && !slices.Contains(pool[:], got) {
-			t.Errorf("default User-Agent is not a browser sample: %q", got)
+			t.Errorf("User-Agent is not in the pool: %q", got)
 		} else if want != "" && got != want {
 			t.Errorf("User-Agent = %q, want %q", got, want)
 		}

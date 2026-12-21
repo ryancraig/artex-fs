@@ -20,6 +20,7 @@ import (
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/config"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/httpidentity"
 	"github.com/infrashift/lantern/internal/toolguard"
 	"github.com/infrashift/lantern/server"
 )
@@ -98,6 +99,9 @@ func run() int {
 	flags := parseCLIFlags()
 	assert.That(flags.addr != "", "flags.addr must be set")
 	server.BuildVersion = version
+	if err := os.Setenv(httpidentity.EnvVersion, version); err != nil {
+		log.Printf("set %s: %v", httpidentity.EnvVersion, err)
+	}
 	assert.That(server.BuildVersion != "", "BuildVersion must be set")
 	printBanner(flags.addr)
 	server.StartLogCapture()

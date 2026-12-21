@@ -24,8 +24,8 @@ func TestTargetHTTPIdentityOverrides(t *testing.T) {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
 				t.Setenv("LANTERN_HTTP_USER_AGENT", tc.env)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if got := r.UserAgent(); tc.name == "default" && !strings.HasPrefix(got, "Mozilla/5.0 ") {
-						t.Errorf("random UA missing: %q", got)
+					if got := r.UserAgent(); tc.name == "default" && !strings.HasPrefix(got, "Lantern/") {
+						t.Errorf("Lantern identity missing: %q", got)
 					} else if tc.name != "default" && got != tc.want {
 						t.Errorf("User-Agent = %q, want %q", got, tc.want)
 					}

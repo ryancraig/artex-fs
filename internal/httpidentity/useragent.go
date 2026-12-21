@@ -12,7 +12,22 @@ import (
 	"github.com/infrashift/lantern/internal/assert"
 )
 
-const userAgentPoolSize = 20
+const (
+	userAgentPoolSize = 20
+
+	envUserAgent = "LANTERN_HTTP_USER_AGENT"
+	envMode      = "LANTERN_HTTP_USER_AGENT_MODE"
+
+	// EnvVersion gives the build version to this package and to child scripts.
+	EnvVersion = "LANTERN_VERSION"
+
+	// ModeLantern sends the Lantern identity. It is the default mode.
+	ModeLantern = "lantern"
+	// ModeBrowserPool sends a random value from the browser pool.
+	ModeBrowserPool = "browser-pool"
+	// ModeCustom sends the value of LANTERN_HTTP_USER_AGENT.
+	ModeCustom = "custom"
+)
 
 func userAgentPool() [userAgentPoolSize]string {
 	pool := [userAgentPoolSize]string{
@@ -42,21 +57,55 @@ func userAgentPool() [userAgentPoolSize]string {
 	return pool
 }
 
-// UserAgent returns the configured printable ASCII value, or a random sample.
-func UserAgent() string {
-	value := strings.Trim(os.Getenv("LANTERN_HTTP_USER_AGENT"), " ")
-	for _, c := range value {
-		if c < 32 || c > 126 {
-			return randomUserAgent(rand.Reader)
-		}
+// Mode returns the active identity mode.
+func Mode() string {
+	if configured() != "" {
+		return ModeCustom
 	}
-	if value != "" {
-		assert.That(value != "", "configured user agent must not be empty")
+	if strings.EqualFold(strings.TrimSpace(os.Getenv(envMode)), ModeBrowserPool) {
+		return ModeBrowserPool
+	}
+	return ModeLantern
+}
+
+// UserAgent returns the configured value, a pool value or the Lantern identity.
+func UserAgent() string {
+	if value := configured(); value != "" {
 		return value
 	}
-	out := randomUserAgent(rand.Reader)
-	assert.That(out != "", "random user agent must not be empty")
-	return out
+	if Mode() == ModeBrowserPool {
+		out := randomUserAgent(rand.Reader)
+		assert.That(out != "", "random user agent must not be empty")
+		return out
+	}
+	return Default()
+}
+
+// Default returns the identity that tells a target owner who sends the request.
+func Default() string {
+	version := strings.TrimSpace(os.Getenv(EnvVersion))
+	if version == "" || strings.Contains(version, " ") || !printable(version) {
+		version = "dev"
+	}
+	return "Lantern/" + version + " (authorized security test)"
+}
+
+// configured returns the operator value, or an empty string when it is not valid.
+func configured() string {
+	value := strings.Trim(os.Getenv(envUserAgent), " ")
+	if !printable(value) {
+		return ""
+	}
+	return value
+}
+
+func printable(value string) bool {
+	for _, c := range value {
+		if c < 32 || c > 126 {
+			return false
+		}
+	}
+	return true
 }
 
 func randomUserAgent(source io.Reader) string {

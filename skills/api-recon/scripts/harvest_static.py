@@ -44,17 +44,27 @@ USER_AGENTS = (
 )
 
 
+def default_user_agent():
+    """Return the Lantern identity, or a browser sample in browser-pool mode."""
+    if os.environ.get("LANTERN_HTTP_USER_AGENT_MODE", "").strip().lower() == "browser-pool":
+        return secrets.choice(USER_AGENTS)
+    version = os.environ.get("LANTERN_VERSION", "").strip()
+    if not re.fullmatch(r"[\x21-\x7e]+", version):
+        version = "dev"
+    return f"Lantern/{version} (authorized security test)"
+
+
 def user_agent(value=None):
-    """Explicit value > environment > random sample; explicit empty omits UA."""
+    """Explicit value > environment > default; an explicit empty value omits the header."""
     explicit = value is not None
     if value is None:
         value = os.environ.get("LANTERN_HTTP_USER_AGENT", "")
     value = value.strip(" ")
     if not all(32 <= ord(c) <= 126 for c in value):
-        return secrets.choice(USER_AGENTS)
+        return default_user_agent()
     if value or explicit:
         return value
-    return secrets.choice(USER_AGENTS)
+    return default_user_agent()
 
 
 def fetch(url, binary=False, user_agent_value=None):
@@ -152,7 +162,7 @@ def extract_routes(js_text):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("base"); ap.add_argument("outdir")
-    ap.add_argument("--user-agent", default=None, help="User-Agent override; default: LANTERN_HTTP_USER_AGENT or random browser sample")
+    ap.add_argument("--user-agent", default=None, help="User-Agent override; default: LANTERN_HTTP_USER_AGENT or the Lantern identity")
     args = ap.parse_args()
     base, outdir = args.base, args.outdir
     ua = user_agent(args.user_agent)

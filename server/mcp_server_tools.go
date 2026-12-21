@@ -598,9 +598,10 @@ func (s *Server) mcpExportTaskSARIF(ctx context.Context, token *db.APIToken, in 
 		return actool.Errorf(err.Error()), nil
 	}
 	opts := report.SARIFOptions{
-		ToolVersion: BuildVersion,
-		TaskID:      t.ID,
-		GeneratedAt: time.Now().UTC(),
+		HTTPIdentity: report.CurrentHTTPIdentity(),
+		ToolVersion:  BuildVersion,
+		TaskID:       t.ID,
+		GeneratedAt:  time.Now().UTC(),
 	}
 	if p, ok := authz.PrincipalFromContext(ctx); ok {
 		opts.Delegator = p.Delegator
@@ -624,11 +625,12 @@ func (s *Server) mcpExportTaskReport(ctx context.Context, token *db.APIToken, in
 		return actool.Errorf(err.Error()), nil
 	}
 	opts := report.EnvelopeOptions{
-		TaskID:      t.ID,
-		TaskName:    t.lifecycleSnapshot().Name,
-		Goal:        t.Goal,
-		TaskStatus:  s.resolvedTaskStatus(t),
-		GeneratedAt: time.Now().UTC(),
+		HTTPIdentity: report.CurrentHTTPIdentity(),
+		TaskID:       t.ID,
+		TaskName:     t.lifecycleSnapshot().Name,
+		Goal:         t.Goal,
+		TaskStatus:   s.resolvedTaskStatus(t),
+		GeneratedAt:  time.Now().UTC(),
 	}
 	if p, ok := authz.PrincipalFromContext(ctx); ok {
 		opts.Attribution = &report.ActorAttribution{

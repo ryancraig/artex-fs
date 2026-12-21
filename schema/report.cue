@@ -33,6 +33,11 @@ package contracts
 	session_id?: string & !=""
 }
 
+#HTTPIdentity: {
+	mode:        "lantern" | "browser-pool" | "custom"
+	user_agent?: string & !=""
+}
+
 #PentestReport: {
 	apiVersion:   #APIVersion
 	kind:         #ReportKind
@@ -42,6 +47,7 @@ package contracts
 	status:       string & !=""
 	generated_at: string & !=""
 	attribution?: #ActorAttribution
+	http_identity?: #HTTPIdentity
 	findings:     [...#ReportFinding]
 	suppressed?:  [...#SuppressedFinding]
 	filtered?:    [...#ReportFinding]

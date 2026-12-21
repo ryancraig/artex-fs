@@ -129,8 +129,8 @@ func runIdentityRouteCase(t *testing.T, route, ua string) {
 		mu.Lock()
 		defer mu.Unlock()
 		got := r.UserAgent()
-		if ua == "" && !strings.HasPrefix(got, "Mozilla/5.0 ") {
-			t.Errorf("random UA missing: %q", got)
+		if ua == "" && !strings.HasPrefix(got, "Lantern/") {
+			t.Errorf("Lantern identity missing: %q", got)
 		} else if ua != "" && got != ua {
 			t.Errorf("User-Agent = %q, want %q", got, ua)
 		}

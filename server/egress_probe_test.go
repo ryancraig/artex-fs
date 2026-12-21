@@ -32,8 +32,8 @@ func TestProbeOneUserAgent(t *testing.T) {
 		t.Run(ua, func(t *testing.T) {
 			t.Setenv("LANTERN_HTTP_USER_AGENT", ua)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if got := r.UserAgent(); ua == "" && !strings.HasPrefix(got, "Mozilla/5.0 ") {
-					t.Errorf("random UA missing: %q", got)
+				if got := r.UserAgent(); ua == "" && !strings.HasPrefix(got, "Lantern/") {
+					t.Errorf("Lantern identity missing: %q", got)
 				} else if ua != "" && got != ua {
 					t.Errorf("User-Agent = %q, want %q", got, ua)
 				}

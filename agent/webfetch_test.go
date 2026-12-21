@@ -60,8 +60,8 @@ func runConfiguredWebFetchCase(t *testing.T, ua string) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if ua == "" && !strings.HasPrefix(r.UserAgent(), "Mozilla/5.0 ") {
-			t.Errorf("random UA missing: %q", r.UserAgent())
+		if ua == "" && !strings.HasPrefix(r.UserAgent(), "Lantern/") {
+			t.Errorf("Lantern identity missing: %q", r.UserAgent())
 		} else if ua != "" && r.UserAgent() != ua {
 			t.Errorf("session sent User-Agent %q, want %q", r.UserAgent(), ua)
 		}

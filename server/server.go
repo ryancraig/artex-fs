@@ -2590,9 +2590,10 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(out)
 	case "sarif":
 		opts := report.SARIFOptions{
-			ToolVersion: BuildVersion,
-			TaskID:      strings.TrimSpace(q.Get("task_id")),
-			GeneratedAt: now,
+			HTTPIdentity: report.CurrentHTTPIdentity(),
+			ToolVersion:  BuildVersion,
+			TaskID:       strings.TrimSpace(q.Get("task_id")),
+			GeneratedAt:  now,
 		}
 		if p, ok := authz.PrincipalFromContext(r.Context()); ok {
 			opts.Delegator = p.Delegator
@@ -2608,8 +2609,9 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(sarifBytes)
 	case "envelope":
 		eOpts := report.EnvelopeOptions{
-			TaskID:      strings.TrimSpace(q.Get("task_id")),
-			GeneratedAt: now,
+			HTTPIdentity: report.CurrentHTTPIdentity(),
+			TaskID:       strings.TrimSpace(q.Get("task_id")),
+			GeneratedAt:  now,
 		}
 		if p, ok := authz.PrincipalFromContext(r.Context()); ok {
 			eOpts.Attribution = &report.ActorAttribution{

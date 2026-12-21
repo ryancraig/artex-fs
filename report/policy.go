@@ -9,6 +9,7 @@ import (
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/httpidentity"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
@@ -77,20 +78,37 @@ type GateSummary struct {
 	MinPOELevel   int      `json:"min_poe_level"`
 }
 
+// HTTPIdentity mirrors CUE #HTTPIdentity. UserAgent is empty in browser-pool mode.
+type HTTPIdentity struct {
+	Mode      string `json:"mode"`
+	UserAgent string `json:"user_agent,omitempty"`
+}
+
+// CurrentHTTPIdentity returns the identity that outbound requests use now.
+func CurrentHTTPIdentity() *HTTPIdentity {
+	id := &HTTPIdentity{Mode: httpidentity.Mode()}
+	assert.That(id.Mode != "", "HTTP identity mode must not be empty")
+	if id.Mode != httpidentity.ModeBrowserPool {
+		id.UserAgent = httpidentity.UserAgent()
+	}
+	return id
+}
+
 // PentestReport mirrors CUE #PentestReport.
 type PentestReport struct {
-	APIVersion  string                      `json:"apiVersion"`
-	Kind        string                      `json:"kind"`
-	TaskID      string                      `json:"task_id"`
-	Name        string                      `json:"name,omitempty"`
-	Goal        string                      `json:"goal"`
-	Status      string                      `json:"status"`
-	GeneratedAt string                      `json:"generated_at"`
-	Attribution *ActorAttribution           `json:"attribution,omitempty"`
-	Findings    []EnvelopeFinding           `json:"findings"`
-	Suppressed  []SuppressedEnvelopeFinding `json:"suppressed,omitempty"`
-	Filtered    []EnvelopeFinding           `json:"filtered,omitempty"`
-	Gate        GateSummary                 `json:"gate"`
+	APIVersion   string                      `json:"apiVersion"`
+	Kind         string                      `json:"kind"`
+	TaskID       string                      `json:"task_id"`
+	Name         string                      `json:"name,omitempty"`
+	Goal         string                      `json:"goal"`
+	Status       string                      `json:"status"`
+	GeneratedAt  string                      `json:"generated_at"`
+	Attribution  *ActorAttribution           `json:"attribution,omitempty"`
+	HTTPIdentity *HTTPIdentity               `json:"http_identity,omitempty"`
+	Findings     []EnvelopeFinding           `json:"findings"`
+	Suppressed   []SuppressedEnvelopeFinding `json:"suppressed,omitempty"`
+	Filtered     []EnvelopeFinding           `json:"filtered,omitempty"`
+	Gate         GateSummary                 `json:"gate"`
 }
 
 // EnvelopeOptions configures how BuildPentestReport builds a PentestReport.
@@ -101,6 +119,7 @@ type EnvelopeOptions struct {
 	TaskStatus   string
 	GeneratedAt  time.Time
 	Attribution  *ActorAttribution
+	HTTPIdentity *HTTPIdentity
 	Policy       *PolicyGate
 	Suppressions *Suppressions
 }
@@ -304,15 +323,16 @@ func assemblePentestReport(
 	assert.That(policy != nil, "policy gate must not be nil")
 	assert.That(blocking >= 0, "blocking count must be non-negative")
 	doc := PentestReport{
-		APIVersion:  EnvelopeAPIVersion,
-		Kind:        EnvelopeKind,
-		TaskID:      nz(strings.TrimSpace(opts.TaskID), "export"),
-		Name:        strings.TrimSpace(opts.TaskName),
-		Goal:        nz(strings.TrimSpace(opts.Goal), "Security posture verification"),
-		Status:      nz(strings.TrimSpace(opts.TaskStatus), "done"),
-		GeneratedAt: now.Format(time.RFC3339),
-		Findings:    active,
-		Suppressed:  suppressed,
+		APIVersion:   EnvelopeAPIVersion,
+		Kind:         EnvelopeKind,
+		TaskID:       nz(strings.TrimSpace(opts.TaskID), "export"),
+		Name:         strings.TrimSpace(opts.TaskName),
+		Goal:         nz(strings.TrimSpace(opts.Goal), "Security posture verification"),
+		Status:       nz(strings.TrimSpace(opts.TaskStatus), "done"),
+		GeneratedAt:  now.Format(time.RFC3339),
+		HTTPIdentity: opts.HTTPIdentity,
+		Findings:     active,
+		Suppressed:   suppressed,
 		Gate: GateSummary{
 			Passed:        blocking == 0,
 			BlockingCount: blocking,
