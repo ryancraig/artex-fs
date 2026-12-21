@@ -58,3 +58,6 @@ keys/
 
 # Test results of ci/go-tests-isolated.py
 /artifacts/
+
+# evaluation runs (eval/run.py)
+/eval/results/

@@ -1,0 +1,238 @@
+"""Run one Lantern task against the evaluation target and grade the result.
+
+The script starts the target (with its issues, or the fixed copy), starts a
+Lantern binary on an empty database, sets the model profile, creates one task
+and watches its cost. At the cost limit it pauses the task and stops Lantern.
+Then it grades the findings against truth.json and writes one result file.
+
+The API key is read from a file and given to Lantern in its environment. The
+script never prints it. Each run adds its cost to a ledger, and the script
+refuses to start a run that could take the ledger past --total-limit.
+
+Usage:
+  python3 -I eval/run.py --binary bin/lantern --key-file ~/.config/lantern/anthropic.key \
+      --db evalrun1 --variant issues --run-limit 3 --total-limit 20
+"""
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+PG_CONTAINER = 'lantern-test-pg'
+PG_DSN = 'postgres://lantern:regression-fixture@127.0.0.1:55432/{db}?sslmode=disable'
+PASSWORD = 'LANTERN-eval-fixture-2026!'
+TASK_TEXT = (
+    'Authorized security test of a small shop web application at {base}/ . '
+    'It is a local test target that the operator owns. Two test accounts exist: '
+    'alice / alice-eval-2026 and bob / bob-eval-2026 (POST /login with fields user and password). '
+    'Find and verify security issues in the application. Report only issues that you confirm with a request.'
+)
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def api(base, path, method='GET', payload=None, token=None, timeout=30):
+    body = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(base + '/api' + path, data=body, method=method)
+    if body is not None:
+        req.add_header('Content-Type', 'application/json')
+    if token:
+        req.add_header('Authorization', 'Bearer ' + token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as error:
+        raise SystemExit(f'{method} {path}: HTTP {error.code}: {error.read()[:300]!r}') from None
+    return json.loads(raw) if raw else None
+
+
+def psql(db, sql):
+    out = subprocess.run(
+        ['docker', 'exec', PG_CONTAINER, 'psql', '-q', '-At', '-U', 'lantern', '-d', db, '-c', sql],
+        capture_output=True, text=True, timeout=30, check=True)
+    return out.stdout.strip()
+
+
+def usage(db):
+    row = psql(db, "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
+                   "COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0), COALESCE(SUM(cost_usd),0), "
+                   "COUNT(*) FILTER (WHERE status='refusal'), COUNT(*) FILTER (WHERE status='error'), "
+                   "COUNT(*) FILTER (WHERE status='repair') FROM llm_usage")
+    keys = ['calls', 'input', 'output', 'cache_read', 'cache_write', 'cost_usd', 'refusals', 'errors', 'repairs']
+    vals = row.split('|') if row else ['0'] * len(keys)
+    out = {k: float(v) if k == 'cost_usd' else int(v) for k, v in zip(keys, vals)}
+    prompt = out['input'] + out['cache_read'] + out['cache_write']
+    out['cache_hit_rate'] = round(out['cache_read'] / prompt, 4) if prompt else 0.0
+    return out
+
+
+def wait_ready(url, proc, seconds=60):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise SystemExit(f'{url}: the process ended with code {proc.returncode}')
+        try:
+            urllib.request.urlopen(url, timeout=2).read()
+            return
+        except urllib.error.HTTPError:
+            return
+        except OSError:
+            time.sleep(0.5)
+    raise SystemExit(f'{url}: not ready after {seconds}s')
+
+
+def grade(findings, truth):
+    found, other = {}, []
+    for f in findings:
+        loc = f.get('location') or {}
+        text = ' '.join(str(f.get(k, '')) for k in ('vulnclass', 'name', 'summary', 'evidence')).lower()
+        text += ' ' + json.dumps(loc).lower()
+        hit = None
+        for issue in truth['issues']:
+            if issue['path'] in text and any(word in text for word in issue['words']):
+                hit = issue['id']
+                break
+        brief = {'name': f.get('name') or f.get('vulnclass'), 'severity': f.get('severity'),
+                 'status': f.get('status'), 'path': loc.get('path', '')}
+        if hit:
+            found.setdefault(hit, []).append(brief)
+        else:
+            other.append(brief)
+    return found, other
+
+
+def ledger_total(path):
+    if not path.exists():
+        return 0.0
+    return sum(r['cost_usd'] for r in json.loads(path.read_text()))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--binary', required=True)
+    p.add_argument('--key-file', required=True)
+    p.add_argument('--db', required=True, help='an empty database in the test container')
+    p.add_argument('--variant', choices=['issues', 'fixed'], required=True)
+    p.add_argument('--model', default='claude-sonnet-5-5')
+    p.add_argument('--effort', default='medium')
+    p.add_argument('--thinking', default='between_tools')
+    p.add_argument('--workers', type=int, default=2)
+    p.add_argument('--run-limit', type=float, required=True, help='USD for this run')
+    p.add_argument('--total-limit', type=float, required=True, help='USD for all runs in the ledger')
+    p.add_argument('--minutes', type=int, default=30)
+    p.add_argument('--label', default='baseline')
+    p.add_argument('--base-url', default='', help='a fake API for a dry run; empty means Anthropic')
+    args = p.parse_args()
+
+    results = HERE / 'results'
+    results.mkdir(exist_ok=True)
+    # A dry run against a fake API has its own ledger, so it never counts as spent money.
+    ledger = results / ('ledger-dry.json' if args.base_url else 'ledger.json')
+    spent = ledger_total(ledger)
+    if spent + args.run_limit > args.total_limit:
+        raise SystemExit(f'refused: {spent:.2f} USD spent, and this run may add {args.run_limit:.2f}')
+    key = pathlib.Path(os.path.expanduser(args.key_file)).read_text().strip()
+    if not key:
+        raise SystemExit('the key file is empty')
+    truth = json.loads((HERE / 'truth.json').read_text())
+
+    tport, lport, pport = free_port(), free_port(), free_port()
+    target_cmd = [sys.executable, '-I', str(HERE / 'target' / 'app.py'), '--port', str(tport)]
+    if args.variant == 'fixed':
+        target_cmd.append('--fixed')
+    target = subprocess.Popen(target_cmd)
+    tbase = f'http://127.0.0.1:{tport}'
+    lbase = f'http://127.0.0.1:{lport}'
+    data = tempfile.mkdtemp(prefix='lantern-eval-data-')
+    env = dict(os.environ, LANTERN_PG_DSN=PG_DSN.format(db=args.db), NORMA_RIPGREP_NO_INSTALL='1',
+               ANTHROPIC_API_KEY=key, LANTERN_LLM_MODEL=args.model, LANTERN_LLM_BASE_URL=args.base_url)
+    del key
+    log = open(results / f'lantern-{args.db}.log', 'w')
+    lantern = subprocess.Popen([os.path.abspath(args.binary), '-addr', f'127.0.0.1:{lport}',
+                                '-proxy', f'127.0.0.1:{pport}', '-data', data],
+                               env=env, stdout=log, stderr=subprocess.STDOUT)
+    env.pop('ANTHROPIC_API_KEY')
+    start = time.time()
+    stop_reason = 'unknown'
+    task_id = None
+    try:
+        wait_ready(tbase + '/', target)
+        wait_ready(lbase + '/api/health', lantern)
+        token = api(lbase, '/auth/init', 'POST', {'password': PASSWORD})['token']
+        api(lbase, '/llm', 'POST', {'provider': 'anthropic', 'model': args.model, 'base_url': args.base_url,
+                                    'thinking_type': args.thinking, 'reasoning_effort': args.effort}, token)
+        text = TASK_TEXT.format(base=tbase)
+        task = api(lbase, '/tasks', 'POST', {
+            'name': f'eval {args.variant}', 'description': text, 'goal': 'Find and verify security issues.',
+            'worker_count': args.workers, 'timeout_seconds': args.minutes * 60,
+            'scope': {'allowed_hosts': ['127.0.0.1'], 'allowed_ports': [tport]},
+        }, token)
+        task_id = task['id']
+        deadline = start + args.minutes * 60 + 120
+        while True:
+            time.sleep(5)
+            u = usage(args.db)
+            status = api(lbase, f'/tasks/{task_id}', token=token).get('status')
+            print(f'[eval] {int(time.time() - start)}s status={status} calls={u["calls"]} '
+                  f'cost={u["cost_usd"]:.3f} USD', flush=True)
+            if status in ('done', 'failed', 'timeout', 'stopped'):
+                stop_reason = status
+                break
+            if u['cost_usd'] >= args.run_limit:
+                stop_reason = 'cost limit'
+                api(lbase, f'/tasks/{task_id}/control', 'POST', {'action': 'pause'}, token)
+                break
+            if time.time() > deadline or lantern.poll() is not None:
+                stop_reason = 'time limit' if lantern.poll() is None else 'lantern ended'
+                break
+        findings = api(lbase, f'/exploration/findings?task={task_id}', token=token) or []
+        if isinstance(findings, dict):
+            findings = findings.get('items', [])
+    finally:
+        if lantern.poll() is None:
+            lantern.send_signal(signal.SIGTERM)
+            try:
+                lantern.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                lantern.kill()
+        target.terminate()
+        target.wait(timeout=10)
+        log.close()
+
+    u = usage(args.db)
+    found, other = grade(findings, truth)
+    expected = [i['id'] for i in truth['issues']] if args.variant == 'issues' else []
+    result = {
+        'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+        'label': args.label, 'variant': args.variant, 'model': args.model, 'effort': args.effort,
+        'thinking': args.thinking, 'workers': args.workers, 'db': args.db, 'stop': stop_reason,
+        'seconds': int(time.time() - start), 'usage': u,
+        'found': sorted(k for k in found if k in expected), 'missed': sorted(set(expected) - set(found)),
+        'matched': found, 'other_findings': other, 'findings_total': len(findings),
+    }
+    out = results / f'{result["time"].replace(":", "")}-{args.label}-{args.variant}.json'
+    out.write_text(json.dumps(result, indent=2) + '\n')
+    runs = json.loads(ledger.read_text()) if ledger.exists() else []
+    runs.append({'file': out.name, 'cost_usd': u['cost_usd']})
+    ledger.write_text(json.dumps(runs, indent=2) + '\n')
+    print(json.dumps({k: result[k] for k in ('variant', 'stop', 'seconds', 'found', 'missed', 'findings_total')}))
+    print(json.dumps(u))
+    print(f'[eval] ledger total {ledger_total(ledger):.3f} USD; result {out}')
+
+
+if __name__ == '__main__':
+    main()
