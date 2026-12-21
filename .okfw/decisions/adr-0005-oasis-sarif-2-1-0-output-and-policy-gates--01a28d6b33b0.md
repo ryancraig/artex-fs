@@ -42,3 +42,8 @@ Markdown and CSV exports cannot gate CI pipelines or feed security tools and pol
 - A finding from an older version has no location and keeps its fingerprint.
 - **Known limit:** two models can select different CWE identifiers for the same weakness. Then the fingerprints are different.
 - A critical or high finding must have evidence, a traffic reference, or a hint with traffic. If not, the tool refuses it and gives the cause to the agent.
+- `#NoiseFloor` gives the findings that a report shows but the gate ignores. The default is a low finding with no evidence. The report has these findings in `filtered`. A rule cannot apply to a critical or high finding: use a suppression, which has a reason. Use `-noise-floor <file>` to give other rules to `lantern-gate`.
+- `lantern-gate` had three defects, and each now has a test:
+  - It did not read more than 10,000 results and could accept a report with a critical finding after that limit. Now it stops with an error.
+  - It did not read the proof level of a SARIF result, so `min_poe_level: 2` accepted a critical finding with traffic.
+  - It refused a report envelope that had only closed findings, but it accepted the same findings as SARIF.

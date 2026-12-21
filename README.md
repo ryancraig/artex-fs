@@ -104,7 +104,7 @@ Lantern exports findings as SARIF 2.1.0, as a `PentestReport` JSON envelope, as 
 
 ```bash
 scripts/mk.sh build
-bin/lantern-gate -input findings.sarif.json -policy policy.json -suppressions suppressions.json
+bin/lantern-gate -input findings.sarif.json -policy policy.json -suppressions suppressions.json -noise-floor noise.json
 ```
 
 The exit code is `0` when the policy passes and `2` when a finding fails it.

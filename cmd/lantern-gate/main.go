@@ -1,5 +1,5 @@
 // Command lantern-gate checks exported SARIF 2.1.0 or PentestReport JSON against
-// a CUE policy gate and suppression rules.
+// a CUE policy gate, suppression rules and a noise floor.
 package main
 
 import (
@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,6 +32,7 @@ type gateResult struct {
 	Format        string   `json:"format"`
 	TotalFindings int      `json:"total_findings"`
 	Suppressed    int      `json:"suppressed"`
+	Filtered      int      `json:"filtered"`
 	Blocking      int      `json:"blocking"`
 	FailOn        []string `json:"fail_on"`
 	MinPOELevel   int      `json:"min_poe_level"`
@@ -47,11 +49,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	inputPath := fs.String("input", "", "path to SARIF 2.1.0 or PentestReport JSON file")
 	policyPath := fs.String("policy", "", "optional path to PolicyGate JSON file")
 	suppressionsPath := fs.String("suppressions", "", "optional path to Suppressions JSON file")
+	noisePath := fs.String("noise-floor", "", "optional path to NoiseFloor JSON file")
 	if err := fs.Parse(args); err != nil {
 		return exitError
 	}
-	assert.That(inputPath != nil && policyPath != nil && suppressionsPath != nil, "flag pointers must not be nil")
-	res, err := evaluateFiles(*inputPath, *policyPath, *suppressionsPath, time.Now().UTC())
+	assert.That(inputPath != nil && policyPath != nil && suppressionsPath != nil && noisePath != nil, "flag pointers must not be nil")
+	res, err := evaluateFiles(*inputPath, rulePaths{policy: *policyPath, suppressions: *suppressionsPath, noise: *noisePath}, time.Now().UTC())
 	if err != nil {
 		writeErrLine(stderr, "lantern-gate: "+err.Error())
 		return exitError
@@ -79,7 +82,10 @@ func writeErrLine(w io.Writer, msg string) {
 	}
 }
 
-func evaluateFiles(inputPath, policyPath, suppressionsPath string, now time.Time) (gateResult, error) {
+// rulePaths holds the optional rule files. An empty path selects the default.
+type rulePaths struct{ policy, suppressions, noise string }
+
+func evaluateFiles(inputPath string, paths rulePaths, now time.Time) (gateResult, error) {
 	assert.That(!now.IsZero(), "evaluation timestamp must not be zero")
 	if strings.TrimSpace(inputPath) == "" {
 		return gateResult{}, fmt.Errorf("-input is required")
@@ -89,16 +95,79 @@ func evaluateFiles(inputPath, policyPath, suppressionsPath string, now time.Time
 		return gateResult{}, err
 	}
 	assert.That(len(rawInput) <= maxGateInputBytes, "input file size must stay within cap")
-	policy, err := loadPolicy(policyPath)
+	rules, err := loadRules(paths, now)
 	if err != nil {
 		return gateResult{}, err
 	}
-	supps, err := loadSuppressions(suppressionsPath)
+	return evaluateJSON(rawInput, rules)
+}
+
+// gateRules holds all rules of one run of the gate.
+type gateRules struct {
+	policy *report.PolicyGate
+	supps  *report.Suppressions
+	noise  *report.NoiseFloor
+	now    time.Time
+}
+
+func loadRules(paths rulePaths, now time.Time) (gateRules, error) {
+	out := gateRules{now: now}
+	raw, err := readRuleFile(paths.policy)
 	if err != nil {
-		return gateResult{}, err
+		return out, err
 	}
-	assert.That(policy != nil && supps != nil, "policy and suppressions must not be nil")
-	return evaluateJSON(rawInput, policy, supps, now)
+	if out.policy, err = report.ParsePolicyGate(raw); err != nil {
+		return out, err
+	}
+	if raw, err = readRuleFile(paths.suppressions); err != nil {
+		return out, err
+	}
+	if out.supps, err = report.ParseSuppressions(raw); err != nil {
+		return out, err
+	}
+	if raw, err = readRuleFile(paths.noise); err != nil {
+		return out, err
+	}
+	if out.noise, err = report.ParseNoiseFloor(raw); err != nil {
+		return out, err
+	}
+	assert.That(out.policy != nil && out.supps != nil, "policy and suppressions must not be nil")
+	assert.That(out.noise != nil, "noise floor must not be nil")
+	return out, nil
+}
+
+func readRuleFile(path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	raw, err := readBoundedFile(path)
+	assert.That(len(raw) <= maxGateInputBytes, "rule file size exceeds cap")
+	assert.That(err == nil || raw == nil, "a failed read must not give data")
+	return raw, err
+}
+
+// count puts one finding in its group. The order is the same as in a report.
+func (r gateRules) count(res *gateResult, f report.EnvelopeFinding) {
+	assert.That(res != nil && r.policy != nil, "result and policy must not be nil")
+	assert.That(!r.now.IsZero(), "evaluation timestamp must not be zero")
+	res.TotalFindings++
+	if _, ok := r.supps.Match(f.Fingerprint, f.VulnClass, f.Name, r.now); ok {
+		res.Suppressed++
+		return
+	}
+	if r.noise.Matches(f.Severity, f.POELevel, f.Location.Weakness) {
+		res.Filtered++
+		return
+	}
+	if r.policy.BlocksFinding(f) {
+		res.Blocking++
+	}
+}
+
+func (r gateRules) result(format string) *gateResult {
+	assert.That(r.policy != nil, "policy must not be nil")
+	assert.That(format != "", "result format must be set")
+	return &gateResult{Format: format, FailOn: r.policy.FailOn, MinPOELevel: r.policy.MinPOELevel}
 }
 
 func readBoundedFile(path string) ([]byte, error) {
@@ -129,40 +198,8 @@ func readBoundedFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func loadPolicy(path string) (*report.PolicyGate, error) {
-	if strings.TrimSpace(path) == "" {
-		p, err := report.ParsePolicyGate(nil)
-		assert.That(err != nil || p != nil, "default policy must not be nil")
-		return p, err
-	}
-	raw, err := readBoundedFile(path)
-	if err != nil {
-		return nil, err
-	}
-	assert.That(len(raw) <= maxGateInputBytes, "policy file size exceeds cap")
-	p, err := report.ParsePolicyGate(raw)
-	assert.That(err != nil || p != nil, "parsed policy must not be nil")
-	return p, err
-}
-
-func loadSuppressions(path string) (*report.Suppressions, error) {
-	if strings.TrimSpace(path) == "" {
-		s := &report.Suppressions{}
-		assert.That(s != nil, "empty suppressions must not be nil")
-		return s, nil
-	}
-	raw, err := readBoundedFile(path)
-	if err != nil {
-		return nil, err
-	}
-	assert.That(len(raw) <= maxGateInputBytes, "suppressions file size exceeds cap")
-	s, err := report.ParseSuppressions(raw)
-	assert.That(err != nil || s != nil, "parsed suppressions must not be nil")
-	return s, err
-}
-
-func evaluateJSON(raw []byte, policy *report.PolicyGate, supps *report.Suppressions, now time.Time) (gateResult, error) {
-	assert.That(policy != nil && supps != nil, "policy and suppressions must not be nil")
+func evaluateJSON(raw []byte, rules gateRules) (gateResult, error) {
+	assert.That(rules.policy != nil && rules.supps != nil, "policy and suppressions must not be nil")
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return gateResult{}, fmt.Errorf("decode input JSON: %w", err)
@@ -173,43 +210,42 @@ func evaluateJSON(raw []byte, policy *report.PolicyGate, supps *report.Suppressi
 	}
 	assert.That(v != nil, "schema validator must not be nil")
 	if probe["runs"] != nil {
-		return evaluateSARIF(v, raw, policy, supps, now)
+		return evaluateSARIF(v, raw, rules)
 	}
 	if probe["apiVersion"] != nil {
-		return evaluateEnvelope(v, raw, policy, supps, now)
+		return evaluateEnvelope(v, raw, rules)
 	}
 	return gateResult{}, fmt.Errorf("input is neither SARIF 2.1.0 nor PentestReport JSON")
 }
 
-func evaluateEnvelope(v *cueschema.Validator, raw []byte, policy *report.PolicyGate, supps *report.Suppressions, now time.Time) (gateResult, error) {
-	assert.That(v != nil && policy != nil, "validator and policy must not be nil")
+func evaluateEnvelope(v *cueschema.Validator, raw []byte, rules gateRules) (gateResult, error) {
+	assert.That(v != nil, "validator must not be nil")
 	var doc report.PentestReport
 	if err := v.Verify("#PentestReport", raw, &doc); err != nil {
 		return gateResult{}, err
 	}
-	suppressed := len(doc.Suppressed)
-	blocking := 0
-	for i := 0; i < len(doc.Findings) && i < maxGateResults; i++ {
-		f := doc.Findings[i]
-		if _, ok := supps.Match(f.Fingerprint, f.VulnClass, f.Name, now); ok {
-			suppressed++
-			continue
-		}
-		if policy.Blocks(f.Severity, f.POELevel) {
-			blocking++
-		}
+	if n := len(doc.Findings); n > maxGateResults {
+		return gateResult{}, tooManyResults(n)
 	}
-	assert.That(blocking >= 0, "blocking count must be non-negative")
-	assert.That(blocking <= len(doc.Findings), "blocking count must not exceed findings")
-	return gateResult{
-		Passed:        blocking == 0,
-		Format:        "envelope",
-		TotalFindings: len(doc.Findings),
-		Suppressed:    suppressed,
-		Blocking:      blocking,
-		FailOn:        policy.FailOn,
-		MinPOELevel:   policy.MinPOELevel,
-	}, nil
+	res := rules.result("envelope")
+	for _, f := range doc.Findings {
+		rules.count(res, f)
+	}
+	assert.That(res.Blocking <= len(doc.Findings), "blocking count must not exceed findings")
+	res.TotalFindings += len(doc.Suppressed) + len(doc.Filtered)
+	res.Suppressed += len(doc.Suppressed)
+	res.Filtered += len(doc.Filtered)
+	res.Passed = res.Blocking == 0
+	return *res, nil
+}
+
+// tooManyResults gives an error to stop the gate. A gate that reads only a part of its
+// input could accept a report with a critical finding.
+func tooManyResults(n int) error {
+	assert.That(n > maxGateResults, "the number of results must be too large")
+	err := fmt.Errorf("the input has %d results, but the limit is %d: export fewer findings", n, maxGateResults)
+	assert.That(err != nil, "an error must have a value")
+	return err
 }
 
 type sarifGateDoc struct {
@@ -229,44 +265,36 @@ type sarifGateDoc struct {
 	} `json:"runs"`
 }
 
-func evaluateSARIF(v *cueschema.Validator, raw []byte, policy *report.PolicyGate, supps *report.Suppressions, now time.Time) (gateResult, error) {
-	assert.That(v != nil && policy != nil, "validator and policy must not be nil")
+func evaluateSARIF(v *cueschema.Validator, raw []byte, rules gateRules) (gateResult, error) {
+	assert.That(v != nil, "validator must not be nil")
 	var doc sarifGateDoc
 	if err := v.Verify("#SARIFLog", raw, &doc); err != nil {
 		return gateResult{}, err
 	}
-	total, suppressed, blocking := 0, 0, 0
-	for rIdx := 0; rIdx < len(doc.Runs) && rIdx < 16; rIdx++ {
-		results := doc.Runs[rIdx].Results
-		for i := 0; i < len(results) && total < maxGateResults; i++ {
-			total++
-			item := results[i]
+	total := 0
+	for _, run := range doc.Runs {
+		total += len(run.Results)
+	}
+	if total > maxGateResults {
+		return gateResult{}, tooManyResults(total)
+	}
+	res := rules.result("sarif")
+	for _, run := range doc.Runs {
+		for _, item := range run.Results {
 			if sarifResultSuppressed(item.Suppressions) {
-				suppressed++
+				res.TotalFindings++
+				res.Suppressed++
 				continue
 			}
-			sev, poe, vc := sarifResultMeta(item.Level, item.RuleID, item.Properties)
-			fp := item.PartialFingerprints["lantern/findingFingerprint/v1"]
-			if _, ok := supps.Match(fp, vc, item.Message.Text, now); ok {
-				suppressed++
-				continue
-			}
-			if policy.Blocks(sev, poe) {
-				blocking++
-			}
+			f := sarifResultMeta(item.Level, item.RuleID, item.Properties)
+			f.Fingerprint = item.PartialFingerprints["lantern/findingFingerprint/v1"]
+			f.Name = item.Message.Text
+			rules.count(res, f)
 		}
 	}
-	assert.That(blocking <= total, "blocking count must not exceed total findings")
-	assert.That(suppressed <= total, "suppressed count must not exceed total findings")
-	return gateResult{
-		Passed:        blocking == 0,
-		Format:        "sarif",
-		TotalFindings: total,
-		Suppressed:    suppressed,
-		Blocking:      blocking,
-		FailOn:        policy.FailOn,
-		MinPOELevel:   policy.MinPOELevel,
-	}, nil
+	assert.That(res.TotalFindings == total, "the gate must count each result")
+	res.Passed = res.Blocking == 0
+	return *res, nil
 }
 
 func sarifResultSuppressed(list []struct {
@@ -281,24 +309,40 @@ func sarifResultSuppressed(list []struct {
 	return false
 }
 
-func sarifResultMeta(level, ruleID string, props map[string]any) (sev string, poe int, vulnClass string) {
+func sarifResultMeta(level, ruleID string, props map[string]any) report.EnvelopeFinding {
 	assert.That(level != "", "SARIF result level must not be empty")
-	sev = mapLevelToSeverity(level)
-	poe = 1
-	vulnClass = ruleID
-	if props != nil {
-		if s, ok := props["severity"].(string); ok && slices.Contains([]string{"critical", "high", "medium", "low"}, strings.ToLower(s)) {
-			sev = strings.ToLower(s)
-		}
-		if p, ok := props["poe_level"].(float64); ok && p >= 0 && p <= 3 {
-			poe = int(p)
-		}
-		if vc, ok := props["vulnclass"].(string); ok && strings.TrimSpace(vc) != "" {
-			vulnClass = vc
-		}
+	out := report.EnvelopeFinding{Severity: mapLevelToSeverity(level), POELevel: 1, VulnClass: ruleID}
+	if s, ok := props["severity"].(string); ok && slices.Contains([]string{"critical", "high", "medium", "low"}, strings.ToLower(s)) {
+		out.Severity = strings.ToLower(s)
 	}
-	assert.That(poe >= 0 && poe <= 3, "POE level must stay in 0..3")
-	return sev, poe, vulnClass
+	if p, ok := wholeNumber(props["poe_level"]); ok && p >= 0 && p <= 3 {
+		out.POELevel = p
+	}
+	if vc, ok := props["vulnclass"].(string); ok && strings.TrimSpace(vc) != "" {
+		out.VulnClass = vc
+	}
+	if w, ok := props["weakness"].(string); ok {
+		out.Location.Weakness = w
+	}
+	assert.That(out.POELevel >= 0 && out.POELevel <= 3, "POE level must stay in 0..3")
+	return out
+}
+
+// wholeNumber reads a number from decoded JSON. The CUE decoder gives an int for
+// a whole number, but encoding/json gives a float64.
+func wholeNumber(value any) (int, bool) {
+	switch n := value.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		assert.That(!math.IsNaN(n), "JSON cannot have a NaN value")
+		return int(n), n == math.Trunc(n)
+	default:
+		assert.That(value == nil || n != nil, "an unknown type must keep its value")
+		return 0, false
+	}
 }
 
 func mapLevelToSeverity(level string) string {

@@ -51,7 +51,8 @@ package contracts
 	http_identity?: #HTTPIdentity
 	findings: [...#ReportFinding]
 	suppressed?: [...#SuppressedFinding]
-	filtered?: [...#ReportFinding]
+	// Findings below the noise floor
+	filtered?: [...#ReportFinding & {severity: "medium" | "low"}]
 	gate: {
 		passed:         bool
 		blocking_count: int & >=0
@@ -69,6 +70,21 @@ package contracts
 #PolicyGate: {
 	fail_on: [...#Severity] | *["critical", "high"]
 	min_poe_level: #POELevel | *1
+}
+
+// A finding that agrees with a rule is in the report, but it does not fail the
+// gate. A critical or high finding cannot be noise: use a suppression for it,
+// because a suppression has a reason.
+#NoiseRule: {
+	severity: "medium" | "low"
+	// The rule applies up to this proof level. Level 0 has no evidence
+	max_poe_level: #POELevel | *0
+	// The rule applies to these weaknesses. If absent, it applies to all
+	weaknesses?: [#Weakness, ...#Weakness]
+}
+
+#NoiseFloor: {
+	rules: [...#NoiseRule] | *[{severity: "low", max_poe_level: 0}]
 }
 
 #Suppression: {

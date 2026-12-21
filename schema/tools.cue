@@ -54,9 +54,11 @@ import "strings"
 	}
 }
 
+#Weakness: =~"^CWE-[1-9][0-9]{0,4}$"
+
 #FindingLocation: {
 	// The most specific CWE identifier of the weakness, e.g. CWE-89
-	weakness!: =~"^CWE-[1-9][0-9]{0,4}$"
+	weakness!: #Weakness
 	// Host name or IP address, with the port when it is not 80 or 443. No scheme and no path
 	target!: =~"^[^\\s/?#@]+$"
 	// HTTP method. Necessary when there is a path

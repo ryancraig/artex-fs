@@ -124,6 +124,7 @@ type EnvelopeOptions struct {
 	HTTPIdentity *HTTPIdentity
 	Policy       *PolicyGate
 	Suppressions *Suppressions
+	NoiseFloor   *NoiseFloor // nil selects the default rules of the contract
 }
 
 // ParsePolicyGate validates raw JSON against CUE #PolicyGate and applies schema defaults.
@@ -219,8 +220,13 @@ func BuildPentestReport(fs []*db.Finding, opts EnvelopeOptions) ([]byte, error) 
 	}
 	assert.That(policy != nil, "resolved policy gate must not be nil")
 
-	active, suppressed, blocking := partitionEnvelopeFindings(items, opts.Suppressions, policy, now)
-	doc := assemblePentestReport(opts, policy, now, active, suppressed, blocking)
+	if opts.NoiseFloor == nil {
+		if opts.NoiseFloor, err = ParseNoiseFloor(nil); err != nil {
+			return nil, err
+		}
+	}
+	parts := partitionEnvelopeFindings(items, opts, policy, now)
+	doc := assemblePentestReport(opts, policy, now, parts)
 
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -287,44 +293,48 @@ func buildEnvelopeFinding(f *db.Finding, index int) EnvelopeFinding {
 	return ef
 }
 
-func partitionEnvelopeFindings(
-	items []*db.Finding,
-	supps *Suppressions,
-	policy *PolicyGate,
-	now time.Time,
-) (active []EnvelopeFinding, suppressed []SuppressedEnvelopeFinding, blocking int) {
-	assert.That(policy != nil, "policy gate must not be nil")
-	active = make([]EnvelopeFinding, 0, len(items))
-	for i := 0; i < len(items); i++ {
-		ef := buildEnvelopeFinding(items[i], i)
-		if rule, matched := supps.Match(ef.Fingerprint, ef.VulnClass, ef.Name, now); matched {
-			suppressed = append(suppressed, SuppressedEnvelopeFinding{
-				Rule:    rule.ID,
-				Reason:  rule.Reason,
-				Finding: ef,
-			})
-			continue
-		}
-		active = append(active, ef)
-		if isOpenFindingStatus(ef.Status) && policy.Blocks(ef.Severity, ef.POELevel) {
-			blocking++
-		}
-	}
-	assert.That(len(active)+len(suppressed) == len(items), "partitioned findings must account for all items")
-	assert.That(blocking >= 0 && blocking <= len(active), "blocking count must stay within active findings")
-	return active, suppressed, blocking
+// envelopeParts holds each finding of a report in one group.
+type envelopeParts struct {
+	active     []EnvelopeFinding
+	suppressed []SuppressedEnvelopeFinding
+	filtered   []EnvelopeFinding
+	blocking   int
 }
 
-func assemblePentestReport(
-	opts EnvelopeOptions,
-	policy *PolicyGate,
-	now time.Time,
-	active []EnvelopeFinding,
-	suppressed []SuppressedEnvelopeFinding,
-	blocking int,
-) PentestReport {
+func partitionEnvelopeFindings(items []*db.Finding, opts EnvelopeOptions, policy *PolicyGate, now time.Time) envelopeParts {
+	assert.That(policy != nil && opts.NoiseFloor != nil, "policy gate and noise floor must not be nil")
+	out := envelopeParts{active: make([]EnvelopeFinding, 0, len(items))}
+	for i := 0; i < len(items); i++ {
+		ef := buildEnvelopeFinding(items[i], i)
+		if rule, matched := opts.Suppressions.Match(ef.Fingerprint, ef.VulnClass, ef.Name, now); matched {
+			out.suppressed = append(out.suppressed, SuppressedEnvelopeFinding{Rule: rule.ID, Reason: rule.Reason, Finding: ef})
+			continue
+		}
+		if opts.NoiseFloor.Matches(ef.Severity, ef.POELevel, ef.Location.Weakness) {
+			out.filtered = append(out.filtered, ef)
+			continue
+		}
+		out.active = append(out.active, ef)
+		if policy.BlocksFinding(ef) {
+			out.blocking++
+		}
+	}
+	assert.That(len(out.active)+len(out.suppressed)+len(out.filtered) == len(items), "partitioned findings must account for all items")
+	assert.That(out.blocking >= 0 && out.blocking <= len(out.active), "blocking count must stay within active findings")
+	return out
+}
+
+// BlocksFinding reports whether a finding of a report fails the gate. A closed
+// finding does not fail it.
+func (p *PolicyGate) BlocksFinding(f EnvelopeFinding) bool {
+	assert.That(p != nil, "policy gate must not be nil")
+	assert.That(f.POELevel >= 0, "proof level must not be negative")
+	return isOpenFindingStatus(f.Status) && p.Blocks(f.Severity, f.POELevel)
+}
+
+func assemblePentestReport(opts EnvelopeOptions, policy *PolicyGate, now time.Time, parts envelopeParts) PentestReport {
 	assert.That(policy != nil, "policy gate must not be nil")
-	assert.That(blocking >= 0, "blocking count must be non-negative")
+	assert.That(parts.blocking >= 0, "blocking count must be non-negative")
 	doc := PentestReport{
 		APIVersion:   EnvelopeAPIVersion,
 		Kind:         EnvelopeKind,
@@ -334,11 +344,12 @@ func assemblePentestReport(
 		Status:       nz(strings.TrimSpace(opts.TaskStatus), "done"),
 		GeneratedAt:  now.Format(time.RFC3339),
 		HTTPIdentity: opts.HTTPIdentity,
-		Findings:     active,
-		Suppressed:   suppressed,
+		Findings:     parts.active,
+		Suppressed:   parts.suppressed,
+		Filtered:     parts.filtered,
 		Gate: GateSummary{
-			Passed:        blocking == 0,
-			BlockingCount: blocking,
+			Passed:        parts.blocking == 0,
+			BlockingCount: parts.blocking,
 			FailOn:        policy.FailOn,
 			MinPOELevel:   policy.MinPOELevel,
 		},
