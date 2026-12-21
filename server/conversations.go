@@ -649,10 +649,10 @@ func (s *Server) conversationRunContext(parent context.Context, id int64, busyKe
 	return ctx, cancel
 }
 
-// runParentContext gives the parent context of a conversation run. A run
-// outlives the request that starts it, so it uses the values and the cancel
-// of the server context. Without a server context, the run keeps the values
-// of the caller but not its cancel.
+// runParentContext gives the parent context of work that outlives the
+// request that starts it, such as a conversation run or a task engine. The
+// work uses the values and the cancel of the server context. Without a server
+// context, the work keeps the values of the caller but not its cancel.
 func (s *Server) runParentContext(parent context.Context) context.Context {
 	if s.ctx == nil {
 		return context.WithoutCancel(parent)

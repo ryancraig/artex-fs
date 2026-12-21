@@ -19,10 +19,13 @@ import (
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{}
-	out["engine_mode"] = "idle"              // spec enum; overridden below when a task is active
-	out["llm_configured"] = s.engine.Ready() // is an LLM provider installed at all
+	out["engine_mode"] = "idle"              // spec enum; the task code below can change it
+	out["llm_configured"] = s.engine.Ready() // true when the server has an LLM provider
 	if tr := s.m.Traffic(); tr != nil {
-		c, _ := tr.Count()
+		c, err := tr.Count()
+		if err != nil {
+			log.Printf("[stats] count traffic: %v", err)
+		}
 		out["traffic"] = c
 		out["traffic_enabled"] = true
 	}
@@ -35,8 +38,8 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		out["asset_counts"] = counts
 	}
 
-	// resolve the task: explicit ?task=<id> binds to that task (so a detail view
-	// never silently follows a globally-changed active task); empty = active.
+	// Find the task. An explicit ?task=<id> selects that task, so a detail view
+	// does not follow a change of the global active task. Empty means active.
 	taskParam := r.URL.Query().Get("task")
 	t := s.m.ResolveTask(taskParam)
 	if t == nil {
@@ -44,38 +47,33 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, "task not found")
 			return
 		}
-		writeJSON(w, 200, out) // no task selected: only global fields
+		writeJSON(w, 200, out) // no task: only the global fields
 		return
 	}
 	out["llm_configured"] = s.engine.ReadyFor(t)
+	s.addTaskStats(out, t)
+	writeJSON(w, 200, out)
+}
 
-	st, _ := t.Store.Stats()
+// addTaskStats adds the exploration stats, the run state, and the heartbeat of
+// task t to out. The run state is not the same as "LLM configured".
+func (s *Server) addTaskStats(out map[string]any, t *Task) {
+	st, err := t.Store.Stats()
+	if err != nil {
+		log.Printf("[stats] task %s: read exploration stats: %v", strconv.Quote(t.ID), err)
+	}
 	out["exploration"] = st
 
-	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
-	}
+	inFlight, goalsTotal, goalsMet := taskWorkCounts(t)
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
 	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused
-	// A live event-driven engine with no work is healthy idle. Only a persisted
-	// running intent without any corresponding LLM call can be considered stalled.
+	// A live engine that waits for events and has no work is idle and healthy.
+	// Only a saved running intent without an LLM call can stall.
 	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
 
-	// engine_mode follows the spec enum (exploring|paused|stalled|idle).
+	// engine_mode uses the values of the spec enum (see the switch).
 	engineMode := "idle"
 	switch {
 	case paused:
@@ -96,21 +94,50 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"llm_in_flight": activeCalls,
 		"last_activity": last,
 		"stalled":       stalled,
-		"goals_total":   len(goals),
+		"goals_total":   goalsTotal,
 		"goals_met":     goalsMet,
 	}
-	writeJSON(w, 200, out)
 }
 
-func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
+// taskWorkCounts gives the number of running intents, all goals, and met
+// goals of task t. A failed read goes to the log and counts as 0.
+func taskWorkCounts(t *Task) (inFlight, goalsTotal, goalsMet int) {
+	intents, err := t.Store.ListByKind(db.KindIntent, 100000)
+	if err != nil {
+		log.Printf("[stats] task %s: list intents: %v", strconv.Quote(t.ID), err)
+	}
+	for _, in := range intents {
+		if in.State == "running" {
+			inFlight++
+		}
+	}
+	goals, err := t.Store.ListByKind(db.KindGoal, 10000)
+	if err != nil {
+		log.Printf("[stats] task %s: list goals: %v", strconv.Quote(t.ID), err)
+	}
+	for _, g := range goals {
+		if g.State == "met" {
+			goalsMet++
+		}
+	}
+	return inFlight, len(goals), goalsMet
+}
+
+func (s *Server) listTasks(w http.ResponseWriter, _ *http.Request) {
 	active := ""
 	if t := s.m.ActiveTask(); t != nil {
 		active = t.ID
 	}
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
-	distinct, _ := s.m.pg.DistinctFindingStatsByTask()
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	metrics, err := s.m.PG().TaskListMetricsAll()
+	if err != nil {
+		log.Printf("[tasks] read task metrics: %v", err)
+	}
+	distinct, err := s.m.pg.DistinctFindingStatsByTask()
+	if err != nil {
+		log.Printf("[tasks] read distinct finding stats: %v", err)
+	}
+	archiveBlockers := s.taskArchiveBlockers()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
@@ -118,8 +145,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
-		// prefer the live in-memory heartbeat (fresher) and fall back to the
-		// persisted max activity time (survives restarts) for activity display.
+		// Show the live heartbeat in memory (it is newer). Else show the saved
+		// maximum activity time, which stays after a restart.
 		dto.LastActivity = metric.LastActivity
 		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
 			dto.LastActivity = live
@@ -139,6 +166,16 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
 }
 
+// taskArchiveBlockers gives the archive blockers of all tasks. A failed read
+// goes to the log and gives what the read returned.
+func (s *Server) taskArchiveBlockers() map[int64]int64 {
+	blockers, err := s.m.PG().TaskArchiveBlockers()
+	if err != nil {
+		log.Printf("[tasks] read task archive blockers: %v", err)
+	}
+	return blockers
+}
+
 func (s *Server) resolvedTaskStatus(t *Task) string {
 	if t == nil {
 		return "created"
@@ -156,8 +193,9 @@ func (s *Server) resolvedTaskStatusFromSnapshot(t *Task, lifecycle taskLifecycle
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
 		return "paused"
 	case t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
-		// LLM readiness is an execution dependency, not lifecycle state. Keeping
-		// an exhausted task running lets the user edit/reset its chain directly.
+		// The LLM state is a run dependency, not a lifecycle state. An exhausted
+		// task stays "running", so the user can edit or reset its chain
+		// directly.
 		return "running"
 	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
 		return "running"
@@ -178,16 +216,18 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// resume the engine for the opened task (idempotent — no-op if already running).
-	// Queued tasks: only mark them active so they can be viewed; do not start the engine
-	// (the concurrency cap holds, and reconcile fills the slot).
+	// Resume the engine of the opened task. A second call has no effect when
+	// the engine already runs. A queued task only becomes active, so a person
+	// can see it. Its engine does not start: the concurrency cap stays, and
+	// reconcile fills the slot.
 	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+		s.engine.Run(s.runParentContext(r.Context()), t)
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
 
-// control pauses/resumes a task's autonomous execution (planner + workers).
+// control pauses or resumes the autonomous run of a task (planner and
+// workers).
 func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -209,8 +249,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, result)
 }
 
-// resumeTask resumes a paused task or reopens a terminal task (done/failed/timeout)
-// in place when it still has open goals or open intents.
+// resumeTask resumes a paused task. It opens a terminal task (done, failed,
+// timeout) again in place when the task still has open goals or intents.
 func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.lookupTask(r.PathValue("id"))
 	if !ok {
@@ -225,9 +265,10 @@ func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, result)
 }
 
-// controlIntent pauses, resumes, or cancels one local worker intent. A running
-// worker is always stopped before state mutation/cleanup, preventing tool output
-// that arrives after the user action from recreating deleted blackboard records.
+// controlIntent pauses, resumes, or cancels one local worker intent. The
+// function always stops a running worker before it changes or cleans the
+// state. So tool output that arrives after the user action cannot make
+// deleted blackboard records again.
 func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -247,10 +288,10 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Action string `json:"action"`
-		Reason string `json:"reason"` // required for cancel (delete): the deletion reason
-		Mode   string `json:"mode"`   // cancel only: soft (default, soft delete) | hard (real delete, cascading removal of exclusively-owned descendants)
+		Reason string `json:"reason"` // necessary for cancel (delete): the reason of the delete
+		Mode   string `json:"mode"`   // only for cancel: soft (default, soft delete) | hard (real delete, also of the children that only this intent owns)
 	}
-	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ControlIntentRequest", &req); err != nil {
+	if err = decodeBody(w, r, defaultAPIMaxBodyBytes, "#ControlIntentRequest", &req); err != nil {
 		writeErr(w, bodyErrorStatus(err), "bad json: "+err.Error())
 		return
 	}
@@ -267,11 +308,7 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, result)
 }
 
-// rerunIntent reruns one intent that did not succeed (blocked/exhausted/stopped): it is
-// set back to open, and a worker re-claims it and runs it from scratch (facts/findings/
-// assets already written back to the graph are kept); if the task is terminal/paused it
-// is revived along the way. Used for "click to keep running a failed work item": a
-// one-click retry after network/LLM flakiness left the intent blocked.
+// restoreRerunIntent sets an intent back to its state before a rerun.
 func restoreRerunIntent(t *Task, before *db.Node) error {
 	if t == nil || before == nil {
 		return fmt.Errorf("missing intent rollback snapshot")
@@ -282,6 +319,12 @@ func restoreRerunIntent(t *Task, before *db.Node) error {
 	return t.Store.SetIntentState(before.ID, before.State)
 }
 
+// rerunIntent runs again one intent that did not succeed (blocked, exhausted,
+// or stopped). The intent goes back to open, and a worker claims it and runs
+// it from the start. The graph keeps the facts, findings, and assets that the
+// intent already wrote. If the task is terminal or paused, it revives. The UI
+// uses this for "click to keep a failed work item running": a one-click retry
+// after a network or LLM fault blocked the intent.
 func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -315,7 +358,7 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	queued, err := s.admitTask(t, "resume")
 	if err != nil {
 		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
-			err = fmt.Errorf("%w; restore intent %d after admission failure: %v", err, iid, rollbackErr)
+			err = fmt.Errorf("%w; restore intent %d after admission failure: %w", err, iid, rollbackErr)
 		}
 		writeErr(w, 500, err.Error())
 		return
@@ -324,9 +367,10 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": t.ID, "reopened": iid, "queued": queued})
 }
 
-// rerunBlocked batch-reruns every blocked intent of this task (suited to a one-click
-// retry-all after a single network/LLM outage blocked several intents): they are set back
-// to open and the task is revived; returns the number of reopened intents.
+// rerunBlocked runs all blocked intents of this task again, as a batch. It is
+// for a one-click retry of all after one network or LLM fault blocked some
+// intents. The intents go back to open, and the task revives. The answer
+// gives the number of opened intents.
 func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -346,8 +390,8 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	before := make([]*db.Node, 0)
 	for _, intent := range intents {
 		if intent.State == "blocked" {
-			copy := *intent
-			before = append(before, &copy)
+			snapshot := *intent
+			before = append(before, &snapshot)
 		}
 	}
 	n, err := t.Store.ReopenBlockedIntents()
@@ -359,16 +403,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	if n > 0 {
 		queued, err = s.admitTask(t, "resume")
 		if err != nil {
-			rollbackErrors := make([]string, 0)
-			for _, intent := range before {
-				if rollbackErr := restoreRerunIntent(t, intent); rollbackErr != nil {
-					rollbackErrors = append(rollbackErrors, fmt.Sprintf("intent %d: %v", intent.ID, rollbackErr))
-				}
-			}
-			if len(rollbackErrors) > 0 {
-				err = fmt.Errorf("%w; restore blocked intents after admission failure: %s", err, strings.Join(rollbackErrors, "; "))
-			}
-			writeErr(w, 500, err.Error())
+			writeErr(w, 500, restoreBlockedIntents(t, before, err).Error())
 			return
 		}
 		log.Printf("[task] #%s batch-reopened %d blocked intents", t.ID, n)
@@ -376,27 +411,44 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": t.ID, "reopened": n, "queued": queued})
 }
 
+// restoreBlockedIntents sets the intents in before back to their state after
+// the admit step failed with err. It gives err with the restore failures.
+func restoreBlockedIntents(t *Task, before []*db.Node, err error) error {
+	rollbackErrors := make([]string, 0)
+	for _, intent := range before {
+		if rollbackErr := restoreRerunIntent(t, intent); rollbackErr != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Sprintf("intent %d: %v", intent.ID, rollbackErr))
+		}
+	}
+	if len(rollbackErrors) > 0 {
+		return fmt.Errorf("%w; restore blocked intents after admission failure: %s", err, strings.Join(rollbackErrors, "; "))
+	}
+	return err
+}
+
 type createTaskReq struct {
 	Schedule             *scheduleRequest `json:"schedule,omitempty"`
-	Name                 string           `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
+	Name                 string           `json:"name,omitempty"` // optional task name; omitted or empty = no name
 	CategoryID           *int64           `json:"category_id,omitempty"`
 	Description          string           `json:"description"`
 	Goal                 string           `json:"goal"`
-	LLMProfileID         *int64           `json:"llm_profile_id,omitempty"`  // LLM profile to run this task with; omitted/null = use the active profile
-	LLMProfileIDs        []int64          `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry is in effect initially
-	SourceTaskIDs        []string         `json:"source_task_ids,omitempty"` // source tasks, inherited directly and read-only
-	CompanyIDs           []int64          `json:"company_ids,omitempty"`     // link the companies' scope and snapshot-link their current assets; does not copy assets or force intents to be generated
+	LLMProfileID         *int64           `json:"llm_profile_id,omitempty"`  // LLM profile of this task; omitted or null = the active profile
+	LLMProfileIDs        []int64          `json:"llm_profile_ids,omitempty"` // ordered profile chain of the task; the first entry applies at the start
+	SourceTaskIDs        []string         `json:"source_task_ids,omitempty"` // source tasks; the task reads them directly and cannot change them
+	CompanyIDs           []int64          `json:"company_ids,omitempty"`     // link the scope of the companies and a snapshot of their current assets; no asset copy and no forced intents
 	NoResultSeconds      int              `json:"no_result_seconds"`
 	NoResultMinFindings  int              `json:"no_result_min_findings"`
 	NoResultMinSeverity  string           `json:"no_result_min_severity"`
-	TimeoutSeconds       int              `json:"timeout_seconds"`             // task-level timeout (seconds); 0/omitted = no time limit
-	PlanHeartbeatSeconds int              `json:"plan_heartbeat_seconds"`      // planner heartbeat trigger interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600 automatically
-	SeedFirstIntent      *bool            `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker starts right away without waiting for the first planner round; omitted/null = off by default, following the standard plan-then-execute flow. Only an explicit true turns it on (for CTFs often solved by a single work item, this saves the planner round before the run starts).
+	TimeoutSeconds       int              `json:"timeout_seconds"`             // timeout of the task (seconds); 0 or omitted = no time limit
+	PlanHeartbeatSeconds int              `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0 or omitted = default 600 (10min); the minimum is the default (600), and lower values become 600
+	SeedFirstIntent      *bool            `json:"seed_first_intent,omitempty"` // make one seed intent at the start (description + goal), so a worker starts at once. It does not wait for the first planner round. Omitted or null = off. Then the standard "plan, then run" flow applies. Only an explicit true turns it on. A CTF often needs only one work item, so this saves the planner round before the run.
 	ShareGlobalAssets    bool             `json:"share_global_assets"`
-	CoverageEnabled      *bool            `json:"coverage_enabled,omitempty"` // asset-coverage feature; omitted/null = on by default (true). false = disable coverage computation/display/automatic scope accumulation + hide add_task_scope/list_untested_assets. Company links are unaffected.
-	Remark               string           `json:"remark,omitempty"`           // task remark (at most 2000 characters); empty = none
-	WorkerCount          int              `json:"worker_count,omitempty"`     // Worker count for this task; 0/omitted = use the global default; capped at 50
-	// InterceptRules are task-level asset intercept/allow rules (entered at creation, stored in task_intercept_rules, not in the global table).
+	CoverageEnabled      *bool            `json:"coverage_enabled,omitempty"` // the asset coverage feature; omitted or null = on (true). false = no coverage count, no coverage view, no automatic scope growth, and no add_task_scope or list_untested_assets tools. Company links stay.
+	Remark               string           `json:"remark,omitempty"`           // task remark (a maximum of 2000 characters); empty = none
+	WorkerCount          int              `json:"worker_count,omitempty"`     // worker count of this task; 0 or omitted = the global default; the maximum is 50
+	// InterceptRules are the asset intercept and allow rules of the task. The
+	// user gives them at the start. task_intercept_rules holds them, not the
+	// global table.
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Scope is the CUE #ScopePolicy of the task. The policy file also applies.
 	Scope json.RawMessage `json:"scope,omitempty"`
@@ -405,8 +457,8 @@ type createTaskReq struct {
 	Agent     string `json:"-"`
 }
 
-// taskCreateError is a rejected task creation: an HTTP-style status plus a
-// message that is safe to show to the caller.
+// taskCreateError is a refused task create: an HTTP status and a message
+// that the caller can safely see.
 type taskCreateError struct {
 	Status int
 	Msg    string
@@ -427,10 +479,34 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 
-// createTaskFromRequest validates a creation request, stores the task and
-// launches it. It is the single creation path shared by POST /api/tasks and the
-// MCP spawn_task tool, so both apply identical validation.
+// createTaskFromRequest checks a create request, saves the task, and starts
+// it. POST /api/tasks and the MCP spawn_task tool both use it, so both apply
+// the same checks.
 func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateError) {
+	opts, cerr := s.createTaskOptions(&req)
+	if cerr != nil {
+		return nil, cerr
+	}
+	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, opts)
+	if err != nil {
+		return nil, taskCreateFailure(err)
+	}
+	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
+	// The shared flow after the create (seed, seed intent, goal split in the
+	// background, engine.Run). spawn_task uses it without a change. launchTask
+	// runs in the background and does not block the UI. The goal split shows
+	// in the background.
+	if opts.Schedule == nil || opts.Schedule.StartImmediately {
+		s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	} else {
+		s.engine.Pause(t.ID, agent.AbortPausedBySchedule)
+	}
+	return t, nil
+}
+
+// createTaskOptions checks a create request and gives the options of the new
+// task. It sets the defaults of req.
+func (s *Server) createTaskOptions(req *createTaskReq) (db.TaskCreateOptions, *taskCreateError) {
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = "Untitled task"
 	}
@@ -438,66 +514,34 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
-		return nil, &taskCreateError{400, err.Error()}
+		return db.TaskCreateOptions{}, &taskCreateError{400, err.Error()}
 	}
 	if err := db.NormalizeNoResultOptions(&db.TaskCreateOptions{NoResultSeconds: req.NoResultSeconds, NoResultMinFindings: req.NoResultMinFindings, NoResultMinSeverity: req.NoResultMinSeverity}); err != nil {
-		return nil, &taskCreateError{400, err.Error()}
+		return db.TaskCreateOptions{}, &taskCreateError{400, err.Error()}
 	}
-	if req.TimeoutSeconds < 0 {
-		req.TimeoutSeconds = 0
-	}
-	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
-		return nil, &taskCreateError{400, fmt.Sprintf("at most %d linked tasks can be selected", db.MaxTaskSourceCount)}
-	}
-	sourceIDs := make([]int64, 0, len(req.SourceTaskIDs))
-	seenSources := map[int64]bool{}
-	for _, raw := range req.SourceTaskIDs {
-		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-		if err != nil || id <= 0 || seenSources[id] {
-			return nil, &taskCreateError{400, "linked task id is invalid or duplicated"}
-		}
-		if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
-			return nil, &taskCreateError{400, fmt.Sprintf("linked task #%d not found", id)}
-		}
-		seenSources[id] = true
-		sourceIDs = append(sourceIDs, id)
+	req.TimeoutSeconds = max(req.TimeoutSeconds, 0)
+	sourceIDs, cerr := s.taskSourceIDs(req.SourceTaskIDs)
+	if cerr != nil {
+		return db.TaskCreateOptions{}, cerr
 	}
 	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
 	if err != nil {
-		return nil, &taskCreateError{400, fmt.Sprintf("invalid linked companies: at most %d valid companies can be selected", db.MaxTaskCompanyCount)}
+		return db.TaskCreateOptions{}, &taskCreateError{400, fmt.Sprintf("invalid linked companies: at most %d valid companies can be selected", db.MaxTaskCompanyCount)}
 	}
 	req.CompanyIDs = companyIDs
 	interceptRules, err := buildTaskInterceptRules(req.InterceptRules)
 	if err != nil {
-		return nil, &taskCreateError{400, "invalid task-level intercept rules: " + err.Error()}
+		return db.TaskCreateOptions{}, &taskCreateError{400, "invalid task-level intercept rules: " + err.Error()}
 	}
-	var schedule *db.TaskScheduleInput
-	if req.Schedule != nil {
-		input := s.scheduleInput(*req.Schedule, nil)
-		input.TaskIDs = nil
-		if err := db.ValidateTaskScheduleInput(input); err != nil {
-			return nil, &taskCreateError{400, err.Error()}
-		}
-		schedule = &input
+	schedule, cerr := s.createTaskSchedule(req.Schedule)
+	if cerr != nil {
+		return db.TaskCreateOptions{}, cerr
 	}
-	remark, err := normalizeRemark(req.Remark)
-	if err != nil {
-		return nil, &taskCreateError{400, err.Error()}
+	remark, scope, cerr := s.createTaskExtras(req)
+	if cerr != nil {
+		return db.TaskCreateOptions{}, cerr
 	}
-	if req.WorkerCount < 0 {
-		return nil, &taskCreateError{400, "worker count must not be negative"}
-	}
-	if req.WorkerCount > db.MaxTaskWorkerCount {
-		return nil, &taskCreateError{400, fmt.Sprintf("worker count must be at most %d", db.MaxTaskWorkerCount)}
-	}
-	scope, err := parseTaskScope(string(req.Scope))
-	if err != nil {
-		return nil, &taskCreateError{400, err.Error()}
-	}
-	if err := s.requireTaskScope(scope); err != nil {
-		return nil, &taskCreateError{400, err.Error()}
-	}
-	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
+	return db.TaskCreateOptions{
 		ScopePolicy: scope.raw, Delegator: req.Delegator, Agent: req.Agent,
 		Schedule: schedule,
 		Name:     strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
@@ -509,26 +553,78 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		Remark:            remark,
 		WorkerCount:       req.WorkerCount,
 		InterceptRules:    interceptRules,
-	})
+	}, nil
+}
+
+// taskSourceIDs checks the linked source task ids of a create request and
+// gives them as numbers.
+func (s *Server) taskSourceIDs(raw []string) ([]int64, *taskCreateError) {
+	if len(raw) > db.MaxTaskSourceCount {
+		return nil, &taskCreateError{400, fmt.Sprintf("at most %d linked tasks can be selected", db.MaxTaskSourceCount)}
+	}
+	sourceIDs := make([]int64, 0, len(raw))
+	seenSources := map[int64]bool{}
+	for _, value := range raw {
+		id, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || id <= 0 || seenSources[id] {
+			return nil, &taskCreateError{400, "linked task id is invalid or duplicated"}
+		}
+		if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
+			return nil, &taskCreateError{400, fmt.Sprintf("linked task #%d not found", id)}
+		}
+		seenSources[id] = true
+		sourceIDs = append(sourceIDs, id)
+	}
+	return sourceIDs, nil
+}
+
+// createTaskSchedule checks the schedule of a create request. It gives nil
+// when the request has no schedule.
+func (s *Server) createTaskSchedule(req *scheduleRequest) (*db.TaskScheduleInput, *taskCreateError) {
+	if req == nil {
+		return nil, nil
+	}
+	input := s.scheduleInput(*req, nil)
+	input.TaskIDs = nil
+	if err := db.ValidateTaskScheduleInput(input); err != nil {
+		return nil, &taskCreateError{400, err.Error()}
+	}
+	return &input, nil
+}
+
+// createTaskExtras checks the remark, the worker count, and the scope of a
+// create request.
+func (s *Server) createTaskExtras(req *createTaskReq) (string, *taskScope, *taskCreateError) {
+	remark, err := normalizeRemark(req.Remark)
 	if err != nil {
-		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
-			return nil, &taskCreateError{400, "task category not found or invalid"}
-		}
-		if errors.Is(err, db.ErrTaskCompanyIDsInvalid) || errors.Is(err, db.ErrTaskCompanyNotFound) {
-			return nil, &taskCreateError{400, "linked company not found or invalid"}
-		}
-		return nil, &taskCreateError{500, err.Error()}
+		return "", nil, &taskCreateError{400, err.Error()}
 	}
-	log.Printf("[task] created task #%s «%s» goal: %s", t.ID, req.Description, req.Goal)
-	// The shared post-creation flow (seed + seed intent + background goal decomposition +
-	// engine.Run), reused verbatim by spawn_task. launchTask is asynchronous internally
-	// and does not block the UI; goal decomposition proceeds visibly in the background.
-	if schedule == nil || schedule.StartImmediately {
-		s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	} else {
-		s.engine.Pause(t.ID, agent.AbortPausedBySchedule)
+	if req.WorkerCount < 0 {
+		return "", nil, &taskCreateError{400, "worker count must not be negative"}
 	}
-	return t, nil
+	if req.WorkerCount > db.MaxTaskWorkerCount {
+		return "", nil, &taskCreateError{400, fmt.Sprintf("worker count must be at most %d", db.MaxTaskWorkerCount)}
+	}
+	scope, err := parseTaskScope(string(req.Scope))
+	if err != nil {
+		return "", nil, &taskCreateError{400, err.Error()}
+	}
+	if err := s.requireTaskScope(scope); err != nil {
+		return "", nil, &taskCreateError{400, err.Error()}
+	}
+	return remark, scope, nil
+}
+
+// taskCreateFailure turns an error of CreateTaskWithOptions into the answer of
+// the create.
+func taskCreateFailure(err error) *taskCreateError {
+	if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
+		return &taskCreateError{400, "task category not found or invalid"}
+	}
+	if errors.Is(err, db.ErrTaskCompanyIDsInvalid) || errors.Is(err, db.ErrTaskCompanyNotFound) {
+		return &taskCreateError{400, "linked company not found or invalid"}
+	}
+	return &taskCreateError{500, err.Error()}
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -554,9 +650,10 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	// The chain can be changed in any lifecycle state (terminal included): after the task
-	// ends, main-agent chat still runs on this chain, so not being able to swap it when
-	// the model is unavailable would lock up interaction with the finished task as well.
+	// A user can change the chain in each lifecycle state, also a terminal
+	// state. After the end of the task, the main agent chat still runs on this
+	// chain. Without a change of the chain when the model is unavailable, the
+	// chat with the ended task also stops.
 	before := t.llmStateSnapshot()
 	var req struct {
 		LLMProfileIDs      []int64 `json:"llm_profile_ids"`
@@ -579,10 +676,11 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Profile edits affect only subsequent LLM calls. Existing in-flight calls
-	// retain their provider. Concurrency reconciliation treats ActiveLLMCalls as a
-	// live slot and postpones an unavailable task's pause/queue transition until
-	// the call returns; a nudge lets an idle running task resume promptly.
+	// A profile edit changes only later LLM calls. Calls that run now keep
+	// their provider. The concurrency reconcile counts ActiveLLMCalls as a
+	// live slot. It moves the pause or queue change of an unavailable task to
+	// the time when the call returns. A wake lets an idle running task resume
+	// soon.
 	t.Wake()
 	go s.reconcileConcurrency()
 	llmState := t.llmStateSnapshot()
@@ -599,20 +697,20 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 var (
-	reURL    = regexp.MustCompile(`https?://[^\s'"]+`)
-	reIPPort = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)
-	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
+	reURL    = regexp.MustCompile(`https?://[^\s'"]+`)                                   // semscope: allow(NASA-P10-06) compiled regexp constant
+	reIPPort = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?`)          // semscope: allow(NASA-P10-06) compiled regexp constant
+	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`) // semscope: allow(NASA-P10-06) compiled regexp constant
 )
 
-// parseTarget extracts a target (scheme, host, port) from free text, supporting
-// full URLs, IP[:port] and domain[:port]. ok=false when nothing parseable.
+// parseTarget gets a target (scheme, host, port) from free text. It reads full
+// URLs, IP[:port], and domain[:port]. ok=false when it finds no target.
 func parseTarget(text string) (scheme, host string, port int, ok bool) {
 	text = strings.TrimSpace(text)
 	if m := reURL.FindString(text); m != "" {
-		// The URL is often lifted from prose ("In scope: https://example.com,
-		// https://app.example.com"). The regex captures the trailing punctuation,
-		// which would otherwise become part of the hostname and pollute the seeded
-		// asset/scope with "example.com,".
+		// The URL often comes from prose ("In scope: https://example.com,
+		// https://app.example.com"). The regex also gets the marks (such as a
+		// comma) at the end. Remove them, else they become part of the host
+		// name and put "example.com," into the seeded asset and scope.
 		m = strings.TrimRight(m, ".,;:!?)]}\"'")
 		if u, err := url.Parse(m); err == nil && u.Hostname() != "" {
 			scheme = strings.ToLower(u.Scheme)
@@ -662,49 +760,83 @@ func (s *Server) seed(t *Task, text string) {
 		log.Printf("[seed] task %s: could not parse a target host/IP from %q, no site created (configure the scope manually)", t.ID, text)
 		return
 	}
-	// P0-1 guard: never treat the configured LLM gateway as a target.
+	// P0-1 guard: never use the configured LLM gateway as a target.
 	if gw := s.llmHost(); gw != "" && host == gw {
 		log.Printf("[seed] task %s: target %q is the LLM gateway, refusing to use it as a pentest target", t.ID, host)
 		return
 	}
 
 	u := scheme + "://" + host
-	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
+	defaultPortForScheme := (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+	if !defaultPortForScheme {
 		u += ":" + strconv.Itoa(port)
 	}
-	var rootID int64
-	if as := s.m.Assets(); as != nil {
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		if net.ParseIP(host) != nil {
-			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
-		} else if scheme == "https" || scheme == "http" {
-			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
-		} else {
-			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
-		}
-		if rootID > 0 {
-			_ = as.SetTaskAssetSource(taskID, rootID, "task", "initialized from the task description or goal", nil)
-		}
-	}
-	// anchor the seeded assets to this task's begin root as lineage/provenance
-	// (the asset graph is global and shared; anchoring no longer gates reads).
+	rootID := s.seedRootAsset(t, scheme, host, u)
 	if rootID > 0 {
-		if begin, _ := t.Store.OriginFactID(); begin > 0 {
-			_ = t.Store.Anchor(begin, rootID)
-		}
+		anchorSeedAsset(t, rootID)
 	}
 	log.Printf("[seed] task %s: target site %s", t.ID, u)
-	// No Notify here: whether the first round fires is decided solely by HasActiveIntent in
-	// engine.Run (seed-intent tasks skip the first round). seed runs before Run, so a Notify
-	// here would be buffered in the channel and consumed when plannerLoop starts, bypassing
-	// Run's gate → the seeded task would still wrongly fire the first round.
+	// No Wake here. Only HasActiveIntent in engine.Run decides if the first
+	// round starts (tasks with a seed intent skip the first round). seed runs
+	// before Run. A Wake here stays in the channel, and plannerLoop reads it
+	// when it starts. That skips the gate of Run, and the seeded task then
+	// starts the first round when it must not.
 }
 
-// seedFirstIntent writes ONE open intent (summary = description + goal) into the task's
-// frontier at creation, so a worker can claim and run it immediately without first
-// waiting a planner round. Mirrors a planner top-level intent: it links from the
-// origin fact (RelDerivedFrom) so it still traces back to a fact node. Best-effort —
-// a failure just falls back to the normal planner-driven flow.
+// anchorSeedAsset anchors a seeded asset to the begin root of task t, to
+// show its source. The asset graph is global and shared, and the anchor does
+// not limit reads.
+func anchorSeedAsset(t *Task, rootID int64) {
+	begin, err := t.Store.OriginFactID()
+	if err != nil {
+		log.Printf("[seed] task %s: read the origin fact: %v", t.ID, err)
+	}
+	if begin <= 0 {
+		return
+	}
+	if err := t.Store.Anchor(begin, rootID); err != nil {
+		log.Printf("[seed] task %s: anchor asset %d: %v", t.ID, rootID, err)
+	}
+}
+
+// seedRootAsset saves the target of a new task as an asset: an IP, an HTTP
+// service, or a root domain. It gives the asset id, or 0. A failed write goes
+// to the log.
+func (s *Server) seedRootAsset(t *Task, scheme, host, u string) int64 {
+	as := s.m.Assets()
+	if as == nil {
+		return 0
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		log.Printf("[seed] task %s: parse task id: %v", t.ID, err)
+	}
+	var rootID int64
+	switch {
+	case net.ParseIP(host) != nil:
+		rootID, err = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
+	case scheme == "https" || scheme == "http":
+		rootID, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
+	default:
+		rootID, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
+	}
+	if err != nil {
+		log.Printf("[seed] task %s: save target asset %s: %v", t.ID, u, err)
+	}
+	if rootID > 0 {
+		if err := as.SetTaskAssetSource(taskID, rootID, "task", "initialized from the task description or goal", nil); err != nil {
+			log.Printf("[seed] task %s: set asset source of %d: %v", t.ID, rootID, err)
+		}
+	}
+	return rootID
+}
+
+// seedFirstIntent writes ONE open intent (summary = description + goal) into
+// the frontier of the task when the task starts. A worker can then claim and
+// run it at once. It need not wait for a planner round. It is like a top
+// level intent of the planner. It links from the origin fact
+// (RelDerivedFrom), so it still traces back to a fact node. A failure goes to
+// the log, and the normal planner flow then applies.
 func (s *Server) seedFirstIntent(t *Task) {
 	summary := fmt.Sprintf("Complete the task goal: %s (task: %s)", t.Goal, t.Description)
 	id, err := t.Store.AddIntent(map[string]any{"summary": summary}, 8, nil, "seed")
@@ -712,10 +844,27 @@ func (s *Server) seedFirstIntent(t *Task) {
 		log.Printf("[seed] task %s: failed to issue the seed intent: %v", t.ID, err)
 		return
 	}
-	if origin, _ := t.Store.OriginFactID(); origin > 0 {
-		_ = t.Store.Link(origin, db.RelDerivedFrom, id)
+	origin, err := t.Store.OriginFactID()
+	if err != nil {
+		log.Printf("[seed] task %s: read the origin fact: %v", t.ID, err)
+	}
+	if origin > 0 {
+		if err := t.Store.Link(origin, db.RelDerivedFrom, id); err != nil {
+			log.Printf("[seed] task %s: link seed intent #%d: %v", t.ID, id, err)
+		}
 	}
 	log.Printf("[seed] task %s: issued seed intent #%d", t.ID, id)
+}
+
+// requestTaskID gives the number of the id of task t. It writes 400 and
+// returns false when the id is not a number.
+func requestTaskID(w http.ResponseWriter, t *Task) (int64, bool) {
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad task id")
+		return 0, false
+	}
+	return taskID, true
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
@@ -726,12 +875,12 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	dto.WorkerActualCount, dto.WorkerTargetCount = s.engine.WorkerCounts(t)
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
-	applyTaskArchiveBlocker(&dto, archiveBlockers)
+	applyTaskArchiveBlocker(&dto, s.taskArchiveBlockers())
 	writeJSON(w, 200, dto)
 }
 
-// taskCoverage returns a task's rough asset test coverage (denominator/tested/backlog).
+// taskCoverage gives the rough asset test coverage of a task (total, tested,
+// and backlog).
 func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -743,12 +892,16 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	// Asset-coverage feature off → short-circuit with {enabled:false}; the frontend hides the coverage card/progress accordingly.
+	// When the asset coverage feature is off, give {enabled:false} at once.
+	// The frontend then hides the coverage card and progress.
 	if !t.CoverageEnabled {
 		writeJSON(w, 200, &db.Coverage{Enabled: false, ByType: []db.CoverageByType{}})
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := requestTaskID(w, t)
+	if !ok {
+		return
+	}
 	cov, err := as.TaskCoverageWithSources(taskID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -758,8 +911,9 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, cov)
 }
 
-// taskCoverageGraph returns the force-directed asset coverage graph for a task:
-// all in-scope assets (of every type) + the root-domain/company nodes used to connect them, each carrying tested/in_scope.
+// taskCoverageGraph gives the force-directed asset coverage graph of a task.
+// The graph has all assets in scope (of each type) and the root domain and
+// company nodes that connect them. Each node has tested and in_scope.
 func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -771,7 +925,10 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := requestTaskID(w, t)
+	if !ok {
+		return
+	}
 	g, err := as.BuildCoverageGraph(taskID, t.ExpID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -780,15 +937,16 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, g)
 }
 
-// taskAssetRefs returns the intents / facts / findings in this task anchored to a
-// given asset id — powers the coverage-graph node drawer's "Linked intents / Linked facts".
+// taskAssetRefs gives the intents, facts, and findings of this task that have
+// an anchor on an asset id. The node drawer of the coverage graph uses it for
+// "Linked intents" and "Linked facts".
 func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	assetID, _ := strconv.ParseInt(r.URL.Query().Get("asset_id"), 10, 64)
+	assetID := parseInt64Default(r.URL.Query().Get("asset_id"), 0)
 	if assetID <= 0 {
 		writeErr(w, 400, "asset_id is required")
 		return
@@ -815,7 +973,8 @@ func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"intents": intents, "facts": facts, "findings": findings})
 }
 
-// taskScopeList returns a task's scope rows (coverage denominator sources).
+// taskScopeList gives the scope rows of a task (the sources of the coverage
+// total).
 func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -827,7 +986,10 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := requestTaskID(w, t)
+	if !ok {
+		return
+	}
 	rows, err := as.ListTaskScopeWithSources(taskID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -856,7 +1018,10 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, bodyErrorStatus(err), "invalid JSON")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := requestTaskID(w, t)
+	if !ok {
+		return
+	}
 	ts, err := as.AddAgentScope(taskID, body.Kind, body.Value, body.Reason, "manual")
 	if err != nil {
 		writeErr(w, 400, err.Error())
@@ -876,7 +1041,10 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := requestTaskID(w, t)
+	if !ok {
+		return
+	}
 	scopeID, err := strconv.ParseInt(r.PathValue("sid"), 10, 64)
 	if err != nil {
 		writeErr(w, 400, "invalid scope id")
@@ -900,6 +1068,9 @@ func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	fr, _ := t.Store.Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
+	fr, err := t.Store.Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
+	if err != nil {
+		log.Printf("[tasks] task %s: read frontier: %v", t.ID, err)
+	}
 	writeJSON(w, 200, taskNodeDTOs(fr))
 }
