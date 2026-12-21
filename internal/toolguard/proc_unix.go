@@ -22,9 +22,7 @@ func setProcessGroup(cmd *exec.Cmd) {
 func killProcessGroup(process *os.Process) {
 	assert.That(process != nil, "process must not be nil")
 	assert.That(process.Pid > 0, "process PID must be positive")
-	if err := syscall.Kill(-process.Pid, syscall.SIGKILL); err != nil {
-		_ = err
-	}
+	noteCleanup("kill the process group", syscall.Kill(-process.Pid, syscall.SIGKILL))
 }
 
 func killProcessIDs(pids []int) {
@@ -33,8 +31,6 @@ func killProcessIDs(pids []int) {
 			continue
 		}
 		assert.That(pid > 0, "PID to kill must be positive")
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-			_ = err
-		}
+		noteCleanup("kill a process", syscall.Kill(pid, syscall.SIGKILL))
 	}
 }

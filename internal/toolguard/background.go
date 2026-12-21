@@ -161,9 +161,7 @@ func clearBackgroundEnv() {
 	assert.That(len(keys) == 4, "background env key list must have four entries")
 	for _, name := range keys {
 		assert.That(name != "", "background env key must not be empty")
-		if err := os.Unsetenv(name); err != nil {
-			_ = err
-		}
+		noteCleanup("clear "+name, os.Unsetenv(name))
 	}
 }
 
@@ -188,10 +186,11 @@ func reportBackgroundResult(res RunResult, timeout time.Duration) int {
 	}
 }
 
+// writeStderrLine writes a note for the operator. The exit code of the helper
+// carries the result. When stderr fails, the helper has no other output, and
+// it loses only the note.
 func writeStderrLine(msg string) {
 	assert.That(msg != "", "stderr message must not be empty")
 	assert.That(os.Stderr != nil, "os.Stderr must not be nil")
-	if _, err := fmt.Fprintln(os.Stderr, msg); err != nil {
-		_ = err
-	}
+	_, _ = fmt.Fprintln(os.Stderr, msg) // semscope: allow(NASA-P10-07) the helper has no other output for a failed write to stderr
 }

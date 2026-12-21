@@ -74,9 +74,7 @@ func TempEnvForDir(dir string) []string {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		_ = err
-	}
+	noteCleanup("make the temporary folder", os.MkdirAll(dir, 0o750))
 	out := []string{
 		"TMPDIR=" + dir,
 		"TEMP=" + dir,

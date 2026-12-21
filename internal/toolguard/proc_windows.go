@@ -20,12 +20,8 @@ func killProcessGroup(p *os.Process) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid))
-	if err := cmd.Run(); err != nil {
-		_ = err
-	}
-	if err := p.Kill(); err != nil {
-		_ = err
-	}
+	noteCleanup("stop the process tree", cmd.Run())
+	noteCleanup("kill the process", p.Kill())
 }
 
 func killProcessIDs(_ []int) {}

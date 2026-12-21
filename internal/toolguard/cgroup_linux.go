@@ -145,9 +145,7 @@ func writeRootFile(dir, name string, data []byte) (err error) {
 func removeDirQuiet(dir string) {
 	assert.That(dir != "", "directory path must not be empty")
 	assert.That(filepath.IsAbs(dir), "cgroup directory path must be absolute")
-	if err := os.Remove(dir); err != nil {
-		_ = err
-	}
+	noteCleanup("remove the cgroup", os.Remove(dir))
 }
 
 type cgroupScope struct {
@@ -193,17 +191,11 @@ func configureCgroupLimits(dir string, limitBytes int64, pidsLimit int, hasPids 
 		}
 		// Best effort on kernels without swap limits. Group-wide OOM
 		// kills prevent sibling workers from survival after a kill.
-		if err := writeRootFile(dir, "memory.oom.group", []byte("1")); err != nil {
-			_ = err
-		}
-		if err := writeRootFile(dir, "memory.swap.max", []byte("0")); err != nil {
-			_ = err
-		}
+		noteCleanup("set memory.oom.group", writeRootFile(dir, "memory.oom.group", []byte("1")))
+		noteCleanup("set memory.swap.max", writeRootFile(dir, "memory.swap.max", []byte("0")))
 	}
 	if pidsLimit > 0 && hasPids {
-		if err := writeRootFile(dir, "pids.max", []byte(strconv.Itoa(pidsLimit))); err != nil {
-			_ = err
-		}
+		noteCleanup("set pids.max", writeRootFile(dir, "pids.max", []byte(strconv.Itoa(pidsLimit))))
 	}
 	assert.That(limitBytes > 0 || pidsLimit > 0, "at least one cgroup limit must be configured")
 	return true
@@ -271,9 +263,7 @@ func (s *cgroupScope) CloseFD() {
 		return
 	}
 	assert.That(s.fd >= 0, "cgroup fd must be open before close")
-	if err := syscall.Close(s.fd); err != nil {
-		_ = err
-	}
+	noteCleanup("close the cgroup", syscall.Close(s.fd))
 	s.fd = -1
 	assert.That(s.fd == -1, "closed cgroup fd must be reset to -1")
 }

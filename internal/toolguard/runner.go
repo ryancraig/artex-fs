@@ -93,9 +93,8 @@ func startOutputDrain(capture *outputCapture, r *os.File) <-chan struct{} {
 	drained := make(chan struct{})
 	go func() {
 		assert.That(capture != nil && r != nil, "drain goroutine requires capture and reader")
-		if _, err := io.Copy(capture, r); err != nil {
-			_ = err
-		}
+		_, err := io.Copy(capture, r)
+		noteCleanup("read the tool output", err)
 		close(drained)
 	}()
 	return drained
@@ -198,9 +197,7 @@ func killProcessTree(cmd *exec.Cmd, scope *cgroupScope, root, groupID, group int
 		if ok {
 			killProcessIDs(pids)
 		}
-		if err := cmd.Process.Kill(); err != nil {
-			_ = err
-		}
+		noteCleanup("kill the tool", cmd.Process.Kill())
 	}
 }
 
@@ -237,9 +234,7 @@ func drainOutput(r *os.File, drained <-chan struct{}, capture *outputCapture, re
 func closeFileQuiet(f *os.File) {
 	assert.That(f != nil, "file to close must not be nil")
 	assert.That(f.Name() != "", "file to close must have a name")
-	if err := f.Close(); err != nil {
-		_ = err
-	}
+	noteCleanup("close "+f.Name(), f.Close())
 }
 
 // FormatMemoryKilled returns a clear stop reason for the model.
