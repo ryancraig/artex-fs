@@ -103,7 +103,7 @@ func TestNoResultCheckpointAndRevival(t *testing.T) {
 				}
 			}
 			e := NewEngine(m)
-			stop, err := e.checkNoResultCheckpoint(task)
+			stop, err := e.checkNoResultCheckpoint(t.Context(), task)
 			if err != nil || stop != tc.wantStop {
 				t.Fatalf("stop=%v err=%v", stop, err)
 			}
@@ -113,7 +113,7 @@ func TestNoResultCheckpointAndRevival(t *testing.T) {
 			}
 			// Reloading a checked task must preserve the one-shot decision.
 			reloaded := taskFromPG(stored, task.Store, nil)
-			if again, err := e.checkNoResultCheckpoint(reloaded); err != nil || again {
+			if again, err := e.checkNoResultCheckpoint(t.Context(), reloaded); err != nil || again {
 				t.Fatalf("rechecked: %v, %v", again, err)
 			}
 			if !stop {
@@ -179,7 +179,7 @@ func TestNoResultCoordinatorStopsAndReleasesMarker(t *testing.T) {
 	}
 	e := NewEngine(m)
 	// Commit a failed checkpoint, then model a process restart before settling.
-	if stop, err := e.checkNoResultCheckpoint(task); err != nil || !stop {
+	if stop, err := e.checkNoResultCheckpoint(t.Context(), task); err != nil || !stop {
 		t.Fatalf("initial decision: %v, %v", stop, err)
 	}
 	if _, err := m.pg.AddFinding(id, 0, "test", "late after decision", "high", "", "", "test", nil); err != nil {

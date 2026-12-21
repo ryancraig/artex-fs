@@ -10,45 +10,63 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Task-level timeout coordinator (see the task-level timeout and wrap-up design doc, §4/§8.5).
-// Absolute wall clock: one timer goroutine per task that has a timeout; when it fires it drives
-// an ordered wrap-up sequence:
-//   ① settling → ② workers stop claiming new intents / ③ planner drops ordinary notifies
-//   ④ wait for running workers to drain (bounded by grace) → ⑤ one final planner judgement round → ⑥ set the terminal state (guarded)
+// It uses the absolute wall clock: one timer goroutine for each task that has a timeout.
+// When the timer fires, it does the wrap-up steps in this order:
+//   ① settle → ② workers stop to claim new intents / ③ the planner drops ordinary notices
+//   ④ wait until the running workers stop (limited by grace) → ⑤ one final planner round
+//   that decides on the goals → ⑥ set the terminal state (guarded)
 
 const (
 	settleDrainGrace     = 90 * time.Second // upper bound for running workers to wrap up gracefully; hard cancel beyond it
 	deadlinePollInterval = 2 * time.Second  // poll interval while the deadline is not stamped yet / the LLM is not ready
 	deadlineMaxSleep     = 30 * time.Second // longest single sleep (so the terminal state is re-checked periodically)
+
+	// maxDeadlineCoordinatorRuns limits how many times one routine runs the
+	// coordinator again for a task that an operator revives.
+	maxDeadlineCoordinatorRuns = 1 << 20
 )
 
-// ---------- settling state ----------
+// ---------- settle state ----------
 
+// isSettling reports if the task is in its wrap-up steps.
 func (e *Engine) isSettling(taskID string) bool {
-	v, _ := e.settling.Load(taskID)
-	b, _ := v.(bool)
-	return b
+	assert.That(e != nil, "engine must not be nil")
+	v, ok := e.settling.Load(taskID)
+	if !ok {
+		return false
+	}
+	b, isBool := v.(bool)
+	return isBool && b
 }
 
-// markSettling flips settling on; returns true only for the first caller.
+// markSettling sets the settle state; it returns true only for the first caller.
 func (e *Engine) markSettling(taskID string) bool {
+	assert.That(e != nil && taskID != "", "engine and task id must be set")
 	_, loaded := e.settling.LoadOrStore(taskID, true)
 	return !loaded
 }
 
 // ---------- in-flight count (worker.Execute + planner.Plan), used for drain ----------
 
+// inflightCounter returns the counter of the running operations of the task.
 func (e *Engine) inflightCounter(taskID string) *int64 {
-	v, _ := e.inflight.LoadOrStore(taskID, new(int64))
-	return v.(*int64)
+	assert.That(e != nil, "engine must not be nil")
+	v, loaded := e.inflight.LoadOrStore(taskID, new(int64))
+	counter, ok := v.(*int64)
+	assert.That(ok && counter != nil, "inflight counter must be an *int64")
+	assert.That(loaded || *counter == 0, "a new inflight counter must start at 0")
+	return counter
 }
 
-// beginTaskOperation atomically registers a task-owned operation unless deletion
-// has already installed its barrier. The delete handler can therefore wait for
-// inflight==0 without a check-then-start race recreating files after cleanup.
+// beginTaskOperation atomically counts a new operation of the task, unless the
+// delete barrier is in place. So the delete handler can wait for inflight==0,
+// and no operation that starts after the check can make files after cleanup.
 func (e *Engine) beginTaskOperation(taskID string) bool {
+	assert.That(e != nil, "engine must not be nil")
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
 	if e.IsDeleting(taskID) {
@@ -58,19 +76,26 @@ func (e *Engine) beginTaskOperation(taskID string) bool {
 	return true
 }
 
+// decInflight counts the end of one operation of the task.
 func (e *Engine) decInflight(taskID string) { atomic.AddInt64(e.inflightCounter(taskID), -1) }
+
+// inflightCount returns the number of running operations of the task.
 func (e *Engine) inflightCount(taskID string) int64 {
 	return atomic.LoadInt64(e.inflightCounter(taskID))
 }
 
 // ---------- deadline ----------
 
-// taskDeadline returns the task's absolute deadline (unix). Prefers the in-process
-// map (stamped this session); falls back to the DB-loaded value (restart), seeding
-// the map. 0 = no timeout / not yet stamped.
+// taskDeadline returns the task's absolute deadline (unix). It uses the map of
+// this process first (stamped in this session). If the map has no value, it
+// uses the value from the database (after a restart) and puts it in the map.
+// 0 = no timeout / not yet stamped.
 func (e *Engine) taskDeadline(t *Task) int64 {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
 	if v, ok := e.deadline.Load(t.ID); ok {
-		return v.(int64)
+		dl, isInt := v.(int64)
+		assert.That(isInt, "stored deadline must be an int64")
+		return dl
 	}
 	deadlineAt := t.lifecycleSnapshot().DeadlineAt
 	if deadlineAt > 0 {
@@ -86,6 +111,7 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 // stamps a fresh full budget. coordStarted is reset because the coordinator that
 // produced the timeout has already completed (or is in its final return path).
 func (e *Engine) resetTimeoutRevival(taskID string) {
+	assert.That(e != nil && taskID != "", "engine and task id must be set")
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
@@ -95,6 +121,7 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 // stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
 // of a timeout task, once per process. No-op when the task has no timeout.
 func (e *Engine) stampFirstRun(t *Task) {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
 	if t.TimeoutSeconds <= 0 {
 		return
 	}
@@ -117,6 +144,7 @@ func (e *Engine) stampFirstRun(t *Task) {
 // worker/planner can clamp their wall-clock budget and pick per-run vs task-timeout
 // wrap-up words. final marks the coordinator-driven terminal planner round.
 func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Context {
+	assert.That(base != nil, "base context must not be nil")
 	dl := e.taskDeadline(t)
 	if dl <= 0 && !final {
 		return base // no timeout → unchanged behavior
@@ -126,80 +154,84 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 
 // ---------- coordinator ----------
 
+// needsNoResultCoordinator reports if the task waits for its no-result check.
 func needsNoResultCoordinator(t *Task) bool {
+	assert.That(t != nil, "task must not be nil")
 	state := t.lifecycleSnapshot()
 	return t.NoResultSeconds > 0 && (state.NoResultCheckedAt == 0 || state.StopReason == db.StopReasonNoResult)
 }
 
-// startDeadlineCoordinator launches the per-task deadline timer once (idempotent).
-// Called from Run() and from the restart reload path, so non-active timeout tasks
-// still get settled after their deadline even without live planner/worker loops.
+// startDeadlineCoordinator starts the deadline timer of the task one time (idempotent).
+// Run() and the reload after a restart call it. So a timeout task that is not
+// active still settles after its deadline, without live planner or worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
+	assert.That(e != nil && ctx != nil, "engine and context must not be nil")
 	if t == nil || (t.TimeoutSeconds <= 0 && !needsNoResultCoordinator(t)) {
 		return
 	}
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
-		e.deleteMu.RUnlock()
-		return
-	}
-	token := new(int)
-	if _, loaded := e.coordStarted.LoadOrStore(t.ID, token); loaded {
+	token, claimed := e.claimDeadlineCoordinator(t)
+	if !claimed {
 		e.deleteMu.RUnlock()
 		return
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 1)
 	e.deleteMu.RUnlock()
 	runTaskRoutine(rt, func(loopCtx context.Context) {
-		defer func() {
-			// A terminal task may be revived while this routine is returning. Only
-			// remove our own marker, then ensure that revival has a coordinator.
-			if e.coordStarted.CompareAndDelete(t.ID, token) && loopCtx.Err() == nil && !e.isSettling(t.ID) && !isTerminalStatus(e.m.TaskStatus(t.ID)) {
-				e.startDeadlineCoordinator(ctx, t)
-			}
-		}()
-		e.deadlineCoordinator(loopCtx, t)
+		e.runDeadlineCoordinators(loopCtx, t, token)
 	})
 }
 
+// claimDeadlineCoordinator puts a new coordinator marker for the task. It
+// returns false if the task is in delete or has a coordinator. The caller
+// holds e.deleteMu for read.
+func (e *Engine) claimDeadlineCoordinator(t *Task) (token *int, claimed bool) {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
+	if e.IsDeleting(t.ID) {
+		return nil, false
+	}
+	token = new(int)
+	if _, loaded := e.coordStarted.LoadOrStore(t.ID, token); loaded {
+		return nil, false
+	}
+	return token, true
+}
+
+// runDeadlineCoordinators runs the coordinator of the task. An operator can
+// revive a terminal task while the coordinator returns. Then this routine
+// removes only its own marker, puts a new one, and runs the coordinator again.
+func (e *Engine) runDeadlineCoordinators(loopCtx context.Context, t *Task, token *int) {
+	assert.That(e != nil && t != nil && token != nil, "engine, task, and token must not be nil")
+	for run := 0; run < maxDeadlineCoordinatorRuns; run++ {
+		e.deadlineCoordinator(loopCtx, t)
+		if !e.coordStarted.CompareAndDelete(t.ID, token) || loopCtx.Err() != nil || e.isSettling(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			return
+		}
+		if t.TimeoutSeconds <= 0 && !needsNoResultCoordinator(t) {
+			return
+		}
+		e.deleteMu.RLock()
+		next, claimed := e.claimDeadlineCoordinator(t)
+		e.deleteMu.RUnlock()
+		if !claimed {
+			return
+		}
+		token = next
+	}
+	log.Printf("[deadline] task %s: the coordinator ran %d times and stops", t.ID, maxDeadlineCoordinatorRuns)
+}
+
 // deadlineCoordinator watches both the absolute deadline and the one-shot active
-// runtime checkpoint. Only the absolute deadline keeps counting through pauses.
+// runtime checkpoint. Only the absolute deadline continues to count in a pause.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
-	for {
-		if ctx.Err() != nil || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+	assert.That(e != nil && ctx != nil && t != nil, "engine, context, and task must not be nil")
+	for ctx.Err() == nil {
+		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return
 		}
-		state := t.lifecycleSnapshot()
-		if state.NoResultCheckedAt > 0 && state.StopReason == db.StopReasonNoResult {
-			// Recover a committed failed checkpoint interrupted during settling.
-			e.settleTask(ctx, t, db.StopReasonNoResult)
+		nap, done := e.deadlineStep(ctx, t)
+		if done {
 			return
-		}
-		nap := deadlineMaxSleep
-		if dl := e.taskDeadline(t); dl > 0 {
-			remaining := time.Until(time.Unix(dl, 0))
-			if remaining <= 0 {
-				e.settleTask(ctx, t, "")
-				return
-			}
-			nap = min(nap, remaining)
-		} else if t.TimeoutSeconds > 0 {
-			nap = deadlinePollInterval
-		}
-		if t.NoResultSeconds > 0 && state.NoResultCheckedAt == 0 {
-			remaining := noResultRemaining(t.NoResultSeconds, state, time.Now().Unix())
-			if remaining <= 0 {
-				stop, err := e.checkNoResultCheckpoint(t)
-				if err != nil {
-					log.Printf("[no-result] task %s check failed: %v", t.ID, err)
-					nap = deadlinePollInterval // DB errors never count as zero findings.
-				} else if stop {
-					e.settleTask(ctx, t, db.StopReasonNoResult)
-					return
-				}
-			} else {
-				nap = min(nap, remaining)
-			}
 		}
 		if t.TimeoutSeconds <= 0 && (t.NoResultSeconds <= 0 || t.lifecycleSnapshot().NoResultCheckedAt > 0) {
 			return
@@ -210,9 +242,58 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	}
 }
 
+// deadlineStep does one check of the deadline and of the no-result checkpoint.
+// It returns the time to sleep, or true after it settles the task.
+func (e *Engine) deadlineStep(ctx context.Context, t *Task) (nap time.Duration, done bool) {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
+	state := t.lifecycleSnapshot()
+	if state.NoResultCheckedAt > 0 && state.StopReason == db.StopReasonNoResult {
+		// Recover a committed failed checkpoint that a stop cut in the wrap-up.
+		e.settleTask(ctx, t, db.StopReasonNoResult)
+		return 0, true
+	}
+	nap = deadlineMaxSleep
+	if dl := e.taskDeadline(t); dl > 0 {
+		remaining := time.Until(time.Unix(dl, 0))
+		if remaining <= 0 {
+			e.settleTask(ctx, t, "")
+			return 0, true
+		}
+		nap = min(nap, remaining)
+	} else if t.TimeoutSeconds > 0 {
+		nap = deadlinePollInterval
+	}
+	if t.NoResultSeconds <= 0 || state.NoResultCheckedAt != 0 {
+		return nap, false
+	}
+	return e.noResultStep(ctx, t, state, nap)
+}
+
+// noResultStep does the no-result check when it is due. It returns the time to
+// sleep, or true after it settles the task.
+func (e *Engine) noResultStep(ctx context.Context, t *Task, state taskLifecycleState, nap time.Duration) (time.Duration, bool) {
+	assert.That(e != nil && t != nil && t.NoResultSeconds > 0, "engine and a task with a no-result limit must be set")
+	remaining := noResultRemaining(t.NoResultSeconds, state, time.Now().Unix())
+	if remaining > 0 {
+		return min(nap, remaining), false
+	}
+	stop, err := e.checkNoResultCheckpoint(ctx, t)
+	if err != nil {
+		log.Printf("[no-result] task %s check failed: %v", t.ID, err)
+		return deadlinePollInterval, false // DB errors never count as zero findings.
+	}
+	if stop {
+		e.settleTask(ctx, t, db.StopReasonNoResult)
+		return 0, true
+	}
+	return nap, false
+}
+
 // checkNoResultCheckpoint serializes the decision with terminal transitions and
-// revival. Once marked, later findings cannot reverse the decision.
-func (e *Engine) checkNoResultCheckpoint(t *Task) (bool, error) {
+// revival. After the mark, later findings cannot change the decision. The
+// database call does not stop when ctx stops, so the decision completes.
+func (e *Engine) checkNoResultCheckpoint(ctx context.Context, t *Task) (bool, error) {
+	assert.That(e != nil && e.m != nil && ctx != nil && t != nil, "engine, context, and task must not be nil")
 	e.m.taskStateMu.Lock()
 	defer e.m.taskStateMu.Unlock()
 	state := t.lifecycleSnapshot()
@@ -224,7 +305,7 @@ func (e *Engine) checkNoResultCheckpoint(t *Task) (bool, error) {
 		return false, err
 	}
 	minimum := max(1, t.NoResultMinFindings)
-	count, stop, checked, err := e.m.pg.CheckNoResultCheckpoint(context.Background(), id, minimum, t.NoResultMinSeverity)
+	count, stop, checked, err := e.m.pg.CheckNoResultCheckpoint(context.WithoutCancel(ctx), id, minimum, t.NoResultMinSeverity)
 	if err != nil || checked == nil {
 		return false, err
 	}
@@ -249,43 +330,32 @@ func (e *Engine) checkNoResultCheckpoint(t *Task) (bool, error) {
 	return stop, nil
 }
 
-// settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
+// settleTask runs the ordered settle sequence one time (§4 steps ①–⑥).
 func (e *Engine) settleTask(ctx context.Context, t *Task, reason string) {
+	assert.That(e != nil && ctx != nil && t != nil, "engine, context, and task must not be nil")
 	if !e.markSettling(t.ID) {
 		return
 	}
 	log.Printf("[deadline] task %s entering the wrap-up sequence, reason=%s", t.ID, reason)
 
-	// ④ Wait for running workers/planner to drain (running runs enter wrap-up on their own thanks to
-	// the clamped MaxDuration); still not empty after grace → hard cancel the task's exec ctx (the
-	// settling-aware branch classifies it correctly).
-	hardStop := time.Now().Add(settleDrainGrace)
-	for e.inflightCount(t.ID) > 0 {
-		if time.Now().After(hardStop) {
-			log.Printf("[deadline] task %s drain timed out (%s), hard-cancelling running runs", t.ID, settleDrainGrace)
-			cause := agent.AbortSettleDrainTimeout
-			if reason == db.StopReasonNoResult {
-				cause = agent.AbortNoResultStop
-			}
-			e.cancelExec(t.ID, cause)
-			_ = sleepCtx(ctx, 3*time.Second) // give the worker branch a moment to persist/classify
-			break
-		}
-		if sleepCtx(ctx, 500*time.Millisecond) {
-			return // the whole engine is shutting down
-		}
+	// ④ Wait until the running workers and the planner stop. A running run
+	// starts its own wrap-up, because clockCtx clamps its MaxDuration. If runs still
+	// run after the grace time, cancel the exec ctx of the task. The branch that
+	// knows the settle state then gives the run the correct class.
+	if !e.drainTaskRuns(ctx, t, reason) {
+		return // the engine stops
 	}
 
-	// ⑤ One final planner round (task-timeout prompt, last goal judgement, no new intents).
+	// ⑤ One final planner round (task-timeout prompt, last decision on the goals, no new intents).
 	met := e.runFinalPlannerRound(ctx, t, reason)
 	if !e.beginTaskOperation(t.ID) {
 		return
 	}
 	defer e.decInflight(t.ID)
 
-	// ⑥ Set the terminal state (guarded): met → done (completed); otherwise timeout. If the regular
-	// path already wrote done, the guard (SetTaskStatusGuarded) refuses to overwrite it, preserving
-	// the completed semantics.
+	// ⑥ Set the terminal state (guarded): met → done (completed); else timeout. If
+	// the regular path already wrote done, the guard (SetTaskStatusGuarded) does
+	// not write over it, so the task stays completed.
 	status := "timeout"
 	if met {
 		status = "done"
@@ -301,14 +371,43 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, reason string) {
 	}
 }
 
-// runFinalPlannerRound drives exactly ONE terminal planner round with the
-// task-timeout planner words (final goal judgment; no new intents). Waits for the
-// LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
+// drainTaskRuns waits until the task has no running operation. After the grace
+// time, it cancels the runs and gives them a short time to save their state.
+// It returns false if ctx stops in the wait.
+func (e *Engine) drainTaskRuns(ctx context.Context, t *Task, reason string) bool {
+	assert.That(e != nil && ctx != nil && t != nil, "engine, context, and task must not be nil")
+	hardStop := time.Now().Add(settleDrainGrace)
+	for e.inflightCount(t.ID) > 0 {
+		if time.Now().After(hardStop) {
+			log.Printf("[deadline] task %s drain timed out (%s), hard-cancelling running runs", t.ID, settleDrainGrace)
+			cause := agent.AbortSettleDrainTimeout
+			if reason == db.StopReasonNoResult {
+				cause = agent.AbortNoResultStop
+			}
+			e.cancelExec(t.ID, cause)
+			// Give the worker branch a short time to save and classify its run.
+			if sleepCtx(ctx, 3*time.Second) {
+				log.Printf("[deadline] task %s: the engine stops in the wait after the cancel", t.ID)
+			}
+			return true
+		}
+		if sleepCtx(ctx, 500*time.Millisecond) {
+			return false
+		}
+	}
+	return true
+}
+
+// runFinalPlannerRound does exactly ONE terminal planner round with the
+// task-timeout planner words (final decision on the goals; no new intents). It
+// waits until the LLM is ready (limited by ctx), so the round does not give a
+// timeout to a task that can complete.
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason string) (met bool) {
+	assert.That(e != nil && ctx != nil && t != nil, "engine, context, and task must not be nil")
 	if e.IsDeleting(t.ID) {
 		return false
 	}
-	planner, _ := e.snapshotFor(t)
+	planner := e.finalRoundPlanner(t)
 	for planner == nil {
 		if sleepCtx(ctx, deadlinePollInterval) {
 			return false
@@ -319,7 +418,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 		if e.IsDeleting(t.ID) {
 			return false
 		}
-		planner, _ = e.snapshotFor(t)
+		planner = e.finalRoundPlanner(t)
 	}
 	// Independent ctx (not tied to execCancel, so pause/hard cancel cannot interrupt this last round); Final injects the task-timeout prompt.
 	fctx := e.clockCtx(ctx, t, true)
@@ -334,7 +433,11 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 	}
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("%s · final judgement (round %d)", label, e.nextPlannerRound(t.ID))})
-	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	tTaskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		log.Printf("[deadline] task %s id is not a number, the final round uses task 0: %v", t.ID, err)
+		tTaskID = 0
+	}
 	e.BeginLLMCall(t.ID)
 	met, decision, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit)
 	e.EndLLMCall(t.ID)
@@ -344,4 +447,13 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 		log.Printf("[deadline] task %s final judgement: goals met: %s", t.ID, decision)
 	}
 	return met
+}
+
+// finalRoundPlanner returns the planner of the task, or nil if the task has
+// no LLM now. The final round needs no worker.
+func (e *Engine) finalRoundPlanner(t *Task) *agent.Planner {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
+	planner, worker := e.snapshotFor(t)
+	assert.That(e.resolveAuthoritative || (planner == nil) == (worker == nil), "the task snapshot must give both or none of planner and worker")
+	return planner
 }
