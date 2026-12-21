@@ -14,9 +14,10 @@
 
 1. Make a branch from `main`. Keep one subject in each branch.
 2. Add tests for the change.
-3. Run `make check` and `make test`. Both must pass.
-4. Record a design decision as an ADR in `.okfw/decisions`.
-5. Open a pull request. Name each check that you did not run.
+3. Run `scripts/mk.sh check` and `scripts/mk.sh test`. Both must pass.
+4. If you change `ZMakefile`, make the same change in `Makefile`. The `parity` gate compares them.
+5. Record a design decision as an ADR in `.okfw/decisions`.
+6. Open a pull request. Name each check that you did not run.
 
 ## Run the store tests
 

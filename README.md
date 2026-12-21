@@ -27,7 +27,7 @@ You need Docker Engine with Compose v2, 5 GB of free disk and an API key for an 
 3. Start the stack:
 
    ```bash
-   make up
+   scripts/mk.sh up
    ```
 
 4. Set the administrator password. The username is always `LANTERN`:
@@ -60,7 +60,7 @@ You need Docker Engine with Compose v2, 5 GB of free disk and an API key for an 
      -H "Authorization: Bearer $TOKEN" -o findings.sarif.json
    ```
 
-Run `make down` to stop the stack. This command keeps your data.
+Run `scripts/mk.sh down` to stop the stack. This command keeps your data.
 
 ## Scope
 
@@ -103,7 +103,7 @@ Lantern checks the scope before each tool call, and also in the recording proxy,
 Lantern exports findings as SARIF 2.1.0, as a `PentestReport` JSON envelope, as Markdown and as CSV. `lantern-gate` reads a SARIF file or an envelope and applies a policy:
 
 ```bash
-make build
+scripts/mk.sh build
 bin/lantern-gate -input findings.sarif.json -policy policy.json -suppressions suppressions.json
 ```
 
@@ -112,12 +112,14 @@ The exit code is `0` when the policy passes and `2` when a finding fails it.
 ## Build and test
 
 ```bash
-make build    # compile the commands to bin/
-make check    # run each gate that does not need a container
-make test     # run the Go tests with the race detector
+scripts/mk.sh build    # compile the commands to bin/
+scripts/mk.sh check    # run each gate that does not need a container
+scripts/mk.sh test     # run the Go tests with the race detector
 ```
 
-The store tests need a PostgreSQL database. Set `LANTERN_PG_DSN` to an empty test database. `make help` lists all targets. `zmake` runs the same targets.
+The store tests need a PostgreSQL database. Set `LANTERN_PG_DSN` to an empty test database. `scripts/mk.sh help` lists all targets.
+
+`scripts/mk.sh` uses [zmake](https://github.com/infrashift/zmake) and the `ZMakefile`. If zmake is not installed, it uses GNU Make and the `Makefile`. The two files have the same targets, and you can also run `zmake` or `make` directly. `scripts/install-zmake.sh ~/.local/bin` installs the version in `tools.lock`.
 
 ## Documentation
 

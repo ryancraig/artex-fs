@@ -28,7 +28,7 @@ Lantern runs shell commands and security tools, and it sends network traffic. Us
 - `Dockerfile.safe` pins each base image by digest.
 - The image compiles Lantern from this source. It does not use a prebuilt Lantern or ARTEX image.
 - `go.mod` has no `replace` directive, and the build verifies the module checksums.
-- `make verify` examines the image for the known markers of the November 2026 ARTEX backdoor. [UPSTREAM.md](UPSTREAM.md) gives the details.
+- `scripts/mk.sh verify` examines the image for the known markers of the November 2026 ARTEX backdoor. [UPSTREAM.md](UPSTREAM.md) gives the details.
 
 ## Known risks
 

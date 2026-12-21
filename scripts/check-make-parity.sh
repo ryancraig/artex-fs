@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Prove that the Makefile (GNU Make) and the ZMakefile (zmake) declare the
-# same targets and run the same recipes.
+# same variables, targets and recipes.
+#
+# The text comparison needs no tool. The dry run needs zmake and GNU Make, and
+# the script skips it when one is missing. Set PARITY_STRICT=1 to fail instead.
 set -euo pipefail
 
 dir="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -43,10 +46,34 @@ if ! diff <(grep -E '^## ' "$mk") <(grep -E '^## ' "$zmk") >/dev/null; then
   diff <(grep -E '^## ' "$mk") <(grep -E '^## ' "$zmk") | sed 's/^/      /' || true
 fi
 
+# Change ZMakefile syntax to Makefile syntax, and remove normal comments.
+canonical() {
+  sed -E -e '/^\.PHONY:/d' -e '/^#($|[^#])/d' \
+    -e 's/^(@|task[[:space:]]+)([A-Za-z0-9_.-]+[[:space:]]*:)/\2/' \
+    -e 's/^[[:space:]]+/\t/' "$1" | cat -s | sed -e '/./,$!d'
+}
+if ! text_diff="$(diff <(canonical "$mk") <(canonical "$zmk"))"; then
+  bad "the text differs (< Makefile, > ZMakefile):"
+  printf '%s\n' "$text_diff" | sed 's/^/      /'
+fi
+
+dry_run=1
+for tool in "$MAKE_CMD" "$ZMAKE_CMD"; do
+  command -v "$tool" >/dev/null 2>&1 && continue
+  dry_run=0
+  if [[ "${PARITY_STRICT:-0}" == "1" ]]; then
+    bad "$tool is missing, and PARITY_STRICT=1 needs the dry run"
+  else
+    echo "NOTE  $tool is missing, so only the text comparison runs"
+  fi
+done
+
 normalize() { sed -E 's/^z?make: /MAKE: /'; }
 checked=0
 while IFS= read -r t; do
   [[ -n "$t" ]] || continue
+  checked=$((checked + 1))
+  [[ "$dry_run" -eq 1 ]] || continue
   m_rc=0; m_out="$(cd "$dir" && "$MAKE_CMD" -n -f Makefile "$t" 2>&1)" || m_rc=$?
   z_rc=0; z_out="$(cd "$dir" && "$ZMAKE_CMD" -n -f ZMakefile "$t" 2>&1)" || z_rc=$?
   m_out="$(normalize <<<"$m_out")"; z_out="$(normalize <<<"$z_out")"
@@ -57,7 +84,6 @@ while IFS= read -r t; do
     bad "dry run differs for '$t':"
     diff <(echo "$m_out") <(echo "$z_out") | sed 's/^/      /' || true
   fi
-  checked=$((checked + 1))
 done < <(comm -12 <(echo "$mk_targets") <(echo "$zmk_targets"))
 
 if [[ "$fail" -eq 0 ]]; then

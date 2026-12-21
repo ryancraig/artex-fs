@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Lantern release archives. Use `make build` for a local build.
+# Build Lantern release archives. Use `scripts/mk.sh build` for a local build.
 #
 # Usage: ./build.sh [OS/ARCH ...]
 #

@@ -1,0 +1,8 @@
+# Pinned tool versions. Change a value in a reviewed commit.
+
+# zmake: scripts/install-zmake.sh installs the release archive and refuses
+# another checksum.
+ZMAKE_VERSION=v0.2.0
+ZMAKE_SHA256_LINUX_AMD64=26cb25084774a22aa27b40ea09d4dbbd621cb6c76740efda1a469ae8921764af
+ZMAKE_SHA256_LINUX_ARM64=2e02524894eb67e26ae99734d3393aa094f5e412c160dd4fd878294d73c16aeb
+ZMAKE_SHA256_MACOS_ARM64=c462eafb73a40b08b750002fb04d7cce455ed838f0d02fb54fb18ad9f9665f55

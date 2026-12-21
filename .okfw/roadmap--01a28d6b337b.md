@@ -13,7 +13,7 @@ description: "The six phases that harden Lantern for SSHadowForge posture checks
 # Roadmap
 
 
-This roadmap tracks the six phases that harden Lantern into a headless security test server for SSHadowForge.
+This roadmap tracks the seven phases that harden Lantern into a headless security test server for SSHadowForge.
 
 ## Phases
 
@@ -23,6 +23,7 @@ This roadmap tracks the six phases that harden Lantern into a headless security 
 - [x] Phase 4: Add openssh-client and openssl to the runtime image, add typed credentials, and add the SSHadowForge posture skill and compose overlay.
 - [ ] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
 - [ ] Phase 6: Refactor legacy Go packages and documentation to pass semscope and lexiscope across the full repository.
+- [ ] Phase 7: Retest all open findings of a task in one call, put the verdicts in the reports, and accept `fixed` only with recorded traffic.
 
 ## Reopened work
 

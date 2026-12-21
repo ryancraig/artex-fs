@@ -28,6 +28,9 @@ Infrashift repositories use `zmake` with `@target:` task syntax and keep GNU `Ma
 - Never invoke `$(MAKE)` in recipes so dry-run checks remain deterministic.
 - Verify parity with `scripts/check-make-parity.sh` in `zmake parity`.
 - Gate each phase with `zmake check`.
+- Start targets with `scripts/mk.sh` (2026-12-21). It uses `zmake`, and it uses GNU Make when the computer has no `zmake`.
+- Compare the text of the two files in each run. If the computer has the two tools, also compare the dry runs. CI sets `PARITY_STRICT=1`, so the gate fails there without `zmake`.
+- Install `zmake` from its release with `scripts/install-zmake.sh`. `tools.lock` has the version and the checksums.
 
 ## Consequences
 

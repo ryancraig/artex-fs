@@ -6,10 +6,10 @@
 
 <!-- Name each check that you did not run. -->
 
-- [ ] `make check`
-- [ ] `make test`
+- [ ] `scripts/mk.sh check`
+- [ ] `scripts/mk.sh test`
 - [ ] `python3 ci/go-tests-isolated.py` with a test database
-- [ ] `make image && make verify`, when the image or a skill changed
+- [ ] `scripts/mk.sh image verify`, when the image or a skill changed
 
 ## Rules
 
