@@ -14,7 +14,7 @@ description: "Lantern accepts Oathkeeper JWTs and keto-cue checks from a dedicat
 # ADR-0010: Opt-in ACP authentication and isolation
 
 
-**Status:** Accepted
+**Status:** Superseded in part by [ADR-0013](adr-0013-acp-on-the-mcp-endpoint-only--01a29a5e7ea1.md). The isolation rule stays.
 **Date:** 2026-12-19
 
 ## Context

@@ -54,9 +54,13 @@ type Task struct {
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
 	// their real FIFO order.
-	QueuedAt           int64   `json:"queued_at,omitempty"`
-	QueueMode          string  `json:"queue_mode,omitempty"`
-	ParentRef          string  `json:"parent_ref,omitempty"`     // parent task id (orchestration spawn record)
+	QueuedAt  int64  `json:"queued_at,omitempty"`
+	QueueMode string `json:"queue_mode,omitempty"`
+	ParentRef string `json:"parent_ref,omitempty"` // parent task id (orchestration spawn record)
+	// Delegator and Agent are the ACP identity that started the task through
+	// /mcp. They do not change after creation, so a read needs no lock.
+	Delegator          string  `json:"-"`
+	Agent              string  `json:"-"`
 	LLMProfileID       *int64  `json:"llm_profile_id,omitempty"` // LLM profile pinned to run this task's planner/worker; nil = use the globally active profile
 	LLMProfileIDs      []int64 `json:"llm_profile_ids,omitempty"`
 	ActiveLLMProfileID *int64  `json:"active_llm_profile_id,omitempty"`
@@ -1232,6 +1236,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, PauseReason: pt.PauseReason, Queued: pt.Queued,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
+		Delegator: pt.Delegator, Agent: pt.Agent,
 		LLMProfileID:  pt.LLMProfileID,
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID,
 		LLMChainRevision: pt.LLMChainRevision,

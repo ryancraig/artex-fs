@@ -384,6 +384,8 @@ type MCPAuditEntry struct {
 	Result     string    `json:"result"`
 	RemoteAddr string    `json:"remote_addr"`
 	DurationMS int64     `json:"duration_ms"`
+	Delegator  string    `json:"delegator,omitempty"`
+	Agent      string    `json:"agent,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
@@ -393,9 +395,9 @@ func (d *DB) InsertMCPAudit(e MCPAuditEntry) error {
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var id int64
 	if err := d.queryRowBG(`
-INSERT INTO mcp_audit_log(token_id, token_name, tool, args, ok, result, remote_addr, duration_ms)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-		e.TokenID, e.TokenName, e.Tool, e.Args, e.OK, e.Result, e.RemoteAddr, e.DurationMS).Scan(&id); err != nil {
+INSERT INTO mcp_audit_log(token_id, token_name, tool, args, ok, result, remote_addr, duration_ms, delegator, agent)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+		e.TokenID, e.TokenName, e.Tool, e.Args, e.OK, e.Result, e.RemoteAddr, e.DurationMS, e.Delegator, e.Agent).Scan(&id); err != nil {
 		return err
 	}
 	_, err := d.execBG(`DELETE FROM mcp_audit_log WHERE id <= $1`, id-mcpAuditKeep)
@@ -411,7 +413,7 @@ func (d *DB) ListMCPAudit(tokenID int64, limit int) (out []MCPAuditEntry, err er
 	}
 	assert.That(limit > 0, "query limit must be positive")
 	rows, err := d.queryBG(`
-SELECT id, token_id, token_name, tool, args, ok, result, remote_addr, duration_ms, created_at
+SELECT id, token_id, token_name, tool, args, ok, result, remote_addr, duration_ms, delegator, agent, created_at
 FROM mcp_audit_log WHERE ($1 = 0 OR token_id = $1) ORDER BY id DESC LIMIT $2`, tokenID, limit)
 	if err != nil {
 		return nil, err
@@ -424,7 +426,7 @@ FROM mcp_audit_log WHERE ($1 = 0 OR token_id = $1) ORDER BY id DESC LIMIT $2`, t
 	out = []MCPAuditEntry{}
 	for rows.Next() {
 		var e MCPAuditEntry
-		if scanErr := rows.Scan(&e.ID, &e.TokenID, &e.TokenName, &e.Tool, &e.Args, &e.OK, &e.Result, &e.RemoteAddr, &e.DurationMS, &e.CreatedAt); scanErr != nil {
+		if scanErr := rows.Scan(&e.ID, &e.TokenID, &e.TokenName, &e.Tool, &e.Args, &e.OK, &e.Result, &e.RemoteAddr, &e.DurationMS, &e.Delegator, &e.Agent, &e.CreatedAt); scanErr != nil {
 			return nil, scanErr
 		}
 		out = append(out, e)

@@ -134,40 +134,13 @@ func extractToken(r *http.Request) string {
 	return ""
 }
 
-// requireAuth wraps h with standalone Bearer JWT or opt-in ACP verification.
-// /api/auth/*, /api/health and the Basic Auth gate check are exempt in standalone mode.
+// requireAuth wraps h with the Bearer JWT of the local operator login. ACP
+// never applies to /api (ADR-0013). /api/auth/*, /api/health and the Basic
+// Auth gate check are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if p == "/api/health" || p == "/api/basic-auth/check" {
-			h.ServeHTTP(w, r)
-			return
-		}
-		if s.authMode == authz.ModeACP && s.acpAuth != nil {
-			if strings.HasPrefix(p, "/api/auth/") {
-				s.auditLog("local_auth_disabled_in_acp", r, http.StatusForbidden, "local auth disabled in acp mode")
-				writeProductError(w, http.StatusForbidden, "local_auth_disabled", "local password auth is disabled when LANTERN_AUTH_MODE=acp", nil)
-				return
-			}
-			tok := extractToken(r)
-			if tok == "" {
-				writeProductError(w, 401, "unauthorized", "unauthorized", nil)
-				return
-			}
-			principal, err := s.acpAuth.Authenticate(r.Context(), tok)
-			if err != nil {
-				s.auditLog("acp_auth_denied", r, http.StatusUnauthorized, err.Error())
-				writeProductError(w, 401, "token_expired", "token is invalid or expired", nil)
-				return
-			}
-			r = r.WithContext(authz.WithPrincipal(r.Context(), principal))
-			action := actionForAPIRequest(r.Method, p)
-			allowed, aerr := s.acpAuth.Allowed(r.Context(), principal, action, r.Header.Get("X-Lantern-Target"))
-			if aerr != nil || !allowed {
-				s.auditLog("acp_authz_denied", r, http.StatusForbidden, string(action))
-				writeProductError(w, http.StatusForbidden, "forbidden", "action denied by authorization policy", nil)
-				return
-			}
 			h.ServeHTTP(w, r)
 			return
 		}

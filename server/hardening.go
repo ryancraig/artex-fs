@@ -30,6 +30,7 @@ const (
 	restoreHMACFileName     = ".restore-pending.hmac"
 	envAllowUnsafeAdmin     = "LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS"
 	envAuthMode             = "LANTERN_AUTH_MODE"
+	envACPAPIName           = "ACP_API_NAME"
 	envAdminPassword        = "LANTERN_ADMIN_PASSWORD"
 	envAdminPasswordFile    = "LANTERN_ADMIN_PASSWORD_FILE"
 	envJWTTTL               = "LANTERN_JWT_TTL"
@@ -37,7 +38,6 @@ const (
 	envACPIssuer            = "ACP_ISSUER"
 	envACPAudience          = "ACP_AUDIENCE"
 	envACPKetoReadURL       = "ACP_KETO_READ_URL"
-	envACPNamespace         = "ACP_NAMESPACE"
 	defaultHardenedJWTTTL   = 12 * time.Hour
 	maxHardenedJWTTTL       = 24 * time.Hour
 )
@@ -201,7 +201,7 @@ func (s *Server) auditLog(event string, r *http.Request, status int, detail stri
 		attrs = append(attrs, "detail", detail)
 	}
 	if p, ok := authz.PrincipalFromContext(r.Context()); ok {
-		attrs = append(attrs, "auth_mode", string(p.Mode), "delegator", p.Delegator, "actor", p.Actor, "session_id", p.SessionID)
+		attrs = append(attrs, "auth_mode", string(p.Mode), "delegator", p.Delegator, "actor", p.Actor)
 	}
 	slog.Info("lantern_audit", attrs...)
 }
@@ -211,50 +211,25 @@ func (s *Server) initHardeningFromEnv() error {
 	s.allowUnsafeAdmin = parseEnvBool(envAllowUnsafeAdmin)
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv(envAuthMode)))
 	if mode == "" || mode == string(authz.ModeStandalone) {
-		s.authMode = authz.ModeStandalone
+		s.mcpACP = nil
 		return nil
 	}
 	if mode != string(authz.ModeACP) {
 		return fmt.Errorf("unsupported %s=%q (want standalone or acp)", envAuthMode, mode)
 	}
-	adapter, err := authz.NewACPAdapter(authz.ACPConfig{
+	// ACP protects /mcp only. /api keeps the local operator login (ADR-0013).
+	acp, err := authz.NewACP(authz.ACPConfig{
 		JWKSURL:     os.Getenv(envACPJWKSURL),
 		Issuer:      os.Getenv(envACPIssuer),
 		Audience:    os.Getenv(envACPAudience),
 		KetoReadURL: os.Getenv(envACPKetoReadURL),
-		Namespace:   os.Getenv(envACPNamespace),
+		API:         os.Getenv(envACPAPIName),
 	})
 	if err != nil {
 		return err
 	}
-	s.authMode = authz.ModeACP
-	s.acpAuth = adapter
+	s.mcpACP = acp
 	return nil
-}
-
-func actionForAPIRequest(method, p string) authz.Action {
-	if isUnsafeAdminPath(method, p) {
-		return authz.ActionUnsafeAdmin
-	}
-	if strings.HasPrefix(p, "/api/exploration/findings/export") {
-		return authz.ActionFindingsExport
-	}
-	if strings.HasPrefix(p, "/api/exploration/findings") || strings.HasPrefix(p, "/api/findings") {
-		return authz.ActionFindingsRead
-	}
-	if strings.HasPrefix(p, "/api/intercept/pending/") && strings.HasSuffix(p, "/decide") {
-		return authz.ActionInterceptDecide
-	}
-	if strings.Contains(p, "/credentials") {
-		return authz.ActionEngagementAuth
-	}
-	if p == "/api/tasks" && method == http.MethodPost {
-		return authz.ActionTaskCreate
-	}
-	if strings.HasPrefix(p, "/api/tasks/") && method != http.MethodGet {
-		return authz.ActionTaskControl
-	}
-	return authz.ActionTaskRead
 }
 
 // SeedAdminPasswordFromEnv hashes and stores a bootstrap password when none exists yet.

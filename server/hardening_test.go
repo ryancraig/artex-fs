@@ -1,9 +1,6 @@
 package server
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/golang-jwt/jwt/v5"
-
-	"github.com/infrashift/lantern/internal/authz"
 )
 
 func TestExtractTokenBearerHeaderOnly(t *testing.T) {
@@ -116,75 +109,6 @@ func TestRestoreManifestHMAC(t *testing.T) {
 	}
 	if err := VerifyRestoreHMAC(dir, key, []byte(`{"format":1,"version":"tampered"}`)); err == nil {
 		t.Fatalf("expected HMAC mismatch for tampered manifest")
-	}
-}
-
-func TestRequireAuthACPMode(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"keys": []map[string]string{{
-				"kty": "OKP",
-				"crv": "Ed25519",
-				"kid": "acp-k1",
-				"x":   base64.RawURLEncoding.EncodeToString(pub),
-			}},
-		})
-	}))
-	defer jwks.Close()
-
-	keto := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]bool{"allowed": true})
-	}))
-	defer keto.Close()
-
-	adapter, err := authz.NewACPAdapter(authz.ACPConfig{
-		JWKSURL:     jwks.URL,
-		Issuer:      "https://oathkeeper.local",
-		Audience:    "lantern",
-		KetoReadURL: keto.URL,
-	})
-	if err != nil {
-		t.Fatalf("NewACPAdapter: %v", err)
-	}
-	s := &Server{authMode: authz.ModeACP, acpAuth: adapter}
-
-	var gotPrincipal authz.Principal
-	h := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p, ok := authz.PrincipalFromContext(r.Context())
-		if !ok {
-			t.Fatal("missing principal in context")
-		}
-		gotPrincipal = p
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
-		"iss": "https://oathkeeper.local",
-		"sub": "alice",
-		"aud": []string{"lantern"},
-		"exp": time.Now().Add(time.Minute).Unix(),
-		"sid": "acp-sess-99",
-		"act": map[string]string{"sub": "posture-bot"},
-	})
-	tok.Header["kid"] = "acp-k1"
-	signed, err := tok.SignedString(priv)
-	if err != nil {
-		t.Fatalf("sign token: %v", err)
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
-	req.Header.Set("Authorization", "Bearer "+signed)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 in ACP mode, got %d: %s", rec.Code, rec.Body.String())
-	}
-	if gotPrincipal.Delegator != "alice" || gotPrincipal.Actor != "posture-bot" || gotPrincipal.SessionID != "acp-sess-99" {
-		t.Fatalf("unexpected principal: %+v", gotPrincipal)
 	}
 }
 

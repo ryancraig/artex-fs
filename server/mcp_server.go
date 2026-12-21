@@ -26,10 +26,11 @@ import (
 // initialize / ping / tools/list / tools/call, always answers with application/json, opens no
 // SSE stream and keeps no session.
 //
-// Authentication accepts access tokens only (Authorization: Bearer lantern_mcp_...). /mcp does not
-// go through the HTTP Basic Auth gate and does not accept the administrator JWT: a request has a
-// single Authorization header, so an external client cannot carry both Basic credentials and a
-// Bearer token.
+// In standalone mode, authentication accepts access tokens only (Authorization: Bearer
+// lantern_mcp_...). In ACP mode, it accepts only the JWT that Oathkeeper signs, and keto-cue decides
+// each tool (mcp_acp.go, ADR-0013). /mcp does not go through the HTTP Basic Auth gate and does not
+// accept the administrator JWT: a request has a single Authorization header, so an external client
+// cannot carry both Basic credentials and a Bearer token.
 
 const (
 	mcpEndpointPath = "/mcp"
@@ -159,7 +160,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "origin not allowed")
 		return
 	}
-	token, authErr := s.authenticateMCP(store, r)
+	ctx, token, authErr := s.authenticateMCPCaller(store, r)
 	if authErr != "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="lantern-mcp"`)
 		writeErr(w, http.StatusUnauthorized, authErr)
@@ -226,37 +227,60 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		writeMCPResult(w, req.ID, map[string]any{})
 	case "tools/list":
-		out := make([]map[string]any, 0)
-		for _, tool := range s.mcpTools() {
-			if !token.HasScope(tool.Scope) {
-				continue
-			}
-			schema, err := cueschema.ToolSchema("MCP", tool.Name)
-			if err != nil {
-				log.Printf("[mcp-server] tool schema: %v", err)
-				writeMCPError(w, http.StatusOK, req.ID, rpcInternalError, "the tool contracts are not available")
-				return
-			}
-			out = append(out, map[string]any{
-				"name":        tool.Name,
-				"description": tool.Description,
-				"inputSchema": schema,
-				"annotations": map[string]any{
-					"readOnlyHint":    tool.Scope == db.APIScopeRead,
-					"destructiveHint": false,
-				},
-			})
-		}
-		writeMCPResult(w, req.ID, map[string]any{"tools": out})
+		s.serveMCPToolList(ctx, w, token, req.ID)
 	case "tools/call":
 		remote := mcpRemoteAddr(r)
 		if clientKnown {
 			remote = client.String()
 		}
-		s.serveMCPToolCall(r.Context(), w, store, token, req, remote)
+		s.serveMCPToolCall(ctx, w, store, token, req, remote)
 	default:
 		writeMCPError(w, http.StatusOK, req.ID, rpcMethodNotFound, "method not found: "+req.Method)
 	}
+}
+
+// authenticateMCPCaller checks the caller of /mcp: the Oathkeeper JWT in ACP
+// mode, else an access token of Lantern. A non-empty message means reject.
+func (s *Server) authenticateMCPCaller(store mcpStore, r *http.Request) (context.Context, *db.APIToken, string) {
+	if s.mcpACP != nil {
+		return s.authenticateMCPACP(r)
+	}
+	token, msg := s.authenticateMCP(store, r)
+	return r.Context(), token, msg
+}
+
+// serveMCPToolList answers tools/list with the tools that the caller may call.
+func (s *Server) serveMCPToolList(ctx context.Context, w http.ResponseWriter, token *db.APIToken, id json.RawMessage) {
+	out := make([]map[string]any, 0)
+	for _, tool := range s.mcpTools() {
+		if !token.HasScope(tool.Scope) {
+			continue
+		}
+		permitted, err := s.mcpToolPermitted(ctx, tool.Name)
+		if err != nil {
+			writeMCPError(w, http.StatusOK, id, rpcInternalError, "the permission check failed")
+			return
+		}
+		if !permitted {
+			continue
+		}
+		schema, err := cueschema.ToolSchema("MCP", tool.Name)
+		if err != nil {
+			log.Printf("[mcp-server] tool schema: %v", err)
+			writeMCPError(w, http.StatusOK, id, rpcInternalError, "the tool contracts are not available")
+			return
+		}
+		out = append(out, map[string]any{
+			"name":        tool.Name,
+			"description": tool.Description,
+			"inputSchema": schema,
+			"annotations": map[string]any{
+				"readOnlyHint":    tool.Scope == db.APIScopeRead,
+				"destructiveHint": false,
+			},
+		})
+	}
+	writeMCPResult(w, id, map[string]any{"tools": out})
 }
 
 // authenticateMCP resolves the bearer token. A non-empty message means reject.
@@ -310,6 +334,25 @@ func (s *Server) serveMCPToolCall(ctx context.Context, w http.ResponseWriter, st
 		args = []byte("{}")
 	}
 	start := time.Now()
+	delegator, agent := mcpAttribution(ctx)
+	audit := db.MCPAuditEntry{
+		TokenID: token.ID, TokenName: token.Name, Tool: tool.Name,
+		Args: truncateRunes(compactJSON(args), mcpAuditArgsMax), RemoteAddr: remote,
+		Delegator: delegator, Agent: agent,
+	}
+	permitted, permErr := s.mcpToolPermitted(ctx, tool.Name)
+	if permErr != nil || !permitted {
+		code, msg := rpcForbidden, "the agent may not call the tool "+tool.Name
+		if permErr != nil {
+			code, msg = rpcInternalError, "the permission check failed"
+		}
+		audit.Result, audit.DurationMS = msg, time.Since(start).Milliseconds()
+		if err := store.InsertMCPAudit(audit); err != nil {
+			log.Printf("[mcp-server] audit write failed (tool=%s): %v", tool.Name, err)
+		}
+		writeMCPError(w, http.StatusOK, req.ID, code, msg)
+		return
+	}
 	var result actool.Result
 	switch {
 	case !token.HasScope(tool.Scope):
@@ -320,12 +363,9 @@ func (s *Server) serveMCPToolCall(ctx context.Context, w http.ResponseWriter, st
 		result = s.runMCPTool(ctx, tool, token, args)
 	}
 	text := result.Flatten()
-	if err := store.InsertMCPAudit(db.MCPAuditEntry{
-		TokenID: token.ID, TokenName: token.Name, Tool: tool.Name,
-		Args: truncateRunes(compactJSON(args), mcpAuditArgsMax), OK: !result.IsError,
-		Result: truncateRunes(text, mcpAuditResMax), RemoteAddr: remote,
-		DurationMS: time.Since(start).Milliseconds(),
-	}); err != nil {
+	audit.OK, audit.Result = !result.IsError, truncateRunes(text, mcpAuditResMax)
+	audit.DurationMS = time.Since(start).Milliseconds()
+	if err := store.InsertMCPAudit(audit); err != nil {
 		log.Printf("[mcp-server] audit write failed (token=%d tool=%s): %v", token.ID, tool.Name, err)
 	}
 	writeMCPResult(w, req.ID, map[string]any{

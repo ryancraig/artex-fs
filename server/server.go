@@ -28,7 +28,6 @@ import (
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
 	"github.com/infrashift/lantern/intercept/jev"
-	"github.com/infrashift/lantern/internal/authz"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 	"github.com/infrashift/lantern/llmpool"
 	"github.com/infrashift/lantern/llmrec"
@@ -58,9 +57,10 @@ type Server struct {
 	jwtKey    []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 	basicAuth basicAuthGate
 
-	authLimiter      *ipRateLimiter
-	authMode         authz.Mode
-	acpAuth          *authz.ACPAdapter
+	authLimiter *ipRateLimiter
+	// mcpACP checks the Oathkeeper JWT and keto-cue on /mcp when
+	// LANTERN_AUTH_MODE=acp. It is nil in standalone mode. /api never uses it.
+	mcpACP           mcpACPAuth
 	allowUnsafeAdmin bool
 
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.
@@ -1781,6 +1781,9 @@ type createTaskReq struct {
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Scope is the CUE #ScopePolicy of the task. The policy file also applies.
 	Scope json.RawMessage `json:"scope,omitempty"`
+	// Delegator and Agent come from the ACP identity on /mcp, never from JSON.
+	Delegator string `json:"-"`
+	Agent     string `json:"-"`
 }
 
 // taskCreateError is a rejected task creation: an HTTP-style status plus a
@@ -1876,9 +1879,9 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		return nil, &taskCreateError{400, err.Error()}
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
-		ScopePolicy: scope.raw,
-		Schedule:    schedule,
-		Name:        strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
+		ScopePolicy: scope.raw, Delegator: req.Delegator, Agent: req.Agent,
+		Schedule: schedule,
+		Name:     strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		NoResultSeconds: req.NoResultSeconds, NoResultMinFindings: req.NoResultMinFindings, NoResultMinSeverity: req.NoResultMinSeverity,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
@@ -2609,10 +2612,8 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			TaskID:       strings.TrimSpace(q.Get("task_id")),
 			GeneratedAt:  now,
 		}
-		if p, ok := authz.PrincipalFromContext(r.Context()); ok {
-			opts.Delegator = p.Delegator
-			opts.Actor = p.Actor
-			opts.SessionID = p.SessionID
+		if a := s.exportAttribution(opts.TaskID); a != nil {
+			opts.Delegator, opts.Actor = a.Delegator, a.Actor
 		}
 		sarifBytes, serr := report.FindingsSARIF(fs, opts)
 		if serr != nil {
@@ -2627,13 +2628,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			TaskID:       strings.TrimSpace(q.Get("task_id")),
 			GeneratedAt:  now,
 		}
-		if p, ok := authz.PrincipalFromContext(r.Context()); ok {
-			eOpts.Attribution = &report.ActorAttribution{
-				Delegator: p.Delegator,
-				Actor:     p.Actor,
-				SessionID: p.SessionID,
-			}
-		}
+		eOpts.Attribution = s.exportAttribution(eOpts.TaskID)
 		envBytes, eerr := report.BuildPentestReport(fs, eOpts)
 		if eerr != nil {
 			writeErr(w, 500, eerr.Error())

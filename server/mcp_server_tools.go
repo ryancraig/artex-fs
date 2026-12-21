@@ -14,7 +14,6 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
-	"github.com/infrashift/lantern/internal/authz"
 	"github.com/infrashift/lantern/report"
 )
 
@@ -442,6 +441,10 @@ func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.R
 		Scope:           a.Scope,
 		Remark:          "Created through MCP (access token: " + token.Name + ")",
 	}
+	req.Delegator, req.Agent = mcpAttribution(ctx)
+	if req.Agent != "" {
+		req.Remark = "Created through MCP by ACP Agent " + req.Agent + " for " + req.Delegator
+	}
 	if id := parseProfileID(a.LLMProfileID); id > 0 {
 		req.LLMProfileIDs = []int64{id}
 	}
@@ -465,6 +468,10 @@ func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.R
 		_ = s.m.PG().SetParentRef(taskID, parentRef)
 	}
 	out := map[string]any{"task_id": t.ID, "status": s.resolvedTaskStatus(t)}
+	if token.ID == 0 {
+		// An ACP caller has no token row and no Lantern quota (ADR-0013).
+		return jsonResult(out)
+	}
 	if err := s.m.pg.RecordAPITokenTask(token.ID, taskID); err != nil {
 		// The task is already running; losing the quota row must not hide it.
 		out["warning"] = "the task was created, but writing the quota record failed: " + err.Error()
@@ -606,10 +613,8 @@ func (s *Server) mcpExportTaskSARIF(ctx context.Context, token *db.APIToken, in 
 		TaskID:       t.ID,
 		GeneratedAt:  time.Now().UTC(),
 	}
-	if p, ok := authz.PrincipalFromContext(ctx); ok {
-		opts.Delegator = p.Delegator
-		opts.Actor = p.Actor
-		opts.SessionID = p.SessionID
+	if a := taskAttribution(t); a != nil {
+		opts.Delegator, opts.Actor = a.Delegator, a.Actor
 	}
 	raw, err := report.FindingsSARIF(fs, opts)
 	if err != nil {
@@ -635,13 +640,7 @@ func (s *Server) mcpExportTaskReport(ctx context.Context, token *db.APIToken, in
 		TaskStatus:   s.resolvedTaskStatus(t),
 		GeneratedAt:  time.Now().UTC(),
 	}
-	if p, ok := authz.PrincipalFromContext(ctx); ok {
-		opts.Attribution = &report.ActorAttribution{
-			Delegator: p.Delegator,
-			Actor:     p.Actor,
-			SessionID: p.SessionID,
-		}
-	}
+	opts.Attribution = taskAttribution(t)
 	raw, err := report.BuildPentestReport(fs, opts)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil

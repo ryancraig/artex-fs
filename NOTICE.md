@@ -18,7 +18,7 @@ Major changes in this fork include:
 
 - Rebrand from ARTEX to Lantern (`cmd/lantern`, `cmd/lantern-gate`, `lantern.infrashift.io/v1`).
 - Removal of the bundled Web UI and upstream online self-update mechanism.
-- Hardened headless HTTP and MCP APIs with optional ACP (`Oathkeeper` + `keto-cue`) auth.
+- Hardened headless HTTP and MCP APIs, with optional ACP (`Oathkeeper` + `keto-cue`) checks on the MCP API.
 - Closed CUE v0.18.0 contract schemas across config, tools, judge verdicts, and reports.
 - OASIS SARIF 2.1.0 export, versioned `PentestReport` envelopes, and the `lantern-gate` policy CLI.
 - Strict CUE scope guardrails, token budgets, NASA Power of 10 checks, and ASD-STE100 documentation.

@@ -16,4 +16,5 @@
 * [ADR-0010: Opt-in ACP authentication and isolation](adr-0010-opt-in-acp-authentication-and-isolation--01a28d6b33d4.md) - Lantern accepts Oathkeeper JWTs and keto-cue checks from a dedicated tooling ACP instance.
 * [ADR-0011: Mandatory scope and network enforcement](adr-0011-mandatory-scope-and-network-enforcement--01a29a14b822.md) - Each task needs an approved scope, and Lantern checks it in tools, proxies, probes and firewall rules.
 * [ADR-0012: Lantern identity in outbound requests](adr-0012-lantern-identity-in-outbound-requests--01a29a14b82a.md) - Requests identify Lantern by default, and a pool of browser values is an option.
+* [ADR-0013: ACP on the MCP endpoint only](adr-0013-acp-on-the-mcp-endpoint-only--01a29a5e7ea1.md) - ACP protects /mcp only: Lantern checks the Oathkeeper JWT and asks keto-cue for each tool.
 

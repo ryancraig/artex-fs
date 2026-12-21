@@ -1105,6 +1105,9 @@ CREATE TABLE IF NOT EXISTS task_schedule_tasks (
 );
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_policy TEXT NOT NULL DEFAULT '';
+-- With ACP on /mcp: the person (sub) and the Agent (act.sub) that started the task.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS delegator TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_manual_until TIMESTAMPTZ;
 UPDATE tasks SET pause_reason='paused_by_schedule' WHERE paused AND schedule_paused AND pause_reason='';
 CREATE INDEX IF NOT EXISTS idx_task_schedule_tasks_task ON task_schedule_tasks(task_id);
@@ -1716,3 +1719,6 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     duration_ms BIGINT NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- With ACP, token_id is 0 and these name the person and the Agent of the call.
+ALTER TABLE mcp_audit_log ADD COLUMN IF NOT EXISTS delegator TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_audit_log ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';

@@ -36,7 +36,6 @@ type SARIFOptions struct {
 	GeneratedAt  time.Time
 	Delegator    string
 	Actor        string
-	SessionID    string
 	HTTPIdentity *HTTPIdentity
 	Suppressions *Suppressions
 }
@@ -229,9 +228,6 @@ func buildSARIFInvocation(opts SARIFOptions, now time.Time) sarifInvocation {
 	}
 	if a := strings.TrimSpace(opts.Actor); a != "" {
 		props["actor"] = a
-	}
-	if s := strings.TrimSpace(opts.SessionID); s != "" {
-		props["session_id"] = s
 	}
 	if opts.HTTPIdentity != nil {
 		props["http_identity"] = opts.HTTPIdentity

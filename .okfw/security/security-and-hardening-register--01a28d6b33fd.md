@@ -33,8 +33,8 @@ This register tracks security controls and residual audit items from `audit/arte
 | Custom HTTP tool SSRF (`CVE-2026-147688` / `GHSA-vfc2-m2rg-f8r3`) | Redirect or direct call to metadata IP | Check target and redirects against metadata blocklist, scope policy, and safe dialer. | Closed |
 | Backup packer symlink race (`GHSA-mq67-2pqw-xhc6`) | Swapped symlink packs host secrets | Open files via `os.OpenRoot` and verify regular file descriptor mode. | Closed |
 | Intercept fail-open and quote bypass (`CVE-2026-151926` / `CVE-2026-151928`) | Rule load error or quotes skip gate | Gate `ExecuteExtraTool`, fail closed on rule errors, and normalize shell quotes. | Closed |
-| ACP routes with a weak permission check | Caller with read access can change data | Remove the ACP branch from `/api` and check each `/mcp` tool with keto-cue. | Open |
-| Assertions on data from the network | A bad JWKS or keto-cue answer stops the server | Return an error in `internal/authz`. | Open |
+| ACP routes with a weak permission check | Caller with read access can change data | Remove the ACP branch from `/api` and check each `/mcp` tool with keto-cue (ADR-0013). | Closed |
+| Assertions on data from the network | A bad JWKS or keto-cue answer stops the server | Return an error in `internal/authz` (ADR-0013). | Closed |
 | Random browser User-Agent by default | The target owner cannot identify the test | Identify Lantern by default, and keep the browser pool as an option (ADR-0012). | Closed |
 | Linked tasks in `get_task_graph` | A token for one company reads a task of a different company | Give only the linked tasks that the token may see (ADR-0004). | Closed |
 | `/mcp` results without a contract | A secret in a new field goes to an external agent | Check each JSON result with a closed contract (ADR-0004). | Closed |

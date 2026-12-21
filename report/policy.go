@@ -42,11 +42,11 @@ type Suppressions struct {
 	Suppressions []Suppression `json:"suppressions"`
 }
 
-// ActorAttribution mirrors CUE #ActorAttribution.
+// ActorAttribution mirrors CUE #ActorAttribution. With ACP, the Delegator is
+// the person who started the task and the Actor is the Agent that acted.
 type ActorAttribution struct {
 	Delegator string `json:"delegator,omitempty"`
 	Actor     string `json:"actor,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
 }
 
 // EnvelopeFinding mirrors CUE #ReportFinding.
@@ -354,7 +354,7 @@ func assemblePentestReport(opts EnvelopeOptions, policy *PolicyGate, now time.Ti
 			MinPOELevel:   policy.MinPOELevel,
 		},
 	}
-	if opts.Attribution != nil && (opts.Attribution.Delegator != "" || opts.Attribution.Actor != "" || opts.Attribution.SessionID != "") {
+	if opts.Attribution != nil && (opts.Attribution.Delegator != "" || opts.Attribution.Actor != "") {
 		doc.Attribution = opts.Attribution
 	}
 	assert.That(doc.APIVersion == EnvelopeAPIVersion, "report API version must match constant")

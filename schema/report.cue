@@ -1,6 +1,8 @@
 // Closed CUE contracts for OASIS SARIF 2.1.0, PentestReport, PolicyGate, Scope, and Budget.
 package contracts
 
+import "strings"
+
 #APIVersion: "lantern.infrashift.io/v1"
 #ReportKind: "PentestReport"
 
@@ -28,10 +30,11 @@ package contracts
 	finding: #ReportFinding
 }
 
+// With ACP, the Delegator is the person who started the task (the sub claim)
+// and the actor is the Agent that acted for that person (the act.sub claim).
 #ActorAttribution: {
-	delegator?:  string & !=""
-	actor?:      string & !=""
-	session_id?: string & !=""
+	delegator?: string & !="" & strings.MaxRunes(256)
+	actor?:     string & !="" & strings.MaxRunes(128)
 }
 
 #HTTPIdentity: {

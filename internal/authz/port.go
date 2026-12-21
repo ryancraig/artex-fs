@@ -1,4 +1,4 @@
-// Package authz defines caller identity and permission ports for Lantern.
+// Package authz holds the identity of a caller and the ACP checks for /mcp.
 package authz
 
 import (
@@ -7,55 +7,24 @@ import (
 	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Mode selects the active authentication mechanism.
+// Mode selects how /mcp authenticates a caller. /api always uses the local
+// operator login.
 type Mode string
 
 const (
-	// ModeStandalone uses local Bearer JWT and scoped API tokens.
+	// ModeStandalone uses the access tokens of Lantern on /mcp.
 	ModeStandalone Mode = "standalone"
-	// ModeACP uses Oathkeeper-signed JWTs and keto-cue permission checks.
+	// ModeACP uses the Oathkeeper JWT and keto-cue checks on /mcp.
 	ModeACP Mode = "acp"
 )
 
-// Action names one Lantern operation checked by an Authorizer.
-type Action string
-
-const (
-	// ActionTaskRead reads task status, graph, and activity.
-	ActionTaskRead Action = "read_task"
-	// ActionTaskCreate starts a new security test task.
-	ActionTaskCreate Action = "spawn_task"
-	// ActionTaskControl pauses, resumes, or steers a task.
-	ActionTaskControl Action = "control_task"
-	// ActionFindingsRead lists or inspects findings.
-	ActionFindingsRead Action = "read_findings"
-	// ActionFindingsExport exports SARIF, PentestReport, Markdown, or CSV.
-	ActionFindingsExport Action = "export_sarif"
-	// ActionInterceptDecide approves or denies a pending intercept prompt.
-	ActionInterceptDecide Action = "approve_intercept"
-	// ActionEngagementAuth reads or updates target auth records.
-	ActionEngagementAuth Action = "manage_engagement_auth"
-	// ActionUnsafeAdmin invokes privileged host or backup operations.
-	ActionUnsafeAdmin Action = "unsafe_admin"
-)
-
-// Principal identifies the caller and optional delegated AI agent.
+// Principal identifies the caller. With ACP, the Delegator is the person and
+// the Actor is the Agent that acts for that person.
 type Principal struct {
 	Delegator string
 	Actor     string
-	SessionID string
+	Env       string
 	Mode      Mode
-	Scopes    []string
-}
-
-// Authenticator verifies an inbound bearer token and returns a Principal.
-type Authenticator interface {
-	Authenticate(ctx context.Context, bearer string) (Principal, error)
-}
-
-// Authorizer checks whether a Principal may execute an Action on object.
-type Authorizer interface {
-	Allowed(ctx context.Context, p Principal, action Action, object string) (bool, error)
 }
 
 type principalCtxKey struct{}

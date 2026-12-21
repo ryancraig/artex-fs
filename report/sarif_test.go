@@ -55,7 +55,6 @@ func TestFindingsSARIFValidatesAndRedactsSecrets(t *testing.T) {
 		GeneratedAt:  time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC),
 		Delegator:    "alice",
 		Actor:        "posture-bot",
-		SessionID:    "acp-sess-1",
 	})
 	if err != nil {
 		t.Fatalf("FindingsSARIF failed: %v", err)

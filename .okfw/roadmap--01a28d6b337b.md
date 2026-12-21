@@ -29,7 +29,6 @@ This roadmap tracks the seven phases that harden Lantern into a headless securit
 
 A review on 2026-12-21 found that phases 2 and 5 were not complete. These items are open:
 
-- ACP mode does not agree with the real ACP contract. The plan is to protect `/mcp` only.
 - The run budget has limits for tokens, cost and tool output, but nothing applies them.
 - An intent has no `tier` that selects an LLM profile.
 - The worker overview does not become smaller, because the code removes keys that do not exist.
@@ -42,6 +41,7 @@ These items are complete:
 - Each JSON result of an `/mcp` tool has a closed CUE contract, and a model can correct an incorrect JSON answer two times. Refer to ADR-0004.
 - The fingerprint of a finding uses its structured location, and a serious finding must have proof. Refer to ADR-0005.
 - All packages use one CUE validator, and `/mcp` refuses a request when it is not available.
+- ACP protects `/mcp` only, with the real contract of Oathkeeper and keto-cue. Refer to ADR-0013.
 
 ## Links
 
