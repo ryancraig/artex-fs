@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,10 +18,13 @@ import (
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept/jev"
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/llmhttp"
 )
 
-func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
+// pgListProfiles returns the saved LLM profiles without their API keys.
+func (s *Server) pgListProfiles(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -33,16 +37,19 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"profiles": llmProfileDTOs(ps)})
 }
 
+// pgSaveProfile makes or changes one LLM profile and applies it at once.
 func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	// APIKey has json:"-" on db.LLMProfile so it is never leaked to the UI on
-	// read; accept it here via a sibling field for create/update. Streaming is a
-	// *bool shadowing the embedded json:"streaming": an absent field must default
-	// to streaming (true), which a plain bool zero value (false = non-streaming)
-	// would get wrong — legacy/partial clients that never send it stay streaming.
+	// APIKey has json:"-" on db.LLMProfile, so a read never sends it to the UI.
+	// A sibling field gets it here for a create or an update. Streaming is a
+	// *bool that hides the embedded json:"streaming" field. If the field is not
+	// there, the default is streaming (true). A plain bool has the zero value
+	// false (no streaming), which is wrong here. So old or partial clients that
+	// never send the field keep streaming.
 	var body struct {
 		db.LLMProfile
 		APIKey    string `json:"api_key"`
@@ -55,11 +62,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
-	// Output cap: a negative value is meaningless, so reset it to zero (= do not send the
-	// field). The field-name switch only matters for Chat Completions: anthropic,
-	// openai-responses and gemini each hard-code their field name, and storing it would only
-	// mislead later readers, so it is cleared for every non-openai format. Unknown values are
-	// cleared too, to avoid throwing a DB CHECK error at the user.
+	// Output cap: a negative value is not correct, so set it to zero (do not
+	// send the field). The field name switch has an effect only for Chat
+	// Completions. Anthropic, openai-responses and gemini each use a fixed field
+	// name, and a stored name only confuses later readers. So this code clears
+	// it for each format other than openai. It clears unknown values too, so
+	// the user does not get a DB CHECK error.
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
@@ -75,20 +83,21 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
-	// the active profile too: the global fallback and explicit task chains must
-	// repopulate the same provider-cache entry and therefore share one limiter.
+	// A profile change rebuilds each task that uses it on its next round. Apply
+	// the active profile again too. The global fallback and the explicit task
+	// chains must fill the same provider cache entry, so they share one limiter.
 	s.invalidateProfileAgents()
-	// Hot-apply. Not just when the ACTIVE profile changed: with failover on, any
-	// profile's key/model/priority/pool_exclude edit reshapes the chain, so the
-	// engine's provider has to be rebuilt either way.
+	// Apply the change now, also when the active profile did not change. With
+	// failover on, a change to the key, model, priority or pool_exclude of any
+	// profile changes the chain, so the engine must rebuild its provider.
 	s.reapplyActiveProfile()
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
 // pgGetLLMRetryPolicy returns the global retry policy (attempts + interval for each of
 // the five layers). Never configured → all zeros, which the frontend shows as "Default".
-func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
+func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -96,11 +105,13 @@ func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 
-// pgSaveLLMRetryPolicy saves the global retry policy. The three "endpoint-bound" layers
-// (connect / empty response / same-provider safety window) are provider construction or
-// call parameters, so after a change the cached providers must be rebuilt; the
-// circuit-breaker parameters are pushed straight to the process-level Registry.
+// pgSaveLLMRetryPolicy saves the global retry policy. Three layers belong to
+// an endpoint: connect, empty response, and the safety window of one provider.
+// They are parameters of the provider or of the call. So after a change,
+// the server must rebuild the cached providers. The server sends the circuit
+// breaker parameters directly to the Registry of the process.
 func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -120,12 +131,19 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 
+// pgDeleteProfile deletes one LLM profile and updates the tasks that used it.
 func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	id, _ := pathInt(r, "id")
+	id, ok := pathInt(r, "id")
+	if !ok {
+		// No profile has this ID: send the answer that the delete gives for no row.
+		writeErr(w, 404, db.ErrLLMProfileNotFound.Error())
+		return
+	}
 	if err := pg.DeleteProfileContext(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, db.ErrActiveLLMProfileDelete):
@@ -144,33 +162,50 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	s.invalidateProfileAgents() // drop cached agents for the removed profile
 	s.llmHealth.Reset(id)       // its breaker state is meaningless now (row is FK-cascaded away)
 	s.restoreTasksAfterProfileDelete(pg)
-	// Cache invalidation also removed the active profile's shared provider entry.
-	// Reapply after task-state sync so the wake-up observes the post-delete chain.
+	// The cache clear also removed the shared provider entry of the active
+	// profile. Apply it again after the task state sync, so the wake-up sees the
+	// chain after the delete.
 	s.reapplyActiveProfile()
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
+// restoreTasksAfterProfileDelete syncs the LLM state of each task after a
+// profile delete.
 func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
+	assert.That(s != nil && s.m != nil && pg != nil, "server manager and database must not be nil")
 	for _, task := range s.m.List() {
-		if taskID, err := strconv.ParseInt(task.ID, 10, 64); err == nil {
-			if pt, err := pg.GetTask(taskID); err == nil && pt != nil {
-				s.syncTaskLLMState(pt)
-				// Deleting the active entry may advance the task to a ready successor,
-				// or clear the explicit chain and restore its Agent/global fallback.
-				// Resume only intents that were blocked by the exhausted chain; a
-				// paused task remains paused and terminal tasks remain immutable.
-				if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "planner", "worker") {
-					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
-						log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
-					}
-				}
-				task.Notify()
-			}
-		}
+		s.restoreTaskAfterProfileDelete(pg, task)
 	}
 }
 
+// restoreTaskAfterProfileDelete syncs the LLM state of one task after a
+// profile delete, and opens again the intents that the empty chain stopped.
+func (s *Server) restoreTaskAfterProfileDelete(pg *db.DB, task *Task) {
+	assert.That(s != nil && pg != nil && task != nil, "server, database, and task must not be nil")
+	taskID, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		return
+	}
+	pt, err := pg.GetTask(taskID)
+	if err != nil || pt == nil {
+		return
+	}
+	s.syncTaskLLMState(pt)
+	// The delete of the active entry can move the task to a ready next entry.
+	// It can also clear the explicit chain and use the Agent or global fallback.
+	// Resume only the intents that the empty chain stopped. A paused task
+	// stays paused, and a terminal task does not change.
+	if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "planner", "worker") {
+		if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
+			log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
+		}
+	}
+	task.Notify()
+}
+
+// pgActivateProfile makes one LLM profile the active profile.
 func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -199,25 +234,27 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// pgLLMPoolStatus reports the failover switches, the resolved chain order
-// and every profile's circuit-breaker state — what the LLM page renders as the
-// "failover order" strip and the per-card health badges.
-func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
+// pgLLMPoolStatus returns the failover switches, the order of the chain, and
+// the circuit breaker state of each profile. The LLM page shows them as the
+// "failover order" strip and as the health badge of each card.
+func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil, "server and writer must not be nil")
 	if s.pg(w) == nil {
 		return
 	}
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
-// pgLLMPoolReset clears a tripped profile's circuit breaker so the next call
-// tries it again immediately ("Recover now"). id=0 clears every profile.
+// pgLLMPoolReset clears the open circuit breaker of a profile, so the next call
+// tries it again at once ("Recover now"). An ID of 0 clears each profile.
 func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
 	var body struct {
-		ID int64 `json:"id"` // 0 / omitted = all
+		ID int64 `json:"id"` // 0 or no ID clears each profile
 	}
 	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ProfileIDRequest", &body); err != nil {
 		writeErr(w, bodyErrorStatus(err), err.Error())
@@ -233,126 +270,54 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
-// pgListModels fetches available models from the provider's API endpoint.
-// Supports OpenAI-format (GET /models), Anthropic-format (GET /v1/models), and
-// Gemini-format (GET /{version}/models); for Anthropic-compatible third parties
-// (e.g. DeepSeek) whose model list lives only on the OpenAI path, it falls back
-// to the OpenAI endpoint at the stripped root.
+// maxModelListBytes limits the body of a model list answer.
+const maxModelListBytes = 4 << 20
+
+// modelListRequest is the body of a model list request.
+type modelListRequest struct {
+	Provider  string `json:"provider"` // "openai" | "anthropic" | "openai-responses" | "gemini" | "jev"
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	Proxy     string `json:"proxy"`
+	ProfileID *int64 `json:"profile_id"` // fallback: use the stored key of this profile
+}
+
+// modelListCandidate is one endpoint that can return the model list.
+type modelListCandidate struct {
+	url string
+	hdr http.Header
+}
+
+// pgListModels gets the available models from the API endpoint of the provider.
+// It knows the OpenAI format (GET /models), the Anthropic format (GET /v1/models)
+// and the Gemini format (GET /{version}/models). Some third parties (for example
+// DeepSeek) use the Anthropic format but put the model list only on the OpenAI
+// path. For them, the function also tries the OpenAI endpoint at the root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic" | "openai-responses" | "gemini" | "jev"
-		BaseURL   string `json:"base_url"`
-		APIKey    string `json:"api_key"`
-		Proxy     string `json:"proxy"`
-		ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
-	}
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
+	var req modelListRequest
 	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ListModelsRequest", &req); err != nil {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	provider := strings.TrimSpace(req.Provider)
-	// Resolve API key: form input > profile stored key (only for the profile's own endpoint & proxy).
-	apiKey := strings.TrimSpace(req.APIKey)
-	if req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if apiKey == "" {
-				if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
-					writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
-					return
-				}
-				apiKey = p.APIKey
-			}
-			if strings.TrimSpace(req.BaseURL) == "" {
-				req.BaseURL = p.BaseURL
-			}
-			if strings.TrimSpace(req.Proxy) == "" {
-				req.Proxy = p.Proxy
-			}
-		}
+	apiKey, keyErr := s.resolveModelListKey(&req)
+	if keyErr != "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": keyErr})
+		return
 	}
 	if apiKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key provided"})
 		return
 	}
-
 	if provider == "jev" {
-		baseURL, proxy := strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.Proxy)
-		if req.ProfileID != nil {
-			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-				if baseURL == "" {
-					baseURL = p.BaseURL
-				}
-				if proxy == "" {
-					proxy = p.Proxy
-				}
-			}
-		}
-		models, err := (jev.Config{BaseURL: baseURL, APIKey: apiKey, Proxy: proxy}).ListModels(r.Context())
-		if err != nil {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+		s.listJevModels(w, r, &req, apiKey)
 		return
 	}
-
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	candidates := modelListCandidates(provider, baseURL, apiKey)
 
-	// Candidate endpoints to try in order. Some Anthropic-compatible providers
-	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
-	// the model list only on their OpenAI-format path — so for anthropic we fall
-	// back to the OpenAI endpoint at the stripped root.
-	type candidate struct {
-		url string
-		hdr http.Header
-	}
-	bearerHdr := func() http.Header {
-		h := http.Header{}
-		h.Set("Authorization", "Bearer "+apiKey)
-		return h
-	}
-	anthropicHdr := func() http.Header {
-		h := http.Header{}
-		h.Set("x-api-key", apiKey)
-		h.Set("anthropic-version", "2023-06-01")
-		return h
-	}
-	geminiHdr := func() http.Header {
-		h := http.Header{}
-		h.Set("x-goog-api-key", apiKey)
-		return h
-	}
-
-	var candidates []candidate
-	switch provider {
-	case "openai", "openai-responses":
-		// Responses API shares the OpenAI model list at /v1/models; tolerate a full
-		// endpoint URL of either format.
-		if baseURL == "" {
-			baseURL = "https://api.openai.com/v1"
-		}
-		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
-		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
-	case "gemini":
-		b := agent.GeminiBaseWithVersion(baseURL)
-		candidates = append(candidates, candidate{b + "/models?pageSize=1000", geminiHdr()})
-	default: // anthropic
-		if baseURL == "" {
-			baseURL = "https://api.anthropic.com"
-		}
-		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
-		candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
-		// Fallback for Anthropic-compatible third parties whose model list lives on
-		// the OpenAI path: strip a trailing /anthropic and try the OpenAI endpoint.
-		if root := strings.TrimRight(strings.TrimSuffix(b, "/anthropic"), "/"); root != b {
-			candidates = append(candidates,
-				candidate{root + "/models", bearerHdr()},
-				candidate{root + "/v1/models", bearerHdr()},
-			)
-		}
-	}
-
-	// Build HTTP client with the same profile proxy semantics as LLM calls.
+	// Build the HTTP client with the same proxy rules as the LLM calls.
 	client, err := llmhttp.NewClient(req.Proxy)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -360,64 +325,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 	client.Timeout = 30 * time.Second
 
-	// Try each candidate; return the first that yields a non-empty model list.
-	var lastErr string
-	emptyOK := false
-	for _, c := range candidates {
-		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
-		if err != nil {
-			lastErr = "failed to build request: " + err.Error()
-			continue
-		}
-		httpReq.Header = c.hdr
-		resp, err := client.Do(httpReq)
-		if err != nil {
-			lastErr = "request failed: " + err.Error()
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
-			continue
-		}
-		// OpenAI and Anthropic return {"data": [{"id": "..."},...]};
-		// Gemini returns {"models": [{"name": "models/...", "supportedGenerationMethods": [...]}, ...]}.
-		var parsed struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-			Models []struct {
-				Name                       string   `json:"name"`
-				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
-			} `json:"models"`
-		}
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			lastErr = "failed to parse response: " + err.Error()
-			continue
-		}
-		models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
-		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
-			}
-		}
-		if len(models) == 0 && len(parsed.Models) > 0 {
-			for _, m := range parsed.Models {
-				if len(m.SupportedGenerationMethods) > 0 && !containsString(m.SupportedGenerationMethods, "generateContent") {
-					continue
-				}
-				id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
-				if id != "" {
-					models = append(models, id)
-				}
-			}
-		}
-		if len(models) > 0 {
-			writeJSON(w, 200, map[string]any{"ok": true, "models": models})
-			return
-		}
-		emptyOK = true // 200 but no model ids — keep trying other candidates
+	models, emptyOK, lastErr := fetchModelLists(r.Context(), client, candidates)
+	if len(models) > 0 {
+		writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+		return
 	}
 	if emptyOK {
 		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{}})
@@ -429,6 +340,196 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
 }
 
+// resolveModelListKey returns the API key for a model list request. The key in
+// the form comes first. Then the stored key of the profile, but only for its
+// own endpoint and proxy. It fills an empty base URL and proxy from the profile.
+// A message that is not empty tells why the function cannot use the stored key.
+func (s *Server) resolveModelListKey(req *modelListRequest) (apiKey, errMsg string) {
+	assert.That(s != nil && req != nil, "server and request must not be nil")
+	apiKey = strings.TrimSpace(req.APIKey)
+	p := s.modelListProfile(req.ProfileID)
+	if p == nil {
+		return apiKey, ""
+	}
+	if apiKey == "" {
+		if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
+			return "", "re-enter api_key when changing provider, base_url, or proxy"
+		}
+		apiKey = p.APIKey
+	}
+	if strings.TrimSpace(req.BaseURL) == "" {
+		req.BaseURL = p.BaseURL
+	}
+	if strings.TrimSpace(req.Proxy) == "" {
+		req.Proxy = p.Proxy
+	}
+	return apiKey, ""
+}
+
+// modelListProfile returns the stored profile of a model list request, or nil
+// if the request names no profile or the profile does not load.
+func (s *Server) modelListProfile(id *int64) *db.LLMProfile {
+	assert.That(s != nil, "server must not be nil")
+	if id == nil {
+		return nil
+	}
+	assert.That(s.m != nil, "server manager must not be nil")
+	p, err := s.m.pg.ProfileByID(*id)
+	if err != nil {
+		log.Printf("[llm-models] load profile %d: %v", *id, err)
+		return nil
+	}
+	return p
+}
+
+// listJevModels writes the model list of a jev endpoint.
+func (s *Server) listJevModels(w http.ResponseWriter, r *http.Request, req *modelListRequest, apiKey string) {
+	assert.That(s != nil && req != nil && apiKey != "", "server, request, and API key must be set")
+	baseURL, proxy := strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.Proxy)
+	if p := s.modelListProfile(req.ProfileID); p != nil {
+		baseURL = cmp.Or(baseURL, p.BaseURL)
+		proxy = cmp.Or(proxy, p.Proxy)
+	}
+	models, err := (jev.Config{BaseURL: baseURL, APIKey: apiKey, Proxy: proxy}).ListModels(r.Context())
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+}
+
+// modelListCandidates returns the endpoints to try, in order. Some providers
+// use the Anthropic format (for example DeepSeek). They have /v1/messages below
+// an /anthropic path, but the model list only on their OpenAI path. So for
+// anthropic, the list also has the OpenAI endpoint at the root.
+func modelListCandidates(provider, baseURL, apiKey string) []modelListCandidate {
+	assert.That(apiKey != "", "API key must not be empty")
+	bearerHdr := http.Header{}
+	bearerHdr.Set("Authorization", "Bearer "+apiKey)
+	var candidates []modelListCandidate
+	switch provider {
+	case "openai", "openai-responses":
+		// The Responses API shares the OpenAI model list at /v1/models. A full
+		// endpoint URL of each format is also correct.
+		if baseURL == "" {
+			baseURL = "https://api.openai.com/v1"
+		}
+		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
+		candidates = append(candidates, modelListCandidate{b + "/models", bearerHdr})
+	case "gemini":
+		geminiHdr := http.Header{}
+		geminiHdr.Set("x-goog-api-key", apiKey)
+		b := agent.GeminiBaseWithVersion(baseURL)
+		candidates = append(candidates, modelListCandidate{b + "/models?pageSize=1000", geminiHdr})
+	default: // anthropic
+		if baseURL == "" {
+			baseURL = "https://api.anthropic.com"
+		}
+		anthropicHdr := http.Header{}
+		anthropicHdr.Set("x-api-key", apiKey)
+		anthropicHdr.Set("anthropic-version", "2023-06-01")
+		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
+		candidates = append(candidates, modelListCandidate{b + "/v1/models", anthropicHdr})
+		// Some third parties use the Anthropic format but have the model list on
+		// the OpenAI path: remove a last /anthropic and try the OpenAI endpoint.
+		if root := strings.TrimRight(strings.TrimSuffix(b, "/anthropic"), "/"); root != b {
+			candidates = append(candidates,
+				modelListCandidate{root + "/models", bearerHdr.Clone()},
+				modelListCandidate{root + "/v1/models", bearerHdr.Clone()},
+			)
+		}
+	}
+	assert.That(len(candidates) > 0, "each provider must have a model list endpoint")
+	return candidates
+}
+
+// fetchModelLists tries each candidate and returns the first model list that
+// is not empty. emptyOK tells that an endpoint gave status 200 but no model.
+// lastErr is the error of the last endpoint that failed.
+func fetchModelLists(ctx context.Context, client *http.Client, candidates []modelListCandidate) (models []string, emptyOK bool, lastErr string) {
+	assert.That(ctx != nil && client != nil, "context and client must not be nil")
+	for _, c := range candidates {
+		found, errMsg := fetchModelList(ctx, client, c)
+		if errMsg != "" {
+			lastErr = errMsg
+			continue
+		}
+		if len(found) > 0 {
+			return found, emptyOK, lastErr
+		}
+		emptyOK = true // status 200 but no model IDs: try the other candidates
+	}
+	return nil, emptyOK, lastErr
+}
+
+// fetchModelList gets the model list of one endpoint. A message that is not
+// empty tells why the endpoint failed.
+func fetchModelList(ctx context.Context, client *http.Client, c modelListCandidate) (models []string, errMsg string) {
+	assert.That(ctx != nil && client != nil, "context and client must not be nil")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, http.NoBody)
+	if err != nil {
+		return nil, "failed to build request: " + err.Error()
+	}
+	httpReq.Header = c.hdr
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, "request failed: " + err.Error()
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModelListBytes))
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		log.Printf("[llm-models] close the model list answer of %s: %v", c.url, closeErr)
+	}
+	if readErr != nil {
+		return nil, "failed to read response: " + readErr.Error()
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+	}
+	models, err = parseModelList(body)
+	if err != nil {
+		return nil, "failed to parse response: " + err.Error()
+	}
+	return models, ""
+}
+
+// parseModelList reads the model IDs of a model list answer. OpenAI and
+// Anthropic send {"data": [{"id": "..."},...]}. Gemini sends
+// {"models": [{"name": "models/...", "supportedGenerationMethods": [...]}, ...]}.
+func parseModelList(body []byte) ([]string, error) {
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []struct {
+			Name                       string   `json:"name"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
+	for _, m := range parsed.Data {
+		if m.ID != "" {
+			models = append(models, m.ID)
+		}
+	}
+	if len(models) > 0 {
+		return models, nil
+	}
+	for _, m := range parsed.Models {
+		if len(m.SupportedGenerationMethods) > 0 && !containsString(m.SupportedGenerationMethods, "generateContent") {
+			continue
+		}
+		if id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/"); id != "" {
+			models = append(models, id)
+		}
+	}
+	assert.That(models != nil, "model list must not be nil")
+	return models, nil
+}
+
+// containsString reports if list holds target.
 func containsString(list []string, target string) bool {
 	for _, s := range list {
 		if s == target {
