@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 	"github.com/infrashift/lantern/llmpool"
 	"github.com/infrashift/lantern/report"
@@ -36,7 +38,7 @@ type Server struct {
 	lastCPUAt  time.Time
 
 	skillDir  string // root directory for skill subdirectories
-	keyDir    string // directory holding jwt.key and restore HMAC outside dataDir
+	keyDir    string // directory with jwt.key and the restore HMAC, outside dataDir
 	jwtKey    []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 	basicAuth basicAuthGate
 
@@ -48,75 +50,78 @@ type Server struct {
 
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.
 	mcpStoreOverride mcpStore
-	// mcpCreateMu serializes MCP task creation so a token's quota check and the
-	// creation it guards cannot interleave with another request on the same token.
+	// mcpCreateMu lets one MCP task create run at a time. So the quota check of
+	// a token and the create that it guards cannot mix with a different request of the same token.
 	mcpCreateMu sync.Mutex
 
-	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
-	// scheduler tick and an HTTP settings change / task creation can't both count
-	// free slots off the same snapshot and over-promote past the limit.
+	// concMu lets one decision on the concurrency limit (admit or reconcile) run
+	// at a time. A scheduler tick and an HTTP settings change or task create cannot
+	// count free slots from the same snapshot. So they cannot start more tasks than the limit.
 	concMu sync.Mutex
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
-	// llmProv is the fully-decorated global provider (recorder + failover chain)
-	// installed by applyLLM. Task routers use it after an explicit chain is cleared.
+	// llmProv is the full global provider (recorder and failover chain) that
+	// applyLLM sets. Task routers use it after a user clears an explicit chain.
 	llmProv   llm.Provider
 	llmDirect llm.Provider // concrete global provider, before any failover pool
 	llmCfg    agent.Config // current LLM config (key not exposed)
 	llmOn     bool
-	llmProf   string // active LLM profile name (for llmrec tagging)
+	llmProf   string // active LLM profile name (for the llmrec tags)
 
-	// chatBusy guards the per-task main-agent run: the chat handler launches the
-	// agent on the server's background ctx (not the request ctx) and returns
-	// immediately, so a page reload / proxy timeout can't abort a live run. This
-	// map serializes turns per task — one main-agent run at a time per task, so
-	// concurrent messages don't corrupt the shared exp<id>-main transcript.
+	// chatBusy guards the main-agent run of each task. The chat handler starts the
+	// agent on the background ctx of the server (not the request ctx) and returns
+	// immediately. So a page reload or a proxy timeout cannot stop a live run.
+	// This map lets one main-agent run at a time occur for each task. So
+	// concurrent messages cannot damage the shared exp<id>-main transcript.
 	chatMu   sync.Mutex
 	chatBusy map[string]bool
-	// chatCancel holds the cancel func for each in-flight conversation run (keyed by
-	// convBusyKey), so a manual stop can abort JUST that session's agent run. Set/
-	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
-	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
+	// chatCancel holds the cancel func of each conversation run in progress (the
+	// key is convBusyKey). So a manual stop can stop ONLY the agent run of that
+	// session. The code sets and clears it with chatBusy under chatMu. A stop of a
+	// run does NOT change the P3 trigger queue: the drain goroutine goes on to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
 
-	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
-	// to a concurrency limit derived from the agent's policy: serial → limit 1 (+ optional
-	// merge); parallel → limit = trigger_max_parallel (0=∞), no merge. triggerActive
-	// counts in-flight runs per agent (replaces a boolean drain flag); a run's
-	// completion decrements it and re-pumps to fill the freed slot. triggerCfg caches
-	// the agent's last-read policy so the pump never queries the DB while holding queueMu.
-	// Distinct agents always run concurrently. Queue is in-memory (matches chatBusy); a
-	// restart drops pending fires — the scheduler re-fires from watermarks next tick.
+	// triggerQ keeps the P3 trigger fires of EACH AGENT. A "pump" for each agent
+	// starts runs up to a concurrency limit from the policy of the agent. Serial
+	// gives limit 1 (and an optional merge). Parallel gives the limit
+	// trigger_max_parallel (0=∞) and no merge. triggerActive counts the runs in
+	// progress of each agent (in place of a boolean drain flag). At the end of a
+	// run the code decreases it and pumps again to fill the free slot. triggerCfg
+	// keeps the last policy that the code read for the agent. So the pump never
+	// queries the DB while it holds queueMu. Different agents always run
+	// concurrently. The queue is in memory (as chatBusy). A restart drops the
+	// queued fires; the scheduler fires again from the watermarks at the next tick.
 	queueMu       sync.Mutex
 	triggerQ      map[string][]triggeredRun
 	triggerActive map[string]int
 	triggerCfg    map[string]triggerBehavior
 
-	// profChatAgents caches a per-profile ChatAgent (chat page), keyed by profile id.
-	// Built lazily on first use; invalidated when any profile is saved/activated/deleted
-	// so edits take effect.
+	// profChatAgents keeps a ChatAgent for each profile (chat page). The key is the
+	// profile ID. The code makes an entry at the first use. It clears the cache
+	// when a user saves, activates or deletes a profile, so the changes apply.
 	profMu         sync.Mutex
 	profChatAgents map[int64]*agent.ChatAgent // per-profile ChatAgent cache (chat page)
 
-	// provByProfile caches ONE provider per LLM profile id so every agent bound or
-	// pinned to the same profile shares a single provider instance — hence one rate
-	// limiter. applyLLM also resolves the persisted global-active profile through this
-	// cache, so global fallback and task chains do not accidentally double the
-	// configured request rate. Cleared on profile edits, then repopulated by active reapply.
+	// provByProfile keeps ONE provider for each LLM profile ID. Each agent with a
+	// binding or a pin to the same profile shares a single provider, so one rate
+	// limiter applies. applyLLM also gets the saved global active profile through
+	// this cache. So the global fallback and the task chains do not double the
+	// request rate of the settings by accident. A profile edit clears it, and the
+	// next apply of the active profile fills it again.
 	provCacheMu sync.Mutex
 	// routing reads LANTERN_MODEL_ROUTING.
 	routing       agent.RoutingSource
 	provByProfile map[int64]*provEntry
 	provCacheGen  uint64
-	// Quota histories survive provider/agent cache invalidation. Key 0 belongs
-	// to the non-persisted global config; persisted profiles use their DB IDs.
+	// The quota histories stay when the code clears the provider and agent caches.
+	// Key 0 is for the global config that is not saved; saved profiles use their DB IDs.
 	requestLimiters map[int64]*agent.RequestLimiter
 
-	// llmHealth is the process-wide circuit-breaker state for LLM failover.
-	// It deliberately lives OUTSIDE the provider caches: rebuilding the chain
-	// (saving an unrelated profile, flipping a setting) must not erase what we
-	// learned about which backends are out of credit / rate-limited.
+	// llmHealth is the circuit-breaker state of the process for LLM failover.
+	// It is OUTSIDE the provider caches on purpose. The code can build the chain
+	// again after the save of a different profile, or after a settings change.
+	// That must not erase the data about the backends with no credit or a rate limit.
 	llmHealth *llmpool.Registry
 
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
@@ -135,9 +140,9 @@ type Server struct {
 	proxyPoolWG       sync.WaitGroup
 	proxyPoolProbeSem chan struct{}
 	proxyPoolTickMu   sync.Mutex
-	// proxyProbe is injectable for deterministic reconnect race tests. Production
-	// servers leave it nil and use probeEgress directly.
-	proxyProbe   func(context.Context, string, string, []string, time.Duration) egressProbeResult
+	// proxyProbe lets the reconnect race tests give a fixed probe result. A real
+	// server keeps it nil and uses probeEgress directly.
+	proxyProbe   func(context.Context, string, string, []string, time.Duration) egressProbeResult // semscope: allow(NASA-P10-09) the reconnect race tests replace the egress probe; the tests in other files give a function
 	side         *sideQuestionState
 	runtimeHooks agent.RuntimeHooks
 	restart      restartSignal
@@ -148,14 +153,14 @@ type Server struct {
 type provEntry struct {
 	prov llm.Provider
 	cfg  agent.Config
-	// jev is retained in the cache entry so a cached chat provider can be
-	// returned without consulting the DB on every hot-path resolution.
+	// jev stays in the cache entry. Then the code can return a cached chat
+	// provider and not read the DB at each lookup on the hot path.
 	jev bool
 }
 
-// triggeredRun is one queued P3 trigger fire awaiting its turn for an agent.
-// taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
-// from the SAME task into one conversation before it starts (interval fires don't merge).
+// triggeredRun is one queued P3 trigger fire that waits for its turn on an agent.
+// With taskID and mergeable, the drainer can merge some event triggers (finding/goal)
+// of the SAME task into one conversation before it starts. Interval fires do not merge.
 type triggeredRun struct {
 	conversationID int64 // pre-created manual finding review; never coalesced
 
@@ -163,12 +168,16 @@ type triggeredRun struct {
 	title     string
 	message   string // event body (trigger text + tool/arguments/result etc.); excludes the task description/goal header
 	taskID    int64  // source task for finding/goal triggers; 0 for interval/none
-	taskDesc  string // task description (task-level, identical within a task); rendered only once when merging
-	taskGoal  string // task goal (task-level, identical within a task); rendered only once when merging
+	taskDesc  string // task description (task-level, identical within a task); shown only once in a merge
+	taskGoal  string // task goal (task-level, identical within a task); shown only once in a merge
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+// New makes the Server of m. It loads or makes the JWT key, and checks the CUE
+// contracts and the hardening settings. Then it connects the engine, seeds the
+// database defaults, and starts the background services under ctx.
+func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string) *Server {
+	assert.That(ctx != nil && m != nil, "context and manager must not be nil")
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -190,10 +199,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	m.SetTaskControlMutex(&s.concMu)
 	// Complete the server context before a goroutine starts to read it.
+	logCtx := ctx
 	if m.pg != nil {
 		domainReg := buildDomainReg(m.Assets())
 		s.runtimeHooks = newServerRuntimeHooks(m.pg, s.skillDir, m.dir, s.hostTools, domainReg, s.credentialWake)
-		s.ctx = agent.WithRuntimeHooks(s.ctx, s.runtimeHooks)
+		ctx = agent.WithRuntimeHooks(ctx, s.runtimeHooks)
+		s.ctx = ctx
 	}
 	s.initSideQuestions()
 	if m.pg != nil {
@@ -201,13 +212,35 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Fatalf("[auth] load HTTP Basic Auth: %v", err)
 		}
 	}
-	// The circuit-breaker threshold/cooldown are hot parameters on the failure path: push
-	// the global retry policy to the Registry once at startup, then again every time the
-	// policy is saved (saveLLMRetryPolicy).
+	// The threshold and the cooldown of the circuit breaker are hot parameters
+	// on the failure path. Send the global retry policy to the Registry once at
+	// startup, and again at each save of the policy (saveLLMRetryPolicy).
 	s.applyRetryPolicy()
-	// Every task uses a stable task router. An empty explicit chain is resolved by
-	// that router through Agent bindings and then the global provider, so adding a
-	// first chain to a running task takes effect on its very next LLM call.
+	s.connectEngine()
+	if m.pg != nil {
+		s.startDatabaseServices(ctx, logCtx)
+	}
+	s.applyStartupLLM()
+	s.restoreTaskRuntimes()
+	s.ensureProxySupervisor()
+	s.proxyPoolWG.Add(1)
+	go func() { defer s.proxyPoolWG.Done(); s.runProxyPoolSupervisor(ctx) }()
+	go s.reconcileConcurrency()
+	s.startTaskArchiveWorker()
+	if m.pg != nil {
+		s.seedCredentialProcessor()
+		go s.runCredentialProcessor()
+	}
+	s.wireInterceptReviewer() // the model approves a command that agrees with no intercept rule
+	return s
+}
+
+// connectEngine gives the engine its agent resolvers, its readiness check and its handlers.
+func (s *Server) connectEngine() {
+	assert.That(s.engine != nil && s.m != nil, "server engine and manager must not be nil")
+	// Each task uses a stable task router. For an empty explicit chain the router
+	// uses the agent bindings and then the global provider. So a first chain on
+	// a running task has an effect at its next LLM call.
 	s.engine.SetAuthoritativeAgentResolver(func(t *Task) (*agent.Planner, *agent.Worker) {
 		if !s.taskRuntimeAvailable(t, "planner", "worker") {
 			return nil, nil
@@ -218,8 +251,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.SetWorkerResolver(func(t *Task, slot WorkerSlot) (*agent.Worker, error) {
 		return s.workerForTaskSlot(t, slot)
 	})
-	// Global readiness (Ready()/llm_configured): a global active LLM provider is
-	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
+	// Global readiness (Ready()/llm_configured): applyLLM set a global active LLM
+	// provider. The run state of a task is separate (ReadyFor uses the resolver above).
 	s.engine.SetReadiness(func() bool {
 		s.cfgMu.Lock()
 		defer s.cfgMu.Unlock()
@@ -228,99 +261,83 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.SetProxyFailureHandler(s.handleProxyFailure)
 	s.engine.SetBudgetPauseHandler(s.pauseTaskForBudget)
 	s.engine.SetTierWorkerResolver(s.workerForTier)
-	if m.traffic != nil {
-		m.traffic.SetUpstreamFailureHandler(serverTrafficUpstreamObserver{server: s})
+	if s.m.traffic != nil {
+		s.m.traffic.SetUpstreamFailureHandler(serverTrafficUpstreamObserver{server: s})
 	}
-	// Wire DB-stored prompt templates into the agents (new design §3.3 / §5a). With no
-	// override row, agents keep their built-in defaults — behavior is unchanged.
-	if m.pg != nil {
-		seedTools(m.pg)            // built-in tools table: seed catalog (first-insert only)
-		seedPrompts(m.pg)          // seed built-in agents' default prompt bodies into agent_prompts (only when empty)
-		s.seedOrchestrationTools() // seed the P2 cross-task orchestration tools into the tools table (bindable per agent)
-		if err := s.seedFindingRetester(); err != nil {
-			log.Printf("[retester] seed: %v", err)
-		}
-		s.localizeSeededDefaults() // databases seeded by a Chinese-language build: switch stored prompts/tool text/rule names to English (one-shot)
-		go s.evidenceStore().RunGC(s.ctx)
-		s.seedPythonInterpreter() // custom script tools: detect the python interpreter at startup and persist it (only when empty)
-		// Calendar scheduler starts after persisted tasks are restored.
-		// Finding IM notification delivery engine. It runs alongside the Scheduler but is
-		// independent: notifications have a real-time requirement (3s) that differs from the
-		// triggers' business cadence, and a failure in one must not drag down the other; a
-		// stuck notification should not affect agent triggers.
-		go newNotifier(s).Run(s.ctx)
-		// Fill the tool cache for any enabled MCP that has none yet (notably the
-		// seeded browser MCP on first run). Async so it never blocks startup.
-		go s.discoverEmptyMCPsOnStartup()
-		s.logs = activeLogSink()
-		s.logs.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
+}
+
+// startDatabaseServices seeds the database defaults and starts the services
+// that need the database. The prompt templates in the database go to the
+// agents (design §3.3 / §5a). Without an override row, an agent keeps its
+// built-in default. The log sink uses logCtx, the context of New without the runtime hooks.
+func (s *Server) startDatabaseServices(ctx, logCtx context.Context) {
+	m := s.m
+	assert.That(m != nil && m.pg != nil, "server database must not be nil")
+	seedTools(m.pg)            // seed the catalog of the built-in tools table (first insert only)
+	seedPrompts(m.pg)          // seed the default prompts of the built-in agents into agent_prompts (only when empty)
+	s.seedOrchestrationTools() // seed the P2 tools that control other tasks into the tools table (bindable for each agent)
+	if err := s.seedFindingRetester(); err != nil {
+		log.Printf("[retester] seed: %v", err)
 	}
-	// precedence: persisted DB config > env.
+	s.localizeSeededDefaults() // one time: change the Chinese prompts, tool text and rule names of an old database to English
+	go s.evidenceStore().RunGC(ctx)
+	s.seedPythonInterpreter() // custom script tools: find the python interpreter at startup and keep it (only when empty)
+	// The calendar scheduler starts after the restore of the saved tasks.
+	// The engine that sends finding IM messages runs next to the Scheduler, but
+	// apart from it. Messages must go out in 3s, the triggers have their own
+	// rate, and a failure in one must not stop the other.
+	go newNotifier(s).Run(ctx)
+	// Fill the tool cache of each enabled MCP that has no tools yet (for example
+	// the seeded browser MCP at the first run). It runs apart, so it never blocks startup.
+	go s.discoverEmptyMCPsOnStartup()
+	s.logs = activeLogSink()
+	s.logs.SetDB(logCtx, m.pg) // restore the last 100 log rows and start the async save
+}
+
+// applyStartupLLM applies the saved LLM configuration of the database. Without
+// it, it applies the configuration of the environment. The database comes first.
+func (s *Server) applyStartupLLM() {
 	if cfg, ok := s.loadLLMConfig(); ok {
 		if err := s.applyLLM(cfg); err != nil {
 			log.Printf("[engine] saved LLM config init failed — engine idle: %v", err)
 		} else {
 			log.Printf("[engine] LLM configured from DB: %s / %s", cfg.Provider(), cfg.Model)
 		}
-	} else if cfg, ok := agent.FromEnv(); ok {
+		return
+	}
+	if cfg, ok := agent.FromEnv(); ok {
 		if err := s.applyLLM(cfg); err != nil {
 			log.Printf("[engine] env provider init failed — engine idle: %v", err)
 		} else {
 			log.Printf("[engine] LLM configured from env: %s / %s", cfg.Provider(), cfg.Model)
 		}
-	} else {
-		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
+		return
 	}
-	s.restoreTaskRuntimes()
-	s.ensureProxySupervisor()
-	s.proxyPoolWG.Add(1)
-	go func() { defer s.proxyPoolWG.Done(); s.runProxyPoolSupervisor(s.ctx) }()
-	go s.reconcileConcurrency()
-	s.startTaskArchiveWorker()
-	if m.pg != nil {
-		s.seedCredentialProcessor()
-		go s.runCredentialProcessor()
-	}
-	s.wireInterceptReviewer() // LLM fallback approval: commands that match no intercept rule are handed to the model to judge
-	return s
+	log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 }
 
-// Close waits for proxy pool supervision to stop before Manager closes the DB.
+// Close waits for the proxy pool supervisor to stop before the Manager closes the DB.
 func (s *Server) Close() {
 	if s != nil {
 		s.proxyPoolWG.Wait()
 	}
 }
 
-// Restored deadline and worker loops must inherit the same context as new tasks,
-// including the side-question checkpoint publisher installed during startup.
+// restoreTaskRuntimes starts the deadline and worker loops of the restored tasks.
+// They use the same context as new tasks, with the side-question checkpoint
+// publisher that startup added.
 func (s *Server) restoreTaskRuntimes() {
 	m := s.m
-	// reload tasks persisted on disk so the task list survives a restart, and
-	// restore persisted paused state (so a task paused before restart stays paused).
+	// Load the tasks on disk again, so the task list stays after a restart. Also
+	// restore the saved pause state: a task paused before the restart stays paused.
 	for _, t := range m.LoadExisting() {
-		lifecycle := t.lifecycleSnapshot()
-		// clear stale 'running' intents from a prior crash/restart (no live worker
-		// owns them) so they re-claim instead of spinning forever in the UI.
-		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
-			log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
-		}
-		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
-		}
-		// Task-level timeout: start a deadline coordinator for every non-terminal task that has
-		// a timeout, independent of the planner/worker loops, so even an inactive task is wrapped
-		// up when its deadline arrives after a restart (if the deadline has already passed, the
-		// wrap-up sequence runs immediately).
-		if !isTerminalStatus(lifecycle.Status) {
-			s.engine.startDeadlineCoordinator(s.ctx, t)
-		}
+		s.restoreTaskState(t)
 	}
 	go newScheduler(s).Run(s.ctx)
-	// Restore every task that had already been admitted before shutdown. Starting
-	// only the active UI task left other non-queued tasks counted as concurrency
-	// occupants without live loops, which could permanently block the persistent
-	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
+	// Restore each task that the scheduler admitted before the shutdown. When only
+	// the active UI task started, the other tasks out of the queue used concurrency
+	// slots without live loops. That could block the saved FIFO forever. Paused
+	// loops stay idle; the scheduler admits queued tasks later, when slots are free.
 	for _, t := range m.List() {
 		s.pauseTaskWithoutScope(t)
 		lifecycle := t.lifecycleSnapshot()
@@ -330,22 +347,84 @@ func (s *Server) restoreTaskRuntimes() {
 	}
 }
 
+// restoreTaskState resets the old running intents of t, restores its pause,
+// and starts its deadline coordinator.
+func (s *Server) restoreTaskState(t *Task) {
+	assert.That(t != nil && t.Store != nil, "restored task and its store must not be nil")
+	lifecycle := t.lifecycleSnapshot()
+	// Clear old 'running' intents of a crash or restart. No live worker owns them.
+	// Then a worker claims them again, and the UI does not show them forever.
+	n, err := t.Store.ResetRunningIntents()
+	if err != nil {
+		log.Printf("[engine] task %s reset leftover running intents: %v", t.ID, err)
+	}
+	if n > 0 {
+		log.Printf("[engine] task %s reset %d leftover running intents to open", t.ID, n)
+	}
+	if lifecycle.Paused {
+		s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+	}
+	// Task timeout: start a deadline coordinator for each task that is not
+	// terminal and has a timeout. It runs apart from the planner and worker
+	// loops, so an idle task also does its wrap-up at its deadline after a
+	// restart. When the deadline is already in the past, the wrap-up starts now.
+	if !isTerminalStatus(lifecycle.Status) {
+		s.engine.startDeadlineCoordinator(s.ctx, t)
+	}
+}
+
+// Handler returns the HTTP handler of the server. It has the /api routes behind
+// the hardening and auth middleware, and the /mcp endpoint. All other paths get a JSON 404.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.registerSideRoutes(mux)
 
+	s.registerAuthRoutes(mux)
+	s.registerSystemRoutes(mux)
+	s.registerTaskRoutes(mux)
+	s.registerTaskArchiveRoutes(mux)
+	s.registerTaskWorkRoutes(mux)
+	s.registerLLMAssetRoutes(mux)
+	s.registerExplorationRoutes(mux)
+	s.registerRecordRoutes(mux)
+	s.registerSettingsRoutes(mux)
+	s.registerManagementRoutes(mux)
+	s.registerResourceRoutes(mux)
+	s.registerInterceptRoutes(mux)
+
+	// /api/* goes through hardened headless middleware and auth; all other non-/mcp paths return JSON 404.
+	api := s.hardenAPI(s.requireAuth(mux))
+	root := http.NewServeMux()
+	root.Handle("/api/", api)
+	root.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeErr(w, http.StatusNotFound, "not found")
+	})
+	// /mcp is outside the Basic Auth gate on purpose. An external MCP client has
+	// one Authorization header, and it carries the access token. So it cannot
+	// satisfy both. The endpoint checks access tokens only.
+	top := http.NewServeMux()
+	top.HandleFunc(mcpEndpointPath, s.serveMCP)
+	top.Handle("/", s.requireBasicAuth(root))
+	return top
+}
+
+// registerAuthRoutes registers the auth routes. requireAuth does not ask for a JWT on them.
+func (s *Server) registerAuthRoutes(mux *http.ServeMux) {
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
-	mux.HandleFunc("GET /api/basic-auth/check", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/basic-auth/check", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /api/settings/basic-auth", s.getBasicAuthSettings)
 	mux.HandleFunc("PUT /api/settings/basic-auth", s.saveBasicAuthSettings)
+}
 
+// registerSystemRoutes registers the health, version, stats, log and backup routes.
+func (s *Server) registerSystemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/version", s.version)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -354,11 +433,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
 
-	// One-click backup / restore (data migration). A restore replaces all data and restarts, so it is likewise open only to a logged-in administrator.
+	// One-click backup and restore (to move the data). A restore replaces all data and restarts.
+	// So it is also open only to an administrator who logged in.
 	mux.HandleFunc("GET /api/system/backup/status", s.backupStatus)
 	mux.HandleFunc("GET /api/system/backup/export", s.backupExport)
 	mux.HandleFunc("POST /api/system/backup/restore", s.backupRestore)
+}
 
+// registerTaskRoutes registers the routes of tasks, schedules, categories and templates.
+func (s *Server) registerTaskRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/schedules", s.listSchedules)
@@ -385,6 +468,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	mux.HandleFunc("GET /api/tasks/{id}/scope-policy", s.getTaskScope)
 	mux.HandleFunc("PUT /api/tasks/{id}/scope-policy", s.setTaskScope)
+}
+
+// registerTaskArchiveRoutes registers the routes of task intercept rules, archives, coverage and assets.
+func (s *Server) registerTaskArchiveRoutes(mux *http.ServeMux) {
 	// task-level asset intercept/allow rules
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
@@ -402,8 +489,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
-	// Asset relationships are read directly from the asset store. This action
-	// only runs the topology explanation and produces the asset/network reports.
+	// The UI reads the asset relations directly from the asset store. This action
+	// only runs the topology text and makes the asset and network reports.
 	mux.HandleFunc("POST /api/tasks/{id}/topology-mapping", s.taskAssetMapping)
 	mux.HandleFunc("GET /api/tasks/{id}/topology-mapping/status", s.taskAssetMappingStatus)
 	// Keep the old paths for clients from earlier builds.
@@ -413,7 +500,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
 	mux.HandleFunc("GET /api/tasks/{id}/intent-assets", s.taskIntentAssets)
+}
 
+// registerTaskWorkRoutes registers the routes of task files, the workspace, scope, goals, constraints and intents.
+func (s *Server) registerTaskWorkRoutes(mux *http.ServeMux) {
 	// workspace file manager (operates on workDir)
 	mux.HandleFunc("GET /api/tasks/{id}/files", s.taskFilesList)
 	mux.HandleFunc("GET /api/tasks/{id}/files/all", s.taskFilesAll)
@@ -432,14 +522,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
-	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // goal management: list all goals of this task
-	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // goal management: manually add a goal (revives the task)
-	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // goal management: edit a goal (revives the task)
-	mux.HandleFunc("DELETE /api/tasks/{id}/goals/{gid}", s.deleteGoal)             // goal management: hard-delete a goal (no revival)
-	mux.HandleFunc("GET /api/tasks/{id}/constraints", s.listConstraints)           // constraint management: list this task's operation constraints
-	mux.HandleFunc("POST /api/tasks/{id}/constraints", s.addConstraint)            // constraint management: add a constraint (does not notify the planner)
-	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // constraint management: edit a constraint
-	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // constraint management: delete a constraint
+	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // goals: list all goals of this task
+	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // goals: manually add a goal (starts the task again)
+	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // goals: edit a goal (starts the task again)
+	mux.HandleFunc("DELETE /api/tasks/{id}/goals/{gid}", s.deleteGoal)             // goals: hard-delete a goal (does not start the task again)
+	mux.HandleFunc("GET /api/tasks/{id}/constraints", s.listConstraints)           // constraints: list the operation constraints of this task
+	mux.HandleFunc("POST /api/tasks/{id}/constraints", s.addConstraint)            // constraints: add a constraint (does not wake the planner)
+	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // constraints: edit a constraint
+	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // constraints: delete a constraint
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
 	mux.HandleFunc("POST /api/tasks/{id}/resume", s.resumeTask)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
@@ -449,7 +539,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/rerun", s.rerunIntent)    // rerun a single blocked/exhausted/stopped intent
 	mux.HandleFunc("POST /api/tasks/{id}/intents/rerun-blocked", s.rerunBlocked) // batch-rerun all blocked intents of this task
 	mux.HandleFunc("POST /api/active", s.setActive)
+}
 
+// registerLLMAssetRoutes registers the routes of the global LLM, assets and companies.
+func (s *Server) registerLLMAssetRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
@@ -469,7 +562,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/companies/{id}/scope", s.addCompanyScope)
 	mux.HandleFunc("PUT /api/companies/{id}/auth", s.setCompanyAuth)
 	mux.HandleFunc("POST /api/companies/reattribute", s.reattribute)
+}
 
+// registerExplorationRoutes registers the routes of the exploration graph, findings, cases and tokens.
+func (s *Server) registerExplorationRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
 	mux.HandleFunc("GET /api/exploration/findings", s.findings)
 	mux.HandleFunc("DELETE /api/exploration/findings", s.deleteFindings)
@@ -510,8 +606,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/tokens", s.tokenStats)
 	mux.HandleFunc("GET /api/tokens/daily", s.tokenDailyStats)
 	mux.HandleFunc("GET /api/tokens/conversations", s.conversationTokens)
-	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // global llm_usage aggregation (new dashboard view)
+	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // global llm_usage totals (new dashboard view)
+}
 
+// registerRecordRoutes registers the routes of audit, traffic, commands, LLM records and intelligence.
+func (s *Server) registerRecordRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
@@ -547,11 +646,15 @@ func (s *Server) Handler() http.Handler {
 		r.SetPathValue("scope", "assets")
 		s.getIntelligence(w, r)
 	})
+}
+
+// registerSettingsRoutes registers the routes of settings, IM messages, proxies, the report and chat.
+func (s *Server) registerSettingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
-	// Finding IM notifications. Channels are a "multi-instance, each with its own filter
-	// rules" resource, so they get their own group of REST endpoints rather than being
-	// squeezed into the flat /api/settings key-value store.
+	// Finding IM messages. A channel is a resource with many instances, each with its
+	// own filter rules. So channels get their own group of REST endpoints, not a place
+	// in the flat /api/settings key-value store.
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
 	mux.HandleFunc("GET /api/notify/channels", s.notifyListChannels)
 	mux.HandleFunc("POST /api/notify/channels", s.notifyCreateChannel)
@@ -574,11 +677,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
 	mux.HandleFunc("POST /api/chat", s.chat)
-	mux.HandleFunc("POST /api/chat/upload", s.chatUpload) // method-1 file upload: lands in the session/task working dir under uploads/
+	mux.HandleFunc("POST /api/chat/upload", s.chatUpload) // method-1 file upload: the file goes to uploads/ in the work directory of the session or task
 	mux.HandleFunc("GET /api/tasks/{id}/chat/status", s.taskChatStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/chat/stop", s.stopChat)
+}
 
-	// --- management backend API (PostgreSQL data source; new database & management backend design) ---
+// registerManagementRoutes registers the admin routes of conversations, agents and tools (PostgreSQL data source).
+func (s *Server) registerManagementRoutes(mux *http.ServeMux) {
+	// --- admin backend API (PostgreSQL data source; the new database and admin backend design) ---
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.pgDeleteTask)
 	// Agents
 	// conversations (chat page)
@@ -623,6 +729,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tools/custom/{key}", s.pgDeleteCustomTool)
 	mux.HandleFunc("POST /api/settings/python/detect", s.pgDetectPython)
 	mux.HandleFunc("POST /api/tools/{key}/reset", s.pgResetTool)
+}
+
+// registerResourceRoutes registers the routes of MCP, the MCP server, sync, skills, visibility and LLM profiles.
+func (s *Server) registerResourceRoutes(mux *http.ServeMux) {
 	// MCP CRUD
 	mux.HandleFunc("GET /api/mcp", s.pgListMCP)
 	mux.HandleFunc("POST /api/mcp", s.pgSaveMCP)
@@ -660,7 +770,7 @@ func (s *Server) Handler() http.Handler {
 	// MCP resource-side visibility (the more specific skill routes match first)
 	mux.HandleFunc("GET /api/visibility/{kind}/{id}", s.pgResourceVisibility)
 	mux.HandleFunc("POST /api/visibility/toggle", s.pgToggleVisibility)
-	// Skill visibility (by name; more specific, takes precedence over the wildcard routes above)
+	// Skill visibility (by name; more specific, so it comes before the wildcard routes above)
 	mux.HandleFunc("GET /api/visibility/skill/{name}", s.pgSkillVisibility)
 	mux.HandleFunc("POST /api/visibility/skill/toggle", s.pgToggleSkillVisibility)
 	// LLM multi-profile
@@ -673,15 +783,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/pool", s.pgLLMPoolStatus)
 	mux.HandleFunc("POST /api/llm/pool/reset", s.pgLLMPoolReset)
 	mux.HandleFunc("POST /api/llm/models", s.pgListModels)
+}
 
-	// intercept rule management
+// registerInterceptRoutes registers the routes of intercept rules, asset intercept rules and pending intercepts.
+func (s *Server) registerInterceptRoutes(mux *http.ServeMux) {
+	// intercept rules
 	mux.HandleFunc("GET /api/intercept/rules", s.interceptListRules)
 	mux.HandleFunc("POST /api/intercept/rules", s.interceptCreateRule)
 	mux.HandleFunc("PUT /api/intercept/rules/{id}", s.interceptUpdateRule)
 	mux.HandleFunc("DELETE /api/intercept/rules/{id}", s.interceptDeleteRule)
 	mux.HandleFunc("POST /api/intercept/rules/{id}/toggle", s.interceptToggleRule)
 
-	// asset intercept rule management (global blacklist: domain/IP/URL/CIDR)
+	// asset intercept rules (global blacklist: domain/IP/URL/CIDR)
 	mux.HandleFunc("GET /api/asset-intercept/rules", s.assetInterceptListRules)
 	mux.HandleFunc("POST /api/asset-intercept/rules", s.assetInterceptCreateRule)
 	mux.HandleFunc("PUT /api/asset-intercept/rules/{id}", s.assetInterceptUpdateRule)
@@ -701,33 +814,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/judge", s.interceptGetJudgeConfig)
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // cumulative token usage of the fallback approval
-
-	// /api/* goes through hardened headless middleware and auth; all other non-/mcp paths return JSON 404.
-	api := s.hardenAPI(s.requireAuth(mux))
-	root := http.NewServeMux()
-	root.Handle("/api/", api)
-	root.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		writeErr(w, http.StatusNotFound, "not found")
-	})
-	// /mcp sits outside the Basic Auth gate on purpose: an external MCP client has
-	// one Authorization header and it carries the access token, so it could never
-	// satisfy both. The endpoint authenticates with access tokens only.
-	top := http.NewServeMux()
-	top.HandleFunc(mcpEndpointPath, s.serveMCP)
-	top.Handle("/", s.requireBasicAuth(root))
-	return top
 }
 
 // --- handlers ---
 
 // health requires the optional Basic Auth gate but no admin JWT, and exposes no application fingerprints.
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// version is protected by the normal JWT middleware and optional Basic Auth gate.
-func (s *Server) version(w http.ResponseWriter, r *http.Request) {
+// version is behind the normal JWT middleware and the optional Basic Auth gate.
+func (s *Server) version(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"version": BuildVersion})
 }
@@ -738,8 +836,17 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // findings only (facts are a separate KindFact and stay out of the report)
-	counts, _ := s.m.Assets().CountsByType()
+	// Only findings: facts are a different KindFact and stay out of the report.
+	findings, err := t.Store.ListByKind(db.KindFinding, 1000)
+	if err != nil {
+		// The report shows no findings when the read fails.
+		log.Printf("[report] task %s list findings: %v", strconv.Quote(t.ID), err)
+	}
+	counts, err := s.m.Assets().CountsByType()
+	if err != nil {
+		// The report shows no asset counts when the read fails.
+		log.Printf("[report] asset counts: %v", err)
+	}
 	if counts == nil {
 		counts = map[string]int{}
 	}
@@ -749,7 +856,9 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
-	_, _ = w.Write([]byte(md))
+	if _, err := io.WriteString(w, md); err != nil {
+		log.Printf("[report] write the report: %v", err)
+	}
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
@@ -762,17 +871,17 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 // gc is a no-op stub (GC not yet implemented in the new asset store).
-func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
+func (s *Server) gc(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"removed": 0})
 }
 
 // --- utils ---
 
-// cors answers with a wildcard origin and never allows credentials, so a page on
-// another origin cannot read API responses with the operator's cookies. Upstream
-// v0.3.32 reflected any loopback origin with Access-Control-Allow-Credentials for
-// its development setup; that would let any page served from another local port
-// drive the admin API, so it is not carried here.
+// cors answers with a wildcard origin and never allows credentials. So a page
+// of a different origin cannot read API responses with the cookies of the operator.
+// For its development setup, upstream v0.3.32 sent back each loopback origin with
+// Access-Control-Allow-Credentials. With that, each page from a different local
+// port can drive the admin API, so this code does not keep it.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -789,7 +898,9 @@ func cors(next http.Handler) http.Handler {
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("[http] write the JSON response: %v", err)
+	}
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
