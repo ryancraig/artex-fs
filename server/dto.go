@@ -3,15 +3,17 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/fingerprint"
 	"github.com/infrashift/lantern/traffic"
 )
 
-// DTO/serialization layer: each handler emits EXACTLY the frontend's spec shapes
+// DTO layer: each handler writes EXACTLY the shapes of the frontend spec
 // (lantern/web/src/lib/types.ts). These reshape db package structs so the
 // internal DB model never leaks over the API. The db structs and the frontend are
 // the canonical contracts; this file maps one onto the other.
@@ -20,8 +22,8 @@ func i64s(v int64) string { return strconv.FormatInt(v, 10) }
 
 func rfc3339(t time.Time) string { return t.Format(time.RFC3339) }
 
-// rawString stringifies a json.RawMessage, returning "" for empty/nil so omitempty
-// fields drop out.
+// rawString gives a json.RawMessage as a string. It gives "" for an empty or nil
+// value, so omitempty fields drop out.
 func rawString(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -29,7 +31,7 @@ func rawString(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
+// TaskDTO is the frontend "Task": created_at as RFC3339, plus a derived status.
 type TaskDTO struct {
 	DistinctFindings *db.FindingDistinctStats `json:"distinct_findings,omitempty"`
 
@@ -56,7 +58,7 @@ type TaskDTO struct {
 	PauseReason        string             `json:"pause_reason,omitempty"`
 	Reconnect          *ProxyReconnectDTO `json:"reconnect,omitempty"`
 	Queued             bool               `json:"queued"`
-	Tokens             TokenTotalDTO      `json:"tokens"` // whole-task token consumption
+	Tokens             TokenTotalDTO      `json:"tokens"` // tokens that the whole task used
 	GoalsTotal         int                `json:"goals_total"`
 	GoalsMet           int                `json:"goals_met"`
 	InFlight           int                `json:"in_flight"`                // number of running Workers (intents with state=running)
@@ -69,10 +71,10 @@ type TaskDTO struct {
 	SourceTaskIDs      []string           `json:"source_task_ids"`
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // asset-coverage feature switch (fixed at creation)
+	CoverageEnabled    bool               `json:"coverage_enabled"` // asset-coverage feature switch (the task create sets it)
 	ShareGlobalAssets  bool               `json:"share_global_assets"`
 	WorkerCount        int                `json:"worker_count"`        // Worker count for this task; 0 = use the global default
-	WorkerActualCount  int                `json:"worker_actual_count"` // live pool loops, including draining workers
+	WorkerActualCount  int                `json:"worker_actual_count"` // live pool loops, with the workers that drain
 	WorkerTargetCount  int                `json:"worker_target_count"` // desired worker slots
 
 	NoResultSeconds     int    `json:"no_result_seconds"`
@@ -83,6 +85,7 @@ type TaskDTO struct {
 	Scope json.RawMessage `json:"scope,omitempty"`
 }
 
+// ProxyReconnectDTO is the proxy reconnect state of a task.
 type ProxyReconnectDTO struct {
 	Attempt   int    `json:"attempt"`
 	Max       int    `json:"max"`
@@ -100,6 +103,7 @@ type FindingSeverityDTO struct {
 }
 
 func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
+	assert.That(dto != nil, "task DTO must not be nil")
 	if dto == nil || len(blockers) == 0 {
 		return
 	}
@@ -130,6 +134,7 @@ func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
 }
 
 func taskDTO(t *Task, status string) TaskDTO {
+	assert.That(t != nil, "task must not be nil")
 	lifecycle := t.lifecycleSnapshot()
 	runSeconds := taskRunSeconds(lifecycle.ActiveRunSeconds, lifecycle.RunSegmentStartedAt, time.Now().Unix(), status, lifecycle.Paused, lifecycle.Queued)
 	llmState := t.llmStateSnapshot()
@@ -185,7 +190,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 	}
 }
 
-// completedRFC renders a unix completion time as RFC3339, or "" when unset (0).
+// completedRFC gives a unix finish time as RFC3339, or "" when it is not set (0).
 func completedRFC(unix int64) string {
 	if unix == 0 {
 		return ""
@@ -193,7 +198,7 @@ func completedRFC(unix int64) string {
 	return rfc3339(time.Unix(unix, 0))
 }
 
-// ---- TrafficExchange (frontend "TrafficExchange") ---- ts as RFC3339.
+// TrafficExchangeDTO is the frontend "TrafficExchange", with ts as RFC3339.
 type TrafficExchangeDTO struct {
 	ID          string `json:"id"`
 	TS          string `json:"ts"`
@@ -219,11 +224,11 @@ func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 			RespLen:     e.RespLen,
 		})
 	}
+	assert.That(len(out) == len(ex), "each input must have one output")
 	return out
 }
 
-// ---- TaskNode (frontend "TaskNode") — frontier, intents, exploration graph nodes ----
-
+// TaskNodeDTO is the frontend "TaskNode": frontier, intents, and exploration graph nodes.
 type TaskNodeDTO struct {
 	ID           string `json:"id"`
 	Type         string `json:"type"` // db Node.Kind
@@ -234,10 +239,11 @@ type TaskNodeDTO struct {
 	TS           string `json:"ts"`
 	SourceTaskID string `json:"source_task_id,omitempty"`
 	Inherited    bool   `json:"inherited,omitempty"`
-	DeleteReason string `json:"delete_reason,omitempty"` // deletion reason when the intent is soft-deleted (state='deleted')
+	DeleteReason string `json:"delete_reason,omitempty"` // delete reason when the intent is soft-deleted (state='deleted')
 }
 
 func taskNodeDTO(n *db.Node) TaskNodeDTO {
+	assert.That(n != nil, "node must not be nil")
 	d := TaskNodeDTO{
 		ID:           i64s(n.ID),
 		Type:         n.Kind,
@@ -255,8 +261,8 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 	return d
 }
 
-// GoalDTO is a goal node with its payload unpacked into text/vulnclass — the shape
-// the Overview "Goal management" UI works with (vs TaskNodeDTO which carries raw payload JSON).
+// GoalDTO is a goal node with its payload unpacked into text/vulnclass. The goal panel
+// of the Overview UI uses this shape. TaskNodeDTO has the raw payload JSON.
 type GoalDTO struct {
 	ID        string `json:"id"`
 	Text      string `json:"text"`
@@ -267,11 +273,14 @@ type GoalDTO struct {
 }
 
 func goalDTO(n *db.Node) GoalDTO {
+	assert.That(n != nil, "goal node must not be nil")
 	var p struct {
 		Text      string `json:"text"`
 		VulnClass string `json:"vulnclass"`
 	}
-	_ = json.Unmarshal(n.Payload, &p)
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		log.Printf("[dto] goal %d payload: %v", n.ID, err)
+	}
 	return GoalDTO{
 		ID:        i64s(n.ID),
 		Text:      p.Text,
@@ -287,10 +296,11 @@ func goalDTOs(in []*db.Node) []GoalDTO {
 	for _, n := range in {
 		out = append(out, goalDTO(n))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
-// ConstraintDTO is one operation constraint (allow/deny) for the Overview "Constraint management" UI.
+// ConstraintDTO is one operation constraint (allow/deny) for the constraint panel of the Overview UI.
 type ConstraintDTO struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"` // allow | deny
@@ -304,11 +314,11 @@ func taskNodeDTOs(in []*db.Node) []TaskNodeDTO {
 	for _, n := range in {
 		out = append(out, taskNodeDTO(n))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
-// ---- Edge (frontend "Edge") — exploration edges and asset edges ----
-
+// EdgeDTO is the frontend "Edge": exploration edges and asset edges.
 type EdgeDTO struct {
 	Src string `json:"src"`
 	Dst string `json:"dst"`
@@ -324,11 +334,11 @@ func edgeDTOs(in []db.Edge) []EdgeDTO {
 	for _, e := range in {
 		out = append(out, edgeDTO(e))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
-// ---- Coverage asset references ----
-
+// CoverageAssetRefDTO is one asset reference of the coverage view.
 type CoverageAssetRefDTO struct {
 	ID           int64  `json:"id"`
 	Kind         string `json:"kind"`
@@ -348,8 +358,7 @@ func coverageAssetRefDTO(ref db.AssetRef) CoverageAssetRefDTO {
 	return out
 }
 
-// ---- Finding (frontend "Finding") ----
-
+// FindingDTO is the frontend "Finding".
 type FindingDTO struct {
 	CaseID    string  `json:"case_id,omitempty"`
 	MemberIDs []int64 `json:"member_ids,omitempty"`
@@ -363,7 +372,7 @@ type FindingDTO struct {
 	ID                   string `json:"id"`
 	FindingID            string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
 	VulnClass            string `json:"vulnclass"`
-	Name                 string `json:"name,omitempty"` // finding name; when empty the frontend falls back to showing vulnclass
+	Name                 string `json:"name,omitempty"` // finding name; when empty, the frontend shows vulnclass
 	Severity             string `json:"severity"`       // critical | high | medium | low
 	Status               string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	Summary              string `json:"summary"`
@@ -384,15 +393,16 @@ type FindingDTO struct {
 	TS       string               `json:"ts"`
 }
 
-// FindingAssetDTO is one asset a finding is anchored to, pre-labelled for display.
+// FindingAssetDTO is one anchor asset of a finding, with a label for display.
 type FindingAssetDTO struct {
 	ID    string `json:"id"`
 	Type  string `json:"type"`
 	Label string `json:"label"`
 }
 
-// assetLabel renders an asset's most identifying field for compact display.
+// assetLabel gives the field that best names an asset, for a compact display.
 func assetLabel(a *db.Asset) string {
+	assert.That(a != nil, "asset must not be nil")
 	switch {
 	case a.URL != "":
 		if a.Method != "" {
@@ -434,8 +444,11 @@ type findingPayload struct {
 }
 
 func findingDTO(n *db.Node) FindingDTO {
+	assert.That(n != nil, "finding node must not be nil")
 	var p findingPayload
-	_ = json.Unmarshal(n.Payload, &p)
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		log.Printf("[dto] finding %d payload: %v", n.ID, err)
+	}
 	d := FindingDTO{
 		ID:        i64s(n.ID),
 		VulnClass: p.VulnClass,
@@ -454,13 +467,14 @@ func findingDTO(n *db.Node) FindingDTO {
 	return d
 }
 
-// findingDTOsForTask converts a task's finding nodes to DTOs, stamping each with
-// the owning task's id/description so the global Findings page can group across tasks.
-// meta maps node id → the standalone findings row (id + status + asset ids), so the
-// per-task view shows the same triage state and anchored assets as the global page;
-// nodes with no row keep the 'pending' default and no finding_id (not editable).
-// assets pre-resolves the anchored asset rows for label rendering.
+// findingDTOsForTask converts the finding nodes of a task to DTOs. It puts the id and
+// description of the task on each DTO, so the global Findings page can group across tasks.
+// meta maps a node id to the standalone findings row (id + status + asset ids).
+// So the task view shows the same triage state and anchor assets as the global page.
+// Nodes with no row keep the 'pending' default and no finding_id (not editable).
+// assets holds the anchor asset rows for the labels.
 func findingDTOsForTask(t *Task, in []*db.Node, meta map[int64]db.FindingMeta, assets map[int64]*db.Asset) []FindingDTO {
+	assert.That(t != nil, "task must not be nil")
 	return findingDTOsForOwner(t.ID, t.Description, in, meta, assets)
 }
 
@@ -480,11 +494,12 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 		}
 		out = append(out, d)
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
-// findingAssetDTOs maps anchored asset ids to display DTOs, skipping ids whose
-// asset row is missing (e.g. deleted).
+// findingAssetDTOs maps anchor asset ids to display DTOs. It skips an id when its
+// asset row is not there (for example, deleted).
 func findingAssetDTOs(ids []int64, assets map[int64]*db.Asset) []FindingAssetDTO {
 	var out []FindingAssetDTO
 	for _, aid := range ids {
@@ -496,8 +511,9 @@ func findingAssetDTOs(ids []int64, assets map[int64]*db.Asset) []FindingAssetDTO
 }
 
 // findingFromDB converts a standalone DBFinding row to a FindingDTO. task_id and
-// task_description are empty when the originating task has been deleted (NULL).
+// task_description are empty when the source task is gone (NULL).
 func findingFromDB(f *db.Finding, assets map[int64]*db.Asset) FindingDTO {
+	assert.That(f != nil, "finding must not be nil")
 	status := f.Status
 	if status == "" {
 		status = db.FindingPending
@@ -536,8 +552,7 @@ func findingFromDB(f *db.Finding, assets map[int64]*db.Asset) FindingDTO {
 	return d
 }
 
-// ---- Activity (frontend "Activity") ----
-
+// ActivityDTO is the frontend "Activity".
 type ActivityDTO struct {
 	Seq          int64           `json:"seq"`                 // db Activity.ID
 	IntentID     string          `json:"intent_id,omitempty"` // db NodeID
@@ -595,11 +610,11 @@ func activityDTOs(in []db.Activity) []ActivityDTO {
 	for _, a := range in {
 		out = append(out, activityDTO(a))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
-// ---- Agent (frontend "Agent") — string id ----
-
+// AgentDTO is the frontend "Agent", with a string id.
 type AgentDTO struct {
 	ID               string `json:"id"`
 	Key              string `json:"key"`
@@ -613,7 +628,7 @@ type AgentDTO struct {
 	WebSearch        bool   `json:"web_search"`
 	InteractiveShell bool   `json:"interactive_shell"`
 	LLMProfileID     *int64 `json:"llm_profile_id"` // bound LLM profile; null = follow the task/global setting
-	// P3 trigger post-processing policy (only meaningful for custom agents).
+	// P3 trigger policy after the run (only custom agents use it).
 	TriggerRunMode     string `json:"trigger_run_mode"`
 	TriggerMergeMode   string `json:"trigger_merge_mode"`
 	TriggerMaxParallel int    `json:"trigger_max_parallel"`
@@ -624,6 +639,7 @@ type AgentDTO struct {
 }
 
 func agentDTO(a *db.Agent) AgentDTO {
+	assert.That(a != nil, "agent must not be nil")
 	return AgentDTO{
 		ID:                 i64s(a.ID),
 		Key:                a.Key,
@@ -648,11 +664,11 @@ func agentDTOs(in []*db.Agent) []AgentDTO {
 	for _, a := range in {
 		out = append(out, agentDTO(a))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
-// ---- LLMProfile (frontend "LLMProfile") — string id ----
-
+// LLMProfileDTO is the frontend "LLMProfile", with a string id.
 type LLMProfileDTO struct {
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
@@ -667,33 +683,34 @@ type LLMProfileDTO struct {
 	ThinkingType    string  `json:"thinking_type"`
 	ReasoningEffort string  `json:"reasoning_effort"`
 	IsDefault       bool    `json:"is_default"`
-	// Failover parameters: a larger priority is picked first (the active profile is
-	// always the head of the chain); pool_exclude=true keeps the profile out of the
-	// failover targets, though an agent/task can still bind it explicitly.
+	// Failover parameters: the chain tries a larger priority first, and the active
+	// profile is always the head of the chain. pool_exclude=true keeps the profile out
+	// of the failover targets, but an agent or task can still bind it explicitly.
 	Priority    int  `json:"priority"`
 	PoolExclude bool `json:"pool_exclude"`
-	// Transport mode: true = streaming (SSE) | false = non-streaming. No omitempty: false
-	// must appear in the response, otherwise the frontend cannot read "non-streaming" and
-	// the switch falls back to the streaming default.
+	// Transport mode: true = SSE stream | false = no stream. No omitempty: false
+	// must be in the response. If not, the frontend cannot read "no stream", and
+	// the switch goes back to the stream default.
 	Streaming bool `json:"streaming"`
 	// Output cap for a single reply (0 = not sent, the provider default applies), and
-	// which request field name carries it ('' = max_tokens | 'max_completion_tokens';
-	// only meaningful for the openai format).
+	// the request field name that carries it ('' = max_tokens | 'max_completion_tokens').
+	// Only the openai format uses the field name.
 	MaxTokens      int    `json:"max_tokens"`
 	MaxTokensField string `json:"max_tokens_field"`
 	// Custom session header name: when non-empty every request carries this HTTP header,
 	// whose value is the session id of the current conversation/intent. '' = not sent.
-	// For gateways that do prompt caching / sticky routing keyed on a session-id header.
+	// Gateways use it as the key of a prompt cache or of sticky routes.
 	SessionHeaderKey string `json:"session_header_key"`
-	// This profile's retry overrides (connect / empty response / same-provider safety
-	// window). Per item, attempts: 0 = inherit the global policy | -1 = disable retries
-	// at that layer | >0 = attempt count; interval_ms: 0 = default exponential backoff |
-	// >0 = use that fixed interval in milliseconds. All 0 = follow the global policy
-	// entirely, i.e. the historical behaviour.
+	// The retry overrides of this profile (connect / empty response / same-provider safety
+	// window). For each item, attempts: 0 = use the global policy | -1 = no retries
+	// at that layer | >0 = number of tries. interval_ms: 0 = default exponential backoff |
+	// >0 = use that fixed interval in milliseconds. All 0 = use only the global policy,
+	// as in the old behaviour.
 	Retry db.RetryOverride `json:"retry"`
 }
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
+	assert.That(p != nil, "LLM profile must not be nil")
 	return LLMProfileDTO{
 		ID:               i64s(p.ID),
 		Name:             p.Name,
@@ -723,6 +740,7 @@ func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
 	for _, p := range in {
 		out = append(out, llmProfileDTO(p))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }
 
@@ -732,5 +750,6 @@ func idStrings(in []int64) []string {
 	for _, v := range in {
 		out = append(out, i64s(v))
 	}
+	assert.That(len(out) == len(in), "each input must have one output")
 	return out
 }

@@ -26,7 +26,7 @@ import (
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
-// calls, so judge spend can be queried apart from the worker/planner/main lanes.
+// calls, so a query can find the judge spend apart from the worker/planner/main lanes.
 const judgeWorkerLane = "judge"
 
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
@@ -40,7 +40,7 @@ func (s *Server) chatGuard() *guard.Guard {
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
 // judge runs only on tool calls that matched no rule (see intercept.Judge). It
 // resolves the configured judge profile (0 → active/default), builds a provider,
-// runs a one-shot JSON classification with an explanation for every verdict.
+// and runs one JSON verdict call that tells the reason for each verdict.
 func (s *Server) wireInterceptReviewer() {
 	s.m.interceptor.SetReviewer(serverInterceptReviewer{server: s})
 }
@@ -131,8 +131,8 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 	return answer.Verdict(), nil
 }
 
-// judgeModel makes one short call: no thinking, a low temperature and a limit
-// that has space for the explanation and the end of the JSON object.
+// judgeModel makes one short call: no thinking and a low temperature.
+// Its token limit has space for the reason and the end of the JSON object.
 type judgeModel struct {
 	prov   llm.Provider
 	system string
@@ -167,7 +167,8 @@ func (m judgeModel) Answer(ctx context.Context, messages []llm.Message, repair b
 
 // --- intercept rule CRUD ---
 
-func (s *Server) interceptListRules(w http.ResponseWriter, r *http.Request) {
+func (s *Server) interceptListRules(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -184,6 +185,7 @@ func (s *Server) interceptListRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -207,6 +209,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -235,6 +238,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -253,6 +257,7 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -280,6 +285,7 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 // --- pending (ask) ---
 
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -305,6 +311,7 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptPendingSummary(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -331,6 +338,7 @@ func (s *Server) interceptPendingSummary(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -353,6 +361,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -369,9 +378,9 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
-		items, err := pg.ListTaskInterceptsLimit(taskID, 200)
-		if err != nil {
-			writeErr(w, 500, err.Error())
+		items, listErr := pg.ListTaskInterceptsLimit(taskID, 200)
+		if listErr != nil {
+			writeErr(w, 500, listErr.Error())
 			return
 		}
 		if items == nil {
@@ -390,6 +399,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -401,9 +411,9 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
-		items, err := pg.ListAllIntercepts(200)
-		if err != nil {
-			writeErr(w, 500, err.Error())
+		items, listErr := pg.ListAllIntercepts(200)
+		if listErr != nil {
+			writeErr(w, 500, listErr.Error())
 			return
 		}
 		if items == nil {
@@ -483,9 +493,9 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	return filter, nil
 }
 
-func interceptPageParams(q url.Values) (int, int) {
-	page := atoiDefault(q.Get("page"), 1)
-	size := atoiDefault(q.Get("size"), 20)
+func interceptPageParams(q url.Values) (page, size int) {
+	page = atoiDefault(q.Get("page"), 1)
+	size = atoiDefault(q.Get("size"), 20)
 	if page < 1 {
 		page = 1
 	}
@@ -499,6 +509,7 @@ func interceptPageParams(q url.Values) (int, int) {
 }
 
 func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "bad pending id")
@@ -530,7 +541,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 
 // interceptGetToolConfig returns the list of tool names that are currently
 // configured to enter the intercept rule system.
-func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) {
+func (s *Server) interceptGetToolConfig(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	tools, err := s.m.interceptor.GetEnabledTools()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -539,9 +551,10 @@ func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, 200, map[string]any{"enabled_tools": tools})
 }
 
-// interceptSetToolConfig replaces the list of tool names that should enter
+// interceptSetToolConfig replaces the list of tool names that go into
 // the intercept rule system.
 func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	var req struct {
 		EnabledTools []string `json:"enabled_tools"`
 	}
@@ -563,12 +576,14 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 
 // interceptGetJudgeConfig returns the resolved judge configuration. Prompt is the
 // effective prompt (built-in template when unset), so the UI can prefill it.
-func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request) {
+func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	writeJSON(w, 200, s.m.interceptor.GetJudgeConfig())
 }
 
 // interceptSetJudgeConfig persists the judge configuration.
 func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	var raw json.RawMessage
 	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#JudgeConfigRequest", &raw); err != nil {
 		writeErr(w, bodyErrorStatus(err), err.Error())
@@ -628,6 +643,7 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 // interceptJudgeUsage returns the fallback judge's cumulative token spend plus a
 // recent daily series, for the config page. ?days bounds the daily series (default 30).
 func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.m.PG()
 	if pg == nil {
 		writeJSON(w, 200, db.JudgeUsage{Daily: []db.JudgeDayUsage{}})
@@ -689,6 +705,7 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 }
 
 func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -710,8 +727,9 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, detail)
 }
 
-// The navigation endpoint returns only the original call and its paired result.
+// The jump endpoint returns only the original call and its paired result.
 func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -735,22 +753,28 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target == nil {
-		// Conversation deletion cascades approval rows. A stale source link still
-		// carries its conversation ID, allowing a precise message without retaining
-		// deleted conversations or changing their deletion semantics.
-		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
-			conv, getErr := pg.GetConversation(convID)
-			if getErr != nil {
-				writeErr(w, 500, getErr.Error())
-				return
-			}
-			if conv == nil {
-				writeErr(w, http.StatusGone, "conversation has been deleted")
-				return
-			}
-		}
-		writeErr(w, 404, "approval record has been deleted or not found")
+		writeMissingInterceptExecution(w, r, pg)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"conversation_id": target.ConversationID, "task_id": target.TaskID, "session": target.Session, "seq": target.Seq, "items": activityDTOs(target.Items)})
+}
+
+// writeMissingInterceptExecution writes the error for an approval row that is gone.
+// A conversation delete cascades to the approval rows. An old source link still
+// has its conversation ID. So the message can be precise, and the server need not
+// keep deleted conversations or change how a delete works.
+func writeMissingInterceptExecution(w http.ResponseWriter, r *http.Request, pg *db.DB) {
+	assert.That(w != nil && r != nil && pg != nil, "writer, request, and database must not be nil")
+	if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
+		conv, getErr := pg.GetConversation(convID)
+		if getErr != nil {
+			writeErr(w, 500, getErr.Error())
+			return
+		}
+		if conv == nil {
+			writeErr(w, http.StatusGone, "conversation has been deleted")
+			return
+		}
+	}
+	writeErr(w, 404, "approval record has been deleted or not found")
 }
