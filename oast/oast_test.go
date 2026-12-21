@@ -69,6 +69,13 @@ func openTestOAST(t *testing.T, cfg Config) (*OAST, *db.DB) {
 	return o, store
 }
 
+// testClient sends each request on a new connection and then closes it. The
+// shared default client can keep a spare connection that sends no request.
+// Shutdown waits 5 seconds for such a connection, so Close then fails.
+func testClient() *http.Client {
+	return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+}
+
 func doTestRequest(t *testing.T, method, target string, body io.Reader, contentType string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, target, body)
@@ -78,7 +85,7 @@ func doTestRequest(t *testing.T, method, target string, body io.Reader, contentT
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testClient().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +251,7 @@ func TestListenerRecordsKnownToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("User-Agent", "oast-test")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testClient().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +378,7 @@ func TestHostStyleCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Host = tok.CallbackHost
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testClient().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
