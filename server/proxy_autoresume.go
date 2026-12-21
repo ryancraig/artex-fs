@@ -20,9 +20,10 @@ const (
 	defaultProxyReconnectInterval = 30
 )
 
-// isProxyFailure is used for LLM/planner errors, where the error has no trusted
-// indication that it came from the global target proxy. Keep this deliberately
-// narrow: generic EOF/reset/refused errors belong to the model_error retry path.
+// isProxyFailure is for LLM and planner errors. Such an error has no trusted
+// sign that it came from the global target proxy. Keep this check narrow on
+// purpose: plain EOF, reset, and refused errors go to the model_error retry
+// path.
 func isProxyFailure(err error) bool {
 	if err == nil {
 		return false
@@ -36,10 +37,10 @@ func isProxyFailure(err error) bool {
 	return false
 }
 
-// isGlobalProxyDialFailure is only used by the MITM upstream callback. That
-// callback is on the actual configured global-proxy path; the saved proxy is
-// still probed before any task is paused, so a target-side RequestError cannot
-// pause tasks while the proxy itself remains healthy.
+// isGlobalProxyDialFailure is only for the MITM upstream callback. That
+// callback is on the path of the configured global proxy. The server still
+// probes the saved proxy before it pauses a task. So a RequestError of the
+// target cannot pause tasks while the proxy itself works.
 func isGlobalProxyDialFailure(err error) bool {
 	if err == nil {
 		return false
@@ -113,22 +114,31 @@ func (s *Server) signalProxySupervisor() {
 }
 
 func (s *Server) proxyReconnectConfig() (int, time.Duration) {
-	max := defaultProxyReconnectMax
+	maxAttempts := defaultProxyReconnectMax
 	interval := defaultProxyReconnectInterval
 	if s == nil || s.m == nil || s.m.pg == nil {
-		return max, time.Duration(interval) * time.Second
+		return maxAttempts, time.Duration(interval) * time.Second
 	}
-	if v, ok, _ := s.m.pg.GetSetting(settingProxyReconnectMax); ok {
-		if n, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &max); err != nil || n != 1 || max <= 0 {
-			max = defaultProxyReconnectMax
-		}
+	maxAttempts = s.proxyReconnectSetting(settingProxyReconnectMax, defaultProxyReconnectMax)
+	interval = s.proxyReconnectSetting(settingProxyReconnectInterval, defaultProxyReconnectInterval)
+	return maxAttempts, time.Duration(interval) * time.Second
+}
+
+// proxyReconnectSetting gives the positive integer setting key, or def when
+// the setting is not set or not valid. A failed read goes to the log.
+func (s *Server) proxyReconnectSetting(key string, def int) int {
+	v, ok, err := s.m.pg.GetSetting(key)
+	if err != nil {
+		log.Printf("[proxy] read setting %s: %v", key, err)
 	}
-	if v, ok, _ := s.m.pg.GetSetting(settingProxyReconnectInterval); ok {
-		if n, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &interval); err != nil || n != 1 || interval <= 0 {
-			interval = defaultProxyReconnectInterval
-		}
+	if !ok {
+		return def
 	}
-	return max, time.Duration(interval) * time.Second
+	value := def
+	if n, scanErr := fmt.Sscanf(strings.TrimSpace(v), "%d", &value); scanErr != nil || n != 1 || value <= 0 {
+		return def
+	}
+	return value
 }
 
 func (s *Server) runProxyProbe(ctx context.Context, proxyRaw, caPEMPath string, probes []string, timeout time.Duration) egressProbeResult {
@@ -155,7 +165,7 @@ func (s *Server) pauseProxyTask(taskID string, cause error) {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	max, interval := s.proxyReconnectConfig()
+	maxAttempts, interval := s.proxyReconnectConfig()
 	now := time.Now().Add(interval).Unix()
 	lastError := truncateProxyError(cause)
 	transitioned, err := s.m.ApplyProxyPauseWithCallback(taskID, func() {
@@ -164,12 +174,13 @@ func (s *Server) pauseProxyTask(taskID string, cause error) {
 		}
 		if t, ok := s.m.Task(taskID); ok {
 			t.updateLifecycle(func(st *taskLifecycleState) {
-				// A successful admission clears the prior round's counters. This
-				// transition starts a fresh round, so make that reset atomic with
-				// the persisted proxy pause and install a new generation.
+				// A good admit step clears the counters of the last round.
+				// This change starts a new round. So the reset and the saved
+				// proxy pause happen as one step, with a new
+				// ReconnectGeneration.
 				st.ReconnectGeneration++
 				st.ReconnectAttempt = 0
-				st.ReconnectMax = max
+				st.ReconnectMax = maxAttempts
 				st.ReconnectNextAt = now
 				st.ReconnectExhausted = false
 				st.ReconnectLastError = lastError
@@ -181,9 +192,9 @@ func (s *Server) pauseProxyTask(taskID string, cause error) {
 		return
 	}
 	if !transitioned {
-		// A no-op means the task was already paused (possibly by a user,
-		// schedule, or an exhausted proxy attempt). Preserve its reason and
-		// reconnect state exactly as-is.
+		// No change means that the task was already paused (possibly by a
+		// user, a schedule, or the last proxy try). Keep its reason and
+		// reconnect state exactly as they are.
 		return
 	}
 	s.cancelTaskChat(taskID, agent.AbortChatPausedWithTask)
@@ -198,8 +209,9 @@ func (s *Server) handleProxyTrafficFailure(cause error) {
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	// Confirm the saved global proxy itself before pausing. MITM RequestError can
-	// also represent a target-side failure, and those must not pause a task.
+	// Probe the saved global proxy itself before a pause. A MITM RequestError
+	// can also come from a failure of the target, and that must not pause a
+	// task.
 	if probe := probeEgress(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
 		return
 	}
@@ -219,7 +231,9 @@ func (s *Server) handleProxyToolFailure(ctx context.Context, cause error) {
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	if probe := probeEgress(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
+	// The probe does not use the cancel of the tool context, so a stopped tool
+	// call cannot make the probe fail.
+	if probe := probeEgress(context.WithoutCancel(ctx), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
 		return
 	}
 	if info := agent.RunInfoFrom(ctx); info.TaskID > 0 {
@@ -241,7 +255,7 @@ func truncateProxyError(err error) string {
 func (s *Server) runProxyReconnect(ctx context.Context) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
@@ -255,105 +269,111 @@ func (s *Server) runProxyReconnect(ctx context.Context) {
 
 func (s *Server) proxyReconnectTick() {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
-		// Clearing the runtime route is a successful direct transition. Reuse the
-		// generation gate so only eligible, non-exhausted proxy pauses resume.
+		// A clear of the runtime route is a good change to a direct route.
+		// Use the ReconnectGeneration gate again, so only valid proxy pauses
+		// that are not exhausted resume.
 		s.proxyReconnectSuccess()
 		return
 	}
 	if s.m.proxyPool != nil && len(s.m.proxyPoolEntries()) > 0 {
-		// A pool tick may confirm the active route or switch to another available
-		// member. If it cannot confirm either, retain the original #106 per-task
-		// attempt/backoff/exhaustion loop (especially for a one-member legacy
-		// pool).
+		// A pool tick can verify the active route or switch to another
+		// available member. If it can do neither, keep the original #106 loop
+		// for each task: tries, backoff, and a stop after the last try. This
+		// is mainly for an old pool with one member.
 		outcome := s.proxyPoolTick()
 		if outcome.confirmed || outcome.switched {
 			return
 		}
 	}
 	now := time.Now().Unix()
-	max, interval := s.proxyReconnectConfig()
+	maxAttempts, interval := s.proxyReconnectConfig()
 	for _, t := range s.m.List() {
-		st := t.lifecycleSnapshot()
-		if isTerminalStatus(st.Status) {
-			t.updateLifecycle(func(v *taskLifecycleState) {
-				if v.PauseReason == "paused_by_proxy" {
-					v.PauseReason = ""
-				}
-				v.ReconnectAttempt, v.ReconnectMax, v.ReconnectNextAt = 0, 0, 0
-				v.ReconnectExhausted, v.ReconnectLastError = false, ""
-			})
-			continue
-		}
-		if st.PauseReason != "paused_by_proxy" || st.ReconnectExhausted || (st.ReconnectNextAt > 0 && st.ReconnectNextAt > now) {
-			continue
-		}
-		attempt := st.ReconnectAttempt + 1
-		round := st.ReconnectGeneration
-		claimed := false
-		t.updateLifecycle(func(v *taskLifecycleState) {
-			if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != round || v.ReconnectAttempt != st.ReconnectAttempt {
-				return
-			}
-			v.ReconnectAttempt = attempt
-			v.ReconnectMax = max
-			v.ReconnectNextAt = 0
-			claimed = true
-		})
-		if !claimed {
-			continue
-		}
-		res := s.runProxyProbe(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
-		if res.OK {
-			s.proxyReconnectSuccessWithGuards(map[string]proxyReconnectGuard{
-				t.ID: {generation: round, attempt: attempt, checkAttempt: true},
-			}, nil)
+		if s.proxyReconnectTaskTick(t, now, maxAttempts, interval) {
 			return
 		}
-		err := res.Error
-		exhausted := attempt >= max
-		next := time.Now().Add(interval).Unix()
-		t.updateLifecycle(func(v *taskLifecycleState) {
-			if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != round || v.ReconnectAttempt != attempt {
-				return
-			}
-			v.ReconnectNextAt = next
-			v.ReconnectExhausted = exhausted
-			v.ReconnectLastError = err
-		})
-		log.Printf("[proxy] reconnect attempt %d/%d failed: %s", attempt, max, err)
 	}
+}
+
+// proxyReconnectTaskTick does one reconnect try for a task that waits for the
+// proxy. It returns true when the probe worked, so the tick must stop.
+func (s *Server) proxyReconnectTaskTick(t *Task, now int64, maxAttempts int, interval time.Duration) bool {
+	st := t.lifecycleSnapshot()
+	if isTerminalStatus(st.Status) {
+		clearProxyReconnectState(t)
+		return false
+	}
+	if st.PauseReason != "paused_by_proxy" || st.ReconnectExhausted || (st.ReconnectNextAt > 0 && st.ReconnectNextAt > now) {
+		return false
+	}
+	attempt := st.ReconnectAttempt + 1
+	round := st.ReconnectGeneration
+	if !claimProxyReconnectAttempt(t, st, attempt, maxAttempts) {
+		return false
+	}
+	res := s.runProxyProbe(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
+	if res.OK {
+		s.proxyReconnectSuccessWithGuards(map[string]proxyReconnectGuard{
+			t.ID: {generation: round, attempt: attempt, checkAttempt: true},
+		}, nil)
+		return true
+	}
+	err := res.Error
+	exhausted := attempt >= maxAttempts
+	next := time.Now().Add(interval).Unix()
+	t.updateLifecycle(func(v *taskLifecycleState) {
+		if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != round || v.ReconnectAttempt != attempt {
+			return
+		}
+		v.ReconnectNextAt = next
+		v.ReconnectExhausted = exhausted
+		v.ReconnectLastError = err
+	})
+	log.Printf("[proxy] reconnect attempt %d/%d failed: %s", attempt, maxAttempts, err)
+	return false
+}
+
+// clearProxyReconnectState removes the proxy pause and the reconnect state of
+// a task that ended.
+func clearProxyReconnectState(t *Task) {
+	t.updateLifecycle(func(v *taskLifecycleState) {
+		if v.PauseReason == "paused_by_proxy" {
+			v.PauseReason = ""
+		}
+		v.ReconnectAttempt, v.ReconnectMax, v.ReconnectNextAt = 0, 0, 0
+		v.ReconnectExhausted, v.ReconnectLastError = false, ""
+	})
+}
+
+// claimProxyReconnectAttempt records the given try number for a task, if the
+// state of the task did not change since snapshot st. It returns false when
+// another change came first.
+func claimProxyReconnectAttempt(t *Task, st taskLifecycleState, attempt, maxAttempts int) bool {
+	claimed := false
+	t.updateLifecycle(func(v *taskLifecycleState) {
+		if v.PauseReason != "paused_by_proxy" || v.ReconnectGeneration != st.ReconnectGeneration || v.ReconnectAttempt != st.ReconnectAttempt {
+			return
+		}
+		v.ReconnectAttempt = attempt
+		v.ReconnectMax = maxAttempts
+		v.ReconnectNextAt = 0
+		claimed = true
+	})
+	return claimed
 }
 
 func (s *Server) proxyReconnectSuccess() {
 	s.proxyReconnectSuccessWithGuards(s.snapshotProxyReconnectGuards(false), nil)
 }
 
-func (s *Server) proxyReconnectSuccessFor(taskID string, generation uint64, attempt int) {
-	s.proxyReconnectSuccessWithGuards(map[string]proxyReconnectGuard{
-		taskID: {generation: generation, attempt: attempt, checkAttempt: true},
-	}, nil)
-}
-
-// proxyReconnectSuccessWithHook is kept small and private so tests can
-// deterministically place a competing pause immediately after admission has
-// released concMu. Production callers use proxyReconnectSuccess without a
-// hook.
-func (s *Server) proxyReconnectSuccessWithHook(afterAdmission func()) {
+// proxyReconnectSuccessWithHook is small and private, so tests can put a
+// second pause at a known point: right after the admit step releases concMu.
+// The product code uses proxyReconnectSuccess without a hook.
+func (s *Server) proxyReconnectSuccessWithHook(afterAdmission func()) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
 	s.proxyReconnectSuccessWithGuards(s.snapshotProxyReconnectGuards(false), afterAdmission)
 }
 
-func (s *Server) proxyReconnectSuccessWithGuard(expectedID string, expectedGeneration uint64, expectedAttempt int, afterAdmission func()) {
-	guards := s.snapshotProxyReconnectGuards(false)
-	if expectedID != "" {
-		guards = map[string]proxyReconnectGuard{
-			expectedID: {generation: expectedGeneration, attempt: expectedAttempt, checkAttempt: true},
-		}
-	}
-	s.proxyReconnectSuccessWithGuards(guards, afterAdmission)
-}
-
-func (s *Server) proxyReconnectSuccessWithGuards(guards map[string]proxyReconnectGuard, afterAdmission func()) {
-	max, interval := s.proxyReconnectConfig()
+func (s *Server) proxyReconnectSuccessWithGuards(guards map[string]proxyReconnectGuard, afterAdmission func()) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
+	maxAttempts, interval := s.proxyReconnectConfig()
 	s.scheduleMu.Lock()
 	defer s.scheduleMu.Unlock()
 	for _, t := range s.m.List() {
@@ -364,57 +384,74 @@ func (s *Server) proxyReconnectSuccessWithGuards(guards map[string]proxyReconnec
 		if !proxyReconnectGuardMatches(t.lifecycleSnapshot(), guard) {
 			continue
 		}
-		if s.m.pg != nil {
-			inside, scheduleErr := s.proxyResumeInsideSchedule(t.ID, time.Now())
-			if scheduleErr != nil {
-				log.Printf("[proxy] schedule gate for task %s: %v", t.ID, scheduleErr)
-				continue
-			}
-			if !inside {
-				if err := s.m.ConvertProxyPauseToSchedule(t.ID); err != nil {
-					log.Printf("[proxy] schedule pause task %s: %v", t.ID, err)
-				}
-				continue
-			}
-		}
-		var err error
-		if s.engine != nil {
-			_, err = s.admitTaskWhenScheduledWithGenerationChecked(t, "resume", true, false, "paused_by_proxy", true, guard.generation, true)
-			if afterAdmission != nil {
-				afterAdmission()
-			}
-		} else {
-			err = s.m.ClearPauseReason(t.ID)
-		}
-		if err != nil {
-			// Admission re-checks the persisted reason under concMu. A user pause,
-			// terminal transition, delete, or archive therefore cannot be revived;
-			// only keep probing if the proxy pause is still eligible.
-			st := t.lifecycleSnapshot()
-			if proxyReconnectGuardMatches(st, guard) && !isTerminalStatus(st.Status) {
-				t.updateLifecycle(func(v *taskLifecycleState) {
-					v.ReconnectMax = max
-					v.ReconnectNextAt = time.Now().Add(interval).Unix()
-				})
-			}
-			log.Printf("[proxy] resume task %s: %v", t.ID, err)
+		if !s.proxyResumeAllowedBySchedule(t) {
 			continue
 		}
-		// The non-queued path's startAdmittedTask already resumes the Engine
-		// while concMu is held. Do not Resume again after releasing the lock:
-		// a concurrent user/orchestrator pause could have installed a newer
-		// barrier in the meantime.
-		t.updateLifecycle(func(v *taskLifecycleState) {
-			if !proxyReconnectGuardMatches(*v, guard) {
-				return
-			}
-			v.ReconnectAttempt = 0
-			v.ReconnectMax = 0
-			v.ReconnectNextAt = 0
-			v.ReconnectExhausted = false
-			v.ReconnectLastError = ""
-		})
+		s.resumeProxyTask(t, guard, afterAdmission, maxAttempts, interval)
 	}
+}
+
+// proxyResumeAllowedBySchedule tells if the schedule of a task permits a
+// resume now. Outside the schedule, it turns the proxy pause into a schedule
+// pause. The caller holds scheduleMu.
+func (s *Server) proxyResumeAllowedBySchedule(t *Task) bool {
+	if s.m.pg == nil {
+		return true
+	}
+	inside, scheduleErr := s.proxyResumeInsideSchedule(t.ID, time.Now())
+	if scheduleErr != nil {
+		log.Printf("[proxy] schedule gate for task %s: %v", t.ID, scheduleErr)
+		return false
+	}
+	if !inside {
+		if err := s.m.ConvertProxyPauseToSchedule(t.ID); err != nil {
+			log.Printf("[proxy] schedule pause task %s: %v", t.ID, err)
+		}
+		return false
+	}
+	return true
+}
+
+// resumeProxyTask admits a task that waited for the proxy and clears its
+// reconnect state. The caller holds scheduleMu.
+func (s *Server) resumeProxyTask(t *Task, guard proxyReconnectGuard, afterAdmission func(), maxAttempts int, interval time.Duration) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
+	var err error
+	if s.engine != nil {
+		_, err = s.admitTaskWhenScheduledWithGenerationChecked(t, "resume", true, false, "paused_by_proxy", true, guard.generation, true)
+		if afterAdmission != nil {
+			afterAdmission()
+		}
+	} else {
+		err = s.m.ClearPauseReason(t.ID)
+	}
+	if err != nil {
+		// The admit step checks the saved reason again under concMu. So a
+		// user pause, an end of the task, a delete, or an archive cannot
+		// revive the task. Keep the probes only if the proxy pause is still valid.
+		st := t.lifecycleSnapshot()
+		if proxyReconnectGuardMatches(st, guard) && !isTerminalStatus(st.Status) {
+			t.updateLifecycle(func(v *taskLifecycleState) {
+				v.ReconnectMax = maxAttempts
+				v.ReconnectNextAt = time.Now().Add(interval).Unix()
+			})
+		}
+		log.Printf("[proxy] resume task %s: %v", t.ID, err)
+		return
+	}
+	// startAdmittedTask on the path without a queue already resumes the
+	// Engine while it holds concMu. Do not call Resume again after the lock
+	// release. In the meantime, a parallel pause of a user or the
+	// orchestrator can have set a newer barrier.
+	t.updateLifecycle(func(v *taskLifecycleState) {
+		if !proxyReconnectGuardMatches(*v, guard) {
+			return
+		}
+		v.ReconnectAttempt = 0
+		v.ReconnectMax = 0
+		v.ReconnectNextAt = 0
+		v.ReconnectExhausted = false
+		v.ReconnectLastError = ""
+	})
 }
 
 func (s *Server) testTaskProxy(w http.ResponseWriter, r *http.Request) {
@@ -441,12 +478,12 @@ func (s *Server) testTaskProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": res.OK, "error": res.Error, "task_id": t.ID})
 }
 
-func (s *Server) setProxyReconnectSettings(max, interval *int) error {
-	if max != nil {
-		if *max < 1 || *max > 1000 {
+func (s *Server) setProxyReconnectSettings(maxAttempts, interval *int) error {
+	if maxAttempts != nil {
+		if *maxAttempts < 1 || *maxAttempts > 1000 {
 			return errors.New("proxy reconnect max must be 1..1000")
 		}
-		if err := s.m.pg.SetSetting(settingProxyReconnectMax, fmt.Sprint(*max)); err != nil {
+		if err := s.m.pg.SetSetting(settingProxyReconnectMax, fmt.Sprint(*maxAttempts)); err != nil {
 			return err
 		}
 	}
