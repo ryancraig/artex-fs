@@ -190,7 +190,7 @@ type saveBasicAuthReq struct {
 	Password string  `json:"password"`
 }
 
-func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (int, string, string, map[string]any) {
+func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (status int, code, msg string, params map[string]any) {
 	assert.That(cfg != nil, "basic auth config must not be nil")
 	if req.Enabled != nil {
 		cfg.Enabled = *req.Enabled
@@ -202,9 +202,9 @@ func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (int, strin
 		return 400, "basic_auth_username_invalid", "Basic Auth username must not be empty, exceed 128 bytes, or contain colons or control characters", nil
 	}
 	if req.Password != "" {
-		if msg := validatePassword(req.Password); msg != "" {
-			code, params := passwordValidationCode(req.Password)
-			return 400, code, msg, params
+		if bad := validatePassword(req.Password); bad != "" {
+			badCode, badParams := passwordValidationCode(req.Password)
+			return 400, badCode, bad, badParams
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/infrashift/lantern/db"
@@ -40,7 +41,7 @@ type chatAttachment struct {
 	Abs  string `json:"abs,omitempty"`
 }
 
-func resolveChatUploadScope(scope string) (string, bool, bool) {
+func resolveChatUploadScope(scope string) (sub string, taskScoped, ok bool) {
 	switch scope {
 	case "task":
 		return "tasks", true, true
@@ -77,7 +78,8 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.engine.decInflight(id)
 	}
-	dir := filepath.Join(s.m.dir, sub, id, "uploads")
+	// isSafeChatID allows no path separators, so Base keeps id the same.
+	dir := filepath.Join(s.m.dir, sub, filepath.Base(id), "uploads")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
@@ -120,7 +122,7 @@ func uniqueUploadPath(dir, name string) string {
 	}
 	defer func() {
 		if closeErr := root.Close(); closeErr != nil {
-			log.Printf("[upload] close root %s: %v", dir, closeErr)
+			log.Printf("[upload] close root %s: %v", strconv.Quote(dir), closeErr)
 		}
 	}()
 	if _, statErr := root.Stat(name); os.IsNotExist(statErr) {

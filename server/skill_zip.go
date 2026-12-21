@@ -64,7 +64,6 @@ func zipMethodName(m uint16) string {
 // newSkillZipReader parses an uploaded archive and registers bzip2 and zstd
 // decompressors along with Store and Deflate.
 func newSkillZipReader(buf []byte) (*zip.Reader, error) {
-	assert.That(len(buf) >= 0, "buffer length must be non-negative")
 	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
 	if err != nil {
 		return nil, fmt.Errorf("cannot parse archive (must be zip format): %w", err)
@@ -119,8 +118,8 @@ func zipEntryName(f *zip.File) string {
 
 // checkSkillZipMethods rejects encrypted or unsupported zip entries.
 func checkSkillZipMethods(entries []skillZipEntry) error {
-	assert.That(len(entries) >= 0, "entry count must be non-negative")
 	for _, e := range entries {
+		assert.That(e.f != nil, "zip entry must not be nil")
 		if e.f.Flags&0x1 != 0 || e.f.Method == zipMethodAES {
 			return fmt.Errorf("archive is encrypted (%s); please upload an unencrypted zip", e.name)
 		}
@@ -133,6 +132,5 @@ func checkSkillZipMethods(entries []skillZipEntry) error {
 				zipMethodName(e.f.Method), e.f.Method, e.name)
 		}
 	}
-	assert.That(len(entries) >= 0, "zip method validation completed")
 	return nil
 }

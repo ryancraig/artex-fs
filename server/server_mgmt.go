@@ -10,7 +10,7 @@ import (
 
 // reAgentKey mirrors the agents.key DB check: lowercase letter start, then
 // lowercase letters / digits / underscores.
-var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`) // semscope: allow(NASA-P10-06) compiled regexp constant
 
 // pgReady returns the PG handle, or writes 503 and returns nil if unavailable.
 func (s *Server) pg(w http.ResponseWriter) *db.DB {

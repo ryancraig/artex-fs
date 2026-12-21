@@ -37,7 +37,7 @@ func (e *Engine) desiredWorkerSlots(t *Task) []WorkerSlot {
 		}
 		slots = fallback
 	}
-	assert.That(len(slots) >= 0, "slot count must be non-negative")
+	assert.That(len(slots) == 0 || slots[0].Name != "", "each worker slot must have a name")
 	return slots
 }
 

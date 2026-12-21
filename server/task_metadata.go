@@ -24,7 +24,7 @@ type taskMetadataRequest struct {
 	WorkerCount       *int    `json:"worker_count"`
 }
 
-func validateTaskMetadataRequest(req *taskMetadataRequest) (int, string) {
+func validateTaskMetadataRequest(req *taskMetadataRequest) (status int, msg string) {
 	assert.That(req != nil, "task metadata request must not be nil")
 	if req.Name == nil && req.Pinned == nil && req.Remark == nil && req.ShareGlobalAssets == nil && req.WorkerCount == nil {
 		return http.StatusBadRequest, "at least one of name, pinned, remark, share_global_assets or worker_count is required"
