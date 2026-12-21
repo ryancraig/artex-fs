@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,14 +19,15 @@ import (
 	"github.com/Autumn-27/norma/skill"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// validSkillName checks the agentskills.io name constraints, widened so a skill can
-// also be named in Chinese (or any other script): ASCII must stay lowercase
-// alphanumeric + hyphens, while non-ASCII letters/digits are accepted as-is.
-// 1-64 runes, must start with a letter, no leading/trailing/consecutive hyphens.
-// The name doubles as a directory name under skillDir, so nothing that could carry a
-// path (separators, dots, spaces, control characters) is allowed through.
+// validSkillName checks the agentskills.io name rules. The rules are wider, so a skill name
+// can also be in Chinese (or another script). ASCII must stay lowercase
+// alphanumeric and hyphens; the function accepts non-ASCII letters and digits as they are.
+// 1-64 runes, the first rune is a letter, no hyphen at the start or end and no two hyphens together.
+// The name is also a directory name under skillDir. So the function refuses all that can carry a
+// path (separators, dots, spaces, control characters).
 func validSkillName(name string) bool {
 	if name == "" || !utf8.ValidString(name) {
 		return false
@@ -58,8 +60,8 @@ type skillFileNode struct {
 	Compatibility string   `json:"compatibility,omitempty"`
 	MCPs          []string `json:"mcps,omitempty"`
 	Files         []string `json:"files"`
-	// Usage ledger (db/skill_usage.go). Calls is 0 and LastUsed nil for a skill that
-	// was never invoked — the ledger only has rows for skills agents actually loaded.
+	// Usage ledger (db/skill_usage.go). Calls is 0 and LastUsed nil for a skill that no agent
+	// called. The ledger has rows only for the skills that agents loaded.
 	Calls    int        `json:"calls"`
 	Tasks    int        `json:"tasks"`
 	Agents   []string   `json:"usage_agents"`
@@ -67,33 +69,17 @@ type skillFileNode struct {
 }
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
-	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := skill.LoadDir(s.skillDir)
-	metaByDir := map[string]skill.Skill{}
-	if allReg != nil {
-		for _, sk := range allReg.List() {
-			if sk.Dir != "" {
-				metaByDir[filepath.Base(sk.Dir)] = sk
-			}
-		}
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
+	if err := os.MkdirAll(s.skillDir, skillSubdirMode); err != nil {
+		log.Printf("[skills] failed to make the skill directory: %v", err)
 	}
+	metaByDir := skillMetaByDir(s.skillDir)
 	entries, err := os.ReadDir(s.skillDir)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Usage is best-effort decoration: a ledger read failure leaves the counts at
-	// zero rather than failing the skill list itself.
-	statBySkill := map[string]db.SkillStat{}
-	if s.m.pg != nil {
-		stats, err := s.m.pg.SkillStats()
-		if err != nil {
-			log.Printf("[skills] failed to read usage stats: %v", err)
-		}
-		for _, st := range stats {
-			statBySkill[st.Skill] = st
-		}
-	}
+	statBySkill := s.skillStatsByName()
 	nodes := []skillFileNode{}
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -110,7 +96,10 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			node.Compatibility = meta.Compatibility
 			node.MCPs = meta.MCPs
 		}
-		node.Files, _ = walkSkillFiles(filepath.Join(s.skillDir, dirName))
+		node.Files, err = walkSkillFiles(filepath.Join(s.skillDir, dirName))
+		if err != nil {
+			log.Printf("[skills] failed to list the files of %s: %v", dirName, err)
+		}
 		if node.Files == nil {
 			node.Files = []string{}
 		}
@@ -119,8 +108,54 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"skills": nodes})
 }
 
-// fsSkillUsage returns one skill's recent invocations, newest first (detail panel).
+// skillMetaByDir loads the skills under skillDir and maps each directory name to its skill metadata.
+func skillMetaByDir(skillDir string) map[string]skill.Skill {
+	metaByDir := map[string]skill.Skill{}
+	allReg, err := skill.LoadDir(skillDir)
+	if err != nil {
+		log.Printf("[skills] failed to load the skills: %v", err)
+	}
+	if allReg == nil {
+		return metaByDir
+	}
+	for _, sk := range allReg.List() {
+		if sk.Dir != "" {
+			metaByDir[filepath.Base(sk.Dir)] = sk
+		}
+	}
+	return metaByDir
+}
+
+// skillStatsByName returns the usage stats of each skill. The usage is extra data only:
+// when the read of the ledger fails, the counts stay at zero and the skill list does not fail.
+func (s *Server) skillStatsByName() map[string]db.SkillStat {
+	statBySkill := map[string]db.SkillStat{}
+	if s.m.pg == nil {
+		return statBySkill
+	}
+	stats, err := s.m.pg.SkillStats()
+	if err != nil {
+		log.Printf("[skills] failed to read usage stats: %v", err)
+	}
+	for _, st := range stats {
+		statBySkill[st.Skill] = st
+	}
+	return statBySkill
+}
+
+// queryLimit returns the "limit" query value. An absent or non-numeric value gives 0,
+// and the database then uses its default limit.
+func queryLimit(r *http.Request) int {
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil {
+		return 0
+	}
+	return limit
+}
+
+// fsSkillUsage returns the recent calls of one skill, newest first (detail panel).
 func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -130,8 +165,7 @@ func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	calls, err := pg.RecentSkillCalls(name, limit)
+	calls, err := pg.RecentSkillCalls(name, queryLimit(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -139,15 +173,15 @@ func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"calls": calls})
 }
 
-// fsMissingSkills lists skill names agents asked for that do not exist — the gap
-// list, i.e. which procedures are worth writing next.
+// fsMissingSkills lists the skill names that agents asked for but that are not there.
+// This gap list shows which procedures to write next.
 func (s *Server) fsMissingSkills(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	missing, err := pg.MissingSkillStats(limit)
+	missing, err := pg.MissingSkillStats(queryLimit(r))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -166,15 +200,19 @@ func cleanStrs(in []string) []string {
 	return out
 }
 
+// createSkillRequest is the body of a create-skill request.
+type createSkillRequest struct {
+	Name          string   `json:"name"`
+	Description   string   `json:"description"`   // required per agentskills.io spec
+	License       string   `json:"license"`       // optional
+	Compatibility string   `json:"compatibility"` // optional
+	MCPs          []string `json:"mcps"`          // optional; MCP servers this skill unlocks
+	Instructions  string   `json:"instructions"`  // optional; the server writes a short template if empty
+}
+
 func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name          string   `json:"name"`
-		Description   string   `json:"description"`   // required per agentskills.io spec
-		License       string   `json:"license"`       // optional
-		Compatibility string   `json:"compatibility"` // optional
-		MCPs          []string `json:"mcps"`          // optional; MCP servers this skill unlocks
-		Instructions  string   `json:"instructions"`  // optional; scaffolded if empty
-	}
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
+	var body createSkillRequest
 	if err := decodeBody(w, r, maxFileBodyBytes, "#CreateSkillRequest", &body); err != nil {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
@@ -192,14 +230,26 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "skill already exists")
 		return
 	}
-	if err := os.MkdirAll(skillPath, 0o755); err != nil {
+	if err := os.MkdirAll(skillPath, skillSubdirMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Build a spec-compliant SKILL.md (agentskills.io format):
-	//   YAML frontmatter: name (required), description (required),
-	//                     license, compatibility (optional)
-	//   Markdown body:    step-by-step instructions
+	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(newSkillMD(body)), skillFileMode); err != nil {
+		if rmErr := os.RemoveAll(skillPath); rmErr != nil {
+			log.Printf("[skills] failed to remove %s after a failed write: %v", body.Name, rmErr)
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 201, map[string]any{"name": body.Name})
+}
+
+// newSkillMD makes a SKILL.md in the agentskills.io format:
+//
+//	YAML frontmatter: name (required), description (required),
+//	                  license, compatibility (optional)
+//	Markdown body:    step-by-step instructions
+func newSkillMD(body createSkillRequest) string {
 	var sb strings.Builder
 	sb.WriteString("---\n")
 	fmt.Fprintf(&sb, "name: %s\n", body.Name)
@@ -210,7 +260,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	if body.Compatibility != "" {
 		fmt.Fprintf(&sb, "compatibility: %s\n", body.Compatibility)
 	}
-	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
+	// mcps: the MCP servers that this skill unlocks when it loads (skill-gated deferred tools).
 	if mcps := cleanStrs(body.MCPs); len(mcps) > 0 {
 		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(mcps, ", "))
 	}
@@ -218,25 +268,21 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.Instructions) != "" {
 		sb.WriteString(body.Instructions)
 	} else {
-		// scaffold a minimal Markdown body so the file is immediately useful
+		// Write a minimal Markdown body, so the file is useful at once.
 		fmt.Fprintf(&sb, "## %s\n\n", body.Name)
 		sb.WriteString("<!-- Describe step-by-step instructions in Markdown. -->\n\n")
 		sb.WriteString("1. \n2. \n3. \n")
 	}
-	if err := os.WriteFile(filepath.Join(skillPath, "SKILL.md"), []byte(sb.String()), 0o644); err != nil {
-		_ = os.RemoveAll(skillPath)
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 201, map[string]any{"name": body.Name})
+	return sb.String()
 }
 
-// fsUpdateSkillMeta rewrites the SKILL.md frontmatter fields that are safe to
-// change without touching the instruction body: mcps, license, compatibility,
-// description. Only fields present in the request body are updated; omitted
-// fields are left as-is (the whole frontmatter is reconstructed from the
-// parsed values, so the write is a clean replace, not a line-patch).
+// fsUpdateSkillMeta writes again the SKILL.md frontmatter fields that are safe to
+// change, and does not touch the instruction body: mcps, license, compatibility,
+// description. It changes only the fields that are in the request body, and keeps the other
+// fields. The function makes the full frontmatter again from the
+// parsed values, so the write replaces the frontmatter cleanly and does not patch lines.
 func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	name := r.PathValue("name")
 	if !validSkillName(name) {
 		writeErr(w, 400, "invalid skill name")
@@ -253,7 +299,7 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	skillMD := filepath.Join(s.skillDir, name, "SKILL.md")
-	raw, err := os.ReadFile(skillMD)
+	raw, err := os.ReadFile(filepath.Clean(skillMD))
 	if err != nil {
 		writeErr(w, 404, "skill not found")
 		return
@@ -263,16 +309,35 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := os.WriteFile(skillMD, updated, 0o644); err != nil {
+	if err := rewriteSkillFile(skillMD, updated); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// rewriteSkillFile writes data to the skill file at file, the same as os.WriteFile with skillFileMode.
+// The data comes from the old file, so gosec marks it as tainted, but data is never a path.
+func rewriteSkillFile(file string, data []byte) (err error) {
+	f, err := os.OpenFile(filepath.Clean(file), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, skillFileMode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	_, err = f.Write(data)
+	return err
+}
+
+// frontmatterPair is one line of a SKILL.md frontmatter. A line that is not a key has an empty k.
+type frontmatterPair struct{ k, v string }
+
 // rewriteSkillFrontmatter parses the SKILL.md YAML frontmatter and replaces the
-// fields given as non-nil pointers. The instruction body (after the closing ---) is
-// preserved verbatim. Returns an error if the file has no recognisable frontmatter.
+// fields that it gets as non-nil pointers. It keeps the instruction body (after the last ---)
+// as it is. It returns an error if the file has no frontmatter that it can find.
 func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, license, compatibility *string) ([]byte, error) {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "---" {
@@ -288,47 +353,61 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	if fmEnd < 0 {
 		return nil, fmt.Errorf("SKILL.md frontmatter is not closed")
 	}
-	// Collect existing key → value from frontmatter (preserve unknown keys)
-	type kv struct{ k, v string }
-	var pairs []kv
-	for _, l := range lines[1:fmEnd] {
-		if idx := strings.IndexByte(l, ':'); idx >= 0 {
-			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
-		} else if strings.TrimSpace(l) != "" {
-			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
-		}
-	}
-	// Apply updates (nil pointer = no change)
-	applyStr := func(key string, val *string) {
-		if val == nil {
-			return
-		}
-		for i, p := range pairs {
-			if p.k == key {
-				pairs[i].v = strings.TrimSpace(*val)
-				return
-			}
-		}
-		pairs = append(pairs, kv{key, strings.TrimSpace(*val)})
-	}
-	applyStr("description", description)
-	applyStr("license", license)
-	applyStr("compatibility", compatibility)
+	pairs := parseFrontmatterPairs(lines[1:fmEnd])
+	// Apply the changes (nil pointer = no change).
+	pairs = setFrontmatterValue(pairs, "description", description)
+	pairs = setFrontmatterValue(pairs, "license", license)
+	pairs = setFrontmatterValue(pairs, "compatibility", compatibility)
 	if mcps != nil {
-		cleaned := cleanStrs(*mcps)
-		// Remove existing mcps line
-		filtered := pairs[:0]
-		for _, p := range pairs {
-			if p.k != "mcps" {
-				filtered = append(filtered, p)
-			}
-		}
-		pairs = filtered
-		if len(cleaned) > 0 {
-			pairs = append(pairs, kv{"mcps", strings.Join(cleaned, ", ")})
+		pairs = setFrontmatterMCPs(pairs, cleanStrs(*mcps))
+	}
+	return renderSkillFrontmatter(pairs, lines[fmEnd+1:]), nil
+}
+
+// parseFrontmatterPairs collects the key → value pairs of the frontmatter lines. It keeps unknown keys,
+// and it keeps the lines that are not keys as they are.
+func parseFrontmatterPairs(lines []string) []frontmatterPair {
+	var pairs []frontmatterPair
+	for _, l := range lines {
+		if idx := strings.IndexByte(l, ':'); idx >= 0 {
+			pairs = append(pairs, frontmatterPair{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
+		} else if strings.TrimSpace(l) != "" {
+			pairs = append(pairs, frontmatterPair{"", l})
 		}
 	}
-	// Reconstruct
+	return pairs
+}
+
+// setFrontmatterValue sets key to the trimmed *val. A nil val changes nothing.
+func setFrontmatterValue(pairs []frontmatterPair, key string, val *string) []frontmatterPair {
+	if val == nil {
+		return pairs
+	}
+	for i, p := range pairs {
+		if p.k == key {
+			pairs[i].v = strings.TrimSpace(*val)
+			return pairs
+		}
+	}
+	return append(pairs, frontmatterPair{key, strings.TrimSpace(*val)})
+}
+
+// setFrontmatterMCPs removes the old mcps line and adds the cleaned list when it is not empty.
+func setFrontmatterMCPs(pairs []frontmatterPair, cleaned []string) []frontmatterPair {
+	filtered := pairs[:0]
+	for _, p := range pairs {
+		if p.k != "mcps" {
+			filtered = append(filtered, p)
+		}
+	}
+	if len(cleaned) > 0 {
+		filtered = append(filtered, frontmatterPair{"mcps", strings.Join(cleaned, ", ")})
+	}
+	return filtered
+}
+
+// renderSkillFrontmatter writes the frontmatter pairs between two --- lines, and then the body lines.
+func renderSkillFrontmatter(pairs []frontmatterPair, body []string) []byte {
 	var sb strings.Builder
 	sb.WriteString("---\n")
 	for _, p := range pairs {
@@ -340,14 +419,13 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		sb.WriteByte('\n')
 	}
 	sb.WriteString("---\n")
-	// Body (lines after closing ---)
-	if fmEnd+1 < len(lines) {
-		sb.WriteString(strings.Join(lines[fmEnd+1:], "\n"))
+	if len(body) > 0 {
+		sb.WriteString(strings.Join(body, "\n"))
 	}
-	return []byte(sb.String()), nil
+	return []byte(sb.String())
 }
 
-// zip-upload safety caps (defeat zip bombs / runaway archives).
+// Safety caps of a zip upload (they stop zip bombs and archives that are too large).
 const (
 	maxSkillZipBytes   = 20 << 20  // 20MB compressed request body
 	maxSkillTotalBytes = 100 << 20 // 100MB total uncompressed
@@ -355,8 +433,8 @@ const (
 	maxSkillEntries    = 4000      // max files in the archive
 )
 
-// skillNameFromFrontmatter extracts the `name:` value from a SKILL.md's YAML
-// frontmatter (the block between the first two `---` lines). "" if absent.
+// skillNameFromFrontmatter gets the `name:` value from the YAML frontmatter of a SKILL.md
+// (the block between the first two `---` lines). "" if it is not there.
 func skillNameFromFrontmatter(md []byte) string {
 	lines := strings.Split(string(md), "\n")
 	inFM := false
@@ -371,29 +449,32 @@ func skillNameFromFrontmatter(md []byte) string {
 		}
 		if inFM && strings.HasPrefix(t, "name:") {
 			v := strings.TrimSpace(strings.TrimPrefix(t, "name:"))
-			return strings.Trim(v, `"'`) // a quoted value (name: "my-skill") is accepted too
+			return strings.Trim(v, `"'`) // The function also accepts a quoted value (name: "my-skill").
 		}
 	}
 	return ""
 }
 
-// fsUploadSkill installs a skill from an uploaded .zip. The archive must contain a
-// SKILL.md (at the root or under a single top-level dir); the skill name is taken
-// from that file's `name:` frontmatter (falling back to the top dir / zip name).
-// Zip-slip is defeated by validating every entry path with skillRelPath, and a set
-// of size/count caps guard against zip bombs. POST ?overwrite=true replaces an
-// existing skill of the same name.
+// skillUploadError is a failed skill upload with the HTTP status and the message for the client.
+type skillUploadError struct {
+	status int
+	msg    string
+}
+
+func (e *skillUploadError) Error() string { return e.msg }
+
+// fsUploadSkill installs a skill from an uploaded .zip. The archive must have a
+// SKILL.md (at the root or under a single top-level dir). The skill name comes
+// from the `name:` frontmatter of that file (else from the top dir or the zip name).
+// skillRelPath checks each entry path, which stops a zip slip. A set
+// of size and count caps stops zip bombs. POST ?overwrite=true replaces an
+// old skill with the same name.
 func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	r.Body = http.MaxBytesReader(w, r.Body, maxSkillZipBytes)
-	file, hdr, err := r.FormFile("file")
+	buf, filename, err := readSkillUpload(r)
 	if err != nil {
-		writeErr(w, 400, "missing upload file (form field file) or size limit exceeded")
-		return
-	}
-	defer file.Close()
-	buf, err := io.ReadAll(file)
-	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeSkillUploadErr(w, err)
 		return
 	}
 	zr, err := newSkillZipReader(buf)
@@ -401,14 +482,62 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// entries carry UTF-8-decoded names (GBK archives are readable too) and exclude archiver junk.
+	// The entries have UTF-8 names (the function can also read GBK archives), and they do not include archiver junk.
 	entriesAll := skillZipEntries(zr)
-	if err := checkSkillZipMethods(entriesAll); err != nil {
-		writeErr(w, 400, err.Error())
+	if methodErr := checkSkillZipMethods(entriesAll); methodErr != nil {
+		writeErr(w, 400, methodErr.Error())
 		return
 	}
+	name, prefix, err := skillUploadName(entriesAll, filename)
+	if err != nil {
+		writeSkillUploadErr(w, err)
+		return
+	}
+	skillPath := filepath.Join(s.skillDir, name)
+	overwrite := r.URL.Query().Get("overwrite") == "true"
+	if _, statErr := os.Stat(skillPath); statErr == nil && !overwrite {
+		writeErr(w, 409, "skill already exists: "+name+" (confirm and retry to overwrite)")
+		return
+	}
+	entries, err := s.installSkillZip(entriesAll, prefix, skillPath, overwrite)
+	if err != nil {
+		writeSkillUploadErr(w, err)
+		return
+	}
+	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
+}
 
-	// locate the shallowest SKILL.md → its directory is the skill root inside the zip.
+// writeSkillUploadErr writes err with the status of a skillUploadError, else with 500.
+func writeSkillUploadErr(w http.ResponseWriter, err error) {
+	var upErr *skillUploadError
+	if errors.As(err, &upErr) {
+		writeErr(w, upErr.status, upErr.msg)
+		return
+	}
+	writeErr(w, 500, err.Error())
+}
+
+// readSkillUpload reads the uploaded file of the "file" form field. It returns the bytes and the file name.
+func readSkillUpload(r *http.Request) (buf []byte, filename string, err error) {
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		return nil, "", &skillUploadError{400, "missing upload file (form field file) or size limit exceeded"}
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			log.Printf("[skills] failed to close the uploaded file: %v", closeErr)
+		}
+	}()
+	buf, err = io.ReadAll(file)
+	if err != nil {
+		return nil, "", &skillUploadError{400, err.Error()}
+	}
+	return buf, hdr.Filename, nil
+}
+
+// skillUploadName finds the skill root in the archive and gets the skill name.
+// The shallowest SKILL.md marks the root. prefix is the root directory with a "/" at the end, or "".
+func skillUploadName(entriesAll []skillZipEntry, filename string) (name, prefix string, err error) {
 	var skillMD *skillZipEntry
 	for i := range entriesAll {
 		e := &entriesAll[i]
@@ -420,57 +549,73 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if skillMD == nil {
-		writeErr(w, 400, "SKILL.md not found in the archive")
-		return
+		return "", "", &skillUploadError{400, "SKILL.md not found in the archive"}
 	}
 	root := path.Dir(skillMD.name) // "." when SKILL.md is at the zip root
-	prefix := ""
 	if root != "." {
 		prefix = root + "/"
 	}
-
-	// derive + validate the skill name from the SKILL.md frontmatter.
+	// Get the skill name from the SKILL.md frontmatter and check it.
 	md, err := readZipEntry(skillMD.f)
 	if err != nil {
-		writeErr(w, 400, "failed to read SKILL.md: "+err.Error())
-		return
+		return "", "", &skillUploadError{400, "failed to read SKILL.md: " + err.Error()}
 	}
-	name := skillNameFromFrontmatter(md)
+	name = skillNameFromFrontmatter(md)
 	if name == "" && prefix != "" {
 		name = path.Base(strings.TrimSuffix(prefix, "/"))
 	}
 	if name == "" {
-		base := path.Base(filepath.ToSlash(hdr.Filename))
+		base := path.Base(filepath.ToSlash(filename))
 		name = strings.TrimSuffix(base, path.Ext(base))
 	}
 	if !validSkillName(name) {
-		writeErr(w, 400, "invalid skill name (taken from the name field of SKILL.md): "+name+
-			" (at most 64 characters, starting with a letter, using only lowercase letters/digits/hyphens or non-ASCII letters such as Chinese; no spaces, dots or path separators)")
-		return
+		return "", "", &skillUploadError{400, "invalid skill name (taken from the name field of SKILL.md): " + name +
+			" (at most 64 characters, starting with a letter, using only lowercase letters/digits/hyphens or non-ASCII letters such as Chinese; no spaces, dots or path separators)"}
 	}
+	return name, prefix, nil
+}
 
-	skillPath := filepath.Join(s.skillDir, name)
-	overwrite := r.URL.Query().Get("overwrite") == "true"
-	if _, err := os.Stat(skillPath); err == nil && !overwrite {
-		writeErr(w, 409, "skill already exists: "+name+" (confirm and retry to overwrite)")
-		return
+// installSkillZip extracts the skill files into a temp dir first, and then moves the dir atomically into place.
+// So a bad entry stops the full upload and leaves no half-written skill. It returns the count of files.
+func (s *Server) installSkillZip(entriesAll []skillZipEntry, prefix, skillPath string, overwrite bool) (int, error) {
+	if err := os.MkdirAll(s.skillDir, skillSubdirMode); err != nil {
+		log.Printf("[skills] failed to make the skill directory: %v", err)
 	}
-
-	// extract into a temp dir first, then atomically swap in — a bad entry aborts
-	// the whole upload without leaving a half-written skill.
-	_ = os.MkdirAll(s.skillDir, 0o755)
 	tmp, err := os.MkdirTemp(s.skillDir, ".upload-*")
 	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		return 0, err
 	}
-	defer os.RemoveAll(tmp) // no-op after a successful rename
+	defer func() {
+		// This does nothing after a successful rename.
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			log.Printf("[skills] failed to remove the upload temp dir: %v", rmErr)
+		}
+	}()
+	entries, err := extractSkillZip(entriesAll, prefix, tmp)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "SKILL.md")); err != nil {
+		return 0, &skillUploadError{400, "SKILL.md missing after extraction"}
+	}
+	if overwrite {
+		if rmErr := os.RemoveAll(skillPath); rmErr != nil {
+			log.Printf("[skills] failed to remove the old skill before the overwrite: %v", rmErr)
+		}
+	}
+	if err := os.Rename(tmp, skillPath); err != nil {
+		return 0, &skillUploadError{500, "install failed: " + err.Error()}
+	}
+	return entries, nil
+}
 
+// extractSkillZip writes the entries under prefix into tmp. It checks each path, the count of files,
+// and the size of each file and of all files. It returns the count of files.
+func extractSkillZip(entriesAll []skillZipEntry, prefix, tmp string) (int, error) {
 	var total int64
 	entries := 0
 	for _, e := range entriesAll {
-		f := e.f
-		// only files under the skill root; skip anything outside it.
+		// Only the files under the skill root; skip all that is outside it.
 		if prefix != "" && !strings.HasPrefix(e.name, prefix) {
 			continue
 		}
@@ -480,69 +625,65 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 		clean, msg := skillRelPath(rel)
 		if msg != "" {
-			writeErr(w, 400, "archive contains invalid path "+e.name+": "+msg)
-			return
+			return 0, &skillUploadError{400, "archive contains invalid path " + e.name + ": " + msg}
 		}
-		if entries++; entries > maxSkillEntries {
-			writeErr(w, 400, "archive contains too many files")
-			return
+		entries++
+		if entries > maxSkillEntries {
+			return 0, &skillUploadError{400, "archive contains too many files"}
 		}
-		if f.UncompressedSize64 > maxSkillFileBytes {
-			writeErr(w, 400, "file too large: "+rel)
-			return
+		if e.f.UncompressedSize64 > maxSkillFileBytes {
+			return 0, &skillUploadError{400, "file too large: " + rel}
 		}
-		dst := filepath.Join(tmp, clean)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		rc, err := f.Open()
+		n, err := extractSkillEntry(e.f, filepath.Join(tmp, clean))
 		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		out, err := os.Create(dst)
-		if err != nil {
-			rc.Close()
-			writeErr(w, 500, err.Error())
-			return
-		}
-		n, err := io.Copy(out, io.LimitReader(rc, maxSkillFileBytes+1))
-		out.Close()
-		rc.Close()
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
+			return 0, err
 		}
 		total += n
 		if total > maxSkillTotalBytes {
-			writeErr(w, 400, "archive is too large once extracted")
-			return
+			return 0, &skillUploadError{400, "archive is too large once extracted"}
 		}
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "SKILL.md")); err != nil {
-		writeErr(w, 400, "SKILL.md missing after extraction")
-		return
-	}
-
-	if overwrite {
-		_ = os.RemoveAll(skillPath)
-	}
-	if err := os.Rename(tmp, skillPath); err != nil {
-		writeErr(w, 500, "install failed: "+err.Error())
-		return
-	}
-	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
+	return entries, nil
 }
 
-// readZipEntry reads a single entry's bytes (capped). Takes the *zip.File rather than
-// a name because zr.Open rejects names that aren't valid UTF-8 (GBK-named archives).
-func readZipEntry(f *zip.File) ([]byte, error) {
+// extractSkillEntry writes one zip entry to dst, and reads at most maxSkillFileBytes+1 bytes.
+// It returns the count of written bytes.
+func extractSkillEntry(f *zip.File, dst string) (n int64, err error) {
+	if mkErr := os.MkdirAll(filepath.Dir(dst), skillSubdirMode); mkErr != nil {
+		return 0, mkErr
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if closeErr := rc.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out, err := os.Create(filepath.Clean(dst))
+	if err != nil {
+		return 0, err
+	}
+	n, err = io.Copy(out, io.LimitReader(rc, maxSkillFileBytes+1))
+	if closeErr := out.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
+	return n, err
+}
+
+// readZipEntry reads the bytes of a single entry (capped). It takes the *zip.File and not
+// a name, because zr.Open refuses names that are not valid UTF-8 (archives with GBK names).
+func readZipEntry(f *zip.File) (data []byte, err error) {
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
+	defer func() {
+		if closeErr := rc.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	return io.ReadAll(io.LimitReader(rc, maxSkillFileBytes))
 }
 
@@ -567,18 +708,17 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
-// skillPathBlocked lists the ASCII characters a skill-relative path may not contain.
-// '\' is a Windows separator; '%' keeps double-URL-encoding tricks from surviving
-// (Go's net/http URL-decodes PathValue once — %2F→/ %2e→. — so an attacker sending
-// %252e%252e arrives here as the literal "%2e%2e" and is rejected on the '%'); '#'
-// and '?' would truncate the path when it travels back through a URL; the rest are
-// reserved on Windows filesystems.
+// skillPathBlocked lists the ASCII characters that a skill-relative path must not have.
+// '\' is a Windows separator. '%' stops double-URL-encoding tricks.
+// The net/http package of Go URL-decodes PathValue one time (%2F→/ %2e→.). So when an attacker sends
+// %252e%252e, it gets here as the literal "%2e%2e", and the function refuses it because of the '%'.
+// '#' and '?' cut the path when it goes back through a URL. Windows file systems reserve the other characters.
 const skillPathBlocked = `\%#?*:"<>|`
 
-// skillPathRune reports whether r may appear in a client-supplied skill path.
-// It is a blacklist over Unicode rather than an ASCII whitelist so that Chinese (and any
-// other script) file names work, while everything that makes path validation hard is
-// still refused: control/format characters, look-alike whitespace, separators.
+// skillPathRune tells if r can be in a skill path that a client sends.
+// It is a blacklist over Unicode and not an ASCII whitelist, so that Chinese (and all
+// other scripts) file names work. It still refuses all that makes a path check hard:
+// control and format characters, look-alike whitespace, separators.
 func skillPathRune(r rune) bool {
 	switch {
 	case r < 0x20, r == 0x7f, r == utf8.RuneError:
@@ -586,22 +726,22 @@ func skillPathRune(r rune) bool {
 	case strings.ContainsRune(skillPathBlocked, r):
 		return false
 	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Co, r), unicode.Is(unicode.Cs, r):
-		return false // zero-width joiners, bidi overrides (RLO file-name spoofing), private use
+		return false // zero-width joiners, bidi overrides (RLO file-name fakes), private use
 	case r != ' ' && unicode.IsSpace(r):
 		return false // NBSP / full-width space and the like: they look like a space but are not
 	}
 	return true
 }
 
-// maxSkillPathLen caps a relative path so a pathological name can't reach the syscall.
+// maxSkillPathLen caps a relative path, so a pathological name cannot get to the syscall.
 const maxSkillPathLen = 512
 
-// skillRelPath validates a relative file path supplied by the client.
-// Returns the cleaned path and an empty error string on success.
-// Validation order matters: character check first (before Clean) so encoding tricks
-// can't survive normalization.
-func skillRelPath(file string) (string, string) {
-	// 1. Character check — before normalization. Defeats null bytes, backslash,
+// skillRelPath checks a relative file path that the client sends.
+// It returns the cleaned path and an empty error string when the path is correct.
+// The order of the checks is important: the character check comes first (before Clean), so encoding tricks
+// cannot stay after Clean.
+func skillRelPath(file string) (clean, msg string) {
+	// 1. Character check, before Clean. It stops null bytes, backslash,
 	//    '%', control characters and unicode look-alikes; CJK names pass through.
 	if file == "" || len(file) > maxSkillPathLen {
 		return "", "invalid path: empty or too long"
@@ -614,44 +754,49 @@ func skillRelPath(file string) (string, string) {
 			return "", "invalid path: illegal character " + strconv.QuoteRune(r)
 		}
 	}
-	// 2. Reject ".." explicitly. With the whitelist above, encoding bypass is already
-	//    impossible, but we keep this check so the intent is obvious to reviewers.
+	// 2. Refuse ".." explicitly. The whitelist above already stops an encoding bypass,
+	//    but this check stays, so the intent is clear to reviewers.
 	if strings.Contains(file, "..") {
 		return "", "invalid path: '..' not allowed"
 	}
-	// 3. Reject leading slash and empty segments (double slash).
-	//    Leading slash would survive filepath.Clean as an absolute path.
+	// 3. Refuse a slash at the start and empty segments (double slash).
+	//    A slash at the start stays after filepath.Clean as an absolute path.
 	if strings.HasPrefix(file, "/") || strings.Contains(file, "//") {
 		return "", "invalid path: must be relative with no empty segments"
 	}
-	// 4. Normalize as a URL/API path, not as a host filesystem path. API paths
-	//    always use '/', including when Lantern runs on Windows. Filesystem calls
+	// 4. Make it normal as a URL/API path, not as a host file system path. API paths
+	//    always use '/', also when Lantern runs on Windows. The file system calls
 	//    below accept this canonical form through filepath.Join.
-	clean := path.Clean(file)
+	clean = path.Clean(file)
 	if clean == "." || path.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
 	return clean, ""
 }
 
-// walkSkillFiles returns all files under root (relative to root), sorted,
-// including files in subdirectories (scripts/, references/, assets/, etc.).
-// walkSkillFiles returns all entries under root relative to root.
-// Directories are included with a trailing "/" so the frontend can distinguish
-// them from files and render empty folders in the tree.
+// walkSkillFiles returns all entries under root, relative to root and sorted.
+// It also gives the files in subdirectories (scripts/, references/, assets/, etc.).
+// A directory has a "/" at the end, so the frontend can tell it from a file
+// and show empty folders in the tree.
 func walkSkillFiles(root string) ([]string, error) {
 	var entries []string
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			return nil // skip unreadable entries
-		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil || rel == "." {
+			// Skip an entry that the walk cannot read.
+			log.Printf("[skills] skipped an entry that cannot be read: %v", err)
 			return nil
 		}
-		// The file list is an HTTP API contract consumed by a frontend that splits
-		// paths on '/'. filepath.Rel uses '\\' on Windows, so normalize before the
-		// value leaves the backend.
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			log.Printf("[skills] skipped an entry with no relative path: %v", relErr)
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+		// The file list is an HTTP API contract. Its frontend splits
+		// paths on '/'. filepath.Rel uses '\\' on Windows, so make the value normal before
+		// it leaves the backend.
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
