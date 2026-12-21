@@ -248,12 +248,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM assets WHERE id=$1`, id) })
-		label := ""
-		for name, value := range chatMentionKinds {
-			if value == kind {
-				label = name
-			}
-		}
+		label := chatMentionLabel(kind)
 		fmt.Fprintf(&refs, "@[%s#%d entry] ", label, id)
 		items, err := pg.SearchChatMentions(t.Context(), kind, fmt.Sprint(id))
 		if err != nil || len(items) == 0 || items[0].ID != id || items[0].Kind != kind {

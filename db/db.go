@@ -144,6 +144,14 @@ type DB struct {
 	interceptExactCountCap int
 }
 
+// Wrap returns a DB that uses an open pool and ctx for its queries.
+// Wrap does not migrate the schema. Use Open for the PostgreSQL store.
+func Wrap(ctx context.Context, sqlDB *sql.DB) *DB {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(sqlDB != nil, "underlying sql.DB must not be nil")
+	return &DB{DB: sqlDB, reqCtx: ctx, interceptExactCountCap: defaultInterceptExactCountCap}
+}
+
 // WithContext returns a shallow DB view bound to ctx so callers can cancel queries.
 func (d *DB) WithContext(ctx context.Context) *DB {
 	assert.That(d != nil, "DB must not be nil")

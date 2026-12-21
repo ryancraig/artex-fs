@@ -168,7 +168,7 @@ func TestIncompleteScriptConfigDefaultsToModel(t *testing.T) {
 	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)`); err != nil {
 		t.Fatal(err)
 	}
-	i := New(&db.DB{DB: sqldb})
+	i := New(db.Wrap(t.Context(), sqldb))
 	for _, value := range []string{"", "invalid", "ask", "model"} {
 		if value != "" {
 			if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, settingJudgeIncompleteScript, value); err != nil {

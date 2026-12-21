@@ -38,7 +38,7 @@ func retryTestInterceptor(t *testing.T, settings map[string]string) *Interceptor
 			t.Fatal(err)
 		}
 	}
-	return New(&db.DB{DB: d})
+	return New(db.Wrap(t.Context(), d))
 }
 
 func TestJudgeFailActionDefaultsAndOverrides(t *testing.T) {

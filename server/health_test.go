@@ -88,27 +88,37 @@ func TestVersionRequiresAuthentication(t *testing.T) {
 		basic  bool
 		token  string
 		cookie bool
-		want   int
+		// gateCookie sends the gate cookie that a Basic Auth answer sets.
+		gateCookie bool
+		want       int
 	}{
 		{name: "anonymous", want: http.StatusUnauthorized},
 		{name: "invalid JWT", token: "invalid", want: http.StatusUnauthorized},
 		{name: "valid JWT", token: "valid", want: http.StatusOK},
-		{name: "valid JWT cookie", token: "valid", cookie: true, want: http.StatusOK},
+		{name: "valid JWT cookie", token: "valid", cookie: true, want: http.StatusUnauthorized},
 		{name: "gate anonymous", gate: true, want: http.StatusUnauthorized},
 		{name: "gate Basic Auth only", gate: true, basic: true, want: http.StatusUnauthorized},
 		{name: "gate JWT only", gate: true, token: "valid", want: http.StatusUnauthorized},
 		{name: "gate invalid JWT", gate: true, basic: true, token: "invalid", want: http.StatusUnauthorized},
-		{name: "gate both credentials", gate: true, basic: true, token: "valid", cookie: true, want: http.StatusOK},
+		{name: "gate Basic Auth and JWT cookie", gate: true, basic: true, token: "valid", cookie: true, want: http.StatusUnauthorized},
+		{name: "gate cookie and JWT", gate: true, gateCookie: true, token: "valid", want: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := basicAuthTestServer(t)
+			var gateCookies []*http.Cookie
 			if tc.gate {
 				w := saveBasicAuthForTest(s, `{"enabled":true,"username":"entry","password":"test-pass"}`)
 				if w.Code != http.StatusOK {
 					t.Fatalf("enable gate: %d %s", w.Code, w.Body.String())
 				}
+				gateCookies = w.Result().Cookies()
 			}
 			r := httptest.NewRequest(http.MethodGet, "/api/version", nil)
+			if tc.gateCookie {
+				for _, c := range gateCookies {
+					r.AddCookie(c)
+				}
+			}
 			if tc.basic {
 				r.SetBasicAuth("entry", "test-pass")
 			}

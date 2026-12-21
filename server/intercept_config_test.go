@@ -102,7 +102,7 @@ func TestJudgeConfigRetryRoundTrip(t *testing.T) {
 	if _, err := sqldb.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)`); err != nil {
 		t.Fatal(err)
 	}
-	pg := &db.DB{DB: sqldb}
+	pg := db.Wrap(t.Context(), sqldb)
 	s := &Server{m: &Manager{pg: pg, interceptor: intercept.New(pg)}}
 	for _, tc := range []struct{ count, interval int }{{2, 17}, {20, 3600000}, {0, 0}} {
 		cfg := s.m.interceptor.GetJudgeConfig()
@@ -144,7 +144,7 @@ func TestJudgeConfidenceThresholdKeepsExplicitZeroAndRejectsOutOfRange(t *testin
 	if _, err := sqldb.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)`); err != nil {
 		t.Fatal(err)
 	}
-	pg := &db.DB{DB: sqldb}
+	pg := db.Wrap(t.Context(), sqldb)
 	s := &Server{m: &Manager{pg: pg, interceptor: intercept.New(pg)}}
 	cfg := s.m.interceptor.GetJudgeConfig()
 	cfg.ConfidenceThreshold = 0

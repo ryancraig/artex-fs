@@ -6,11 +6,11 @@ import (
 )
 
 func TestScrubStartupSecretsClearsBootstrapVars(t *testing.T) {
-	for _, k := range startupSecretEnvVars {
+	for _, k := range startupSecretEnvVars() {
 		t.Setenv(k, "secret-value")
 	}
 	ScrubStartupSecrets()
-	for _, k := range startupSecretEnvVars {
+	for _, k := range startupSecretEnvVars() {
 		if v := os.Getenv(k); v != "" {
 			t.Errorf("%s was not scrubbed (got %q)", k, v)
 		}
