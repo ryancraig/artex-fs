@@ -171,6 +171,7 @@ func (s *Server) validateFindingReviewCompletion(conv int64) error {
 }
 
 func matchUnifiedReportSection(t string, aliases [][]string) int {
+	assert.That(len(aliases) > 0, "report section aliases must not be empty")
 	if !strings.HasPrefix(t, "#") {
 		return -1
 	}

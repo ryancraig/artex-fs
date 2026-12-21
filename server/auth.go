@@ -44,6 +44,7 @@ const errDataSourceUnavailable = "data source temporarily unavailable, please tr
 // validatePassword returns an empty string on success. Otherwise it returns a
 // reason that the user can see as it is.
 func validatePassword(pw string) string {
+	assert.That(minPasswordRunes > 0 && maxPasswordBytes >= minPasswordRunes, "password bounds must be ordered")
 	if utf8.RuneCountInString(pw) < minPasswordRunes {
 		return fmt.Sprintf("password must be at least %d characters", minPasswordRunes)
 	}
@@ -176,6 +177,7 @@ func verifyJWT(tokenStr string, key []byte) bool {
 // extractToken reads the bearer token from the Authorization header only.
 // Cookies and query-string tokens are intentionally rejected in headless mode.
 func extractToken(r *http.Request) string {
+	assert.That(r != nil, "request must not be nil")
 	h := r.Header.Get("Authorization")
 	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
 		return strings.TrimSpace(h[7:])
@@ -187,6 +189,7 @@ func extractToken(r *http.Request) string {
 // never applies to /api (ADR-0013). /api/auth/*, /api/health and the Basic
 // Auth gate check are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
+	assert.That(s != nil && h != nil, "server and next handler must not be nil")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if p == "/api/health" || p == "/api/basic-auth/check" {
@@ -219,6 +222,7 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 // frontend sends the user to /setup to set a password (login/page.tsx). So a
 // database fault as a 200 pushes the user to overwrite the current password.
 func (s *Server) authStatus(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -233,6 +237,7 @@ func (s *Server) authStatus(w http.ResponseWriter, _ *http.Request) {
 
 // POST /api/auth/init — sets the password for the first time; rejected if already set.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -289,6 +294,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 // token AND the current password. This route is under /api/auth/*, which
 // requireAuth exempts, so this handler checks the token.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -341,6 +347,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/auth/login — validates username/password and returns a JWT.
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return

@@ -85,6 +85,7 @@ func (s *Server) deleteAbortKeepsPause(id int64, taskID string) bool {
 }
 
 func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := canonicalTaskID(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid task id")
@@ -155,6 +156,7 @@ func (s *Server) releaseDeletedTaskRuntime(id string) {
 }
 
 func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {
+	assert.That(w != nil && err != nil, "writer and cleanup error must not be nil")
 	result.CleanupWarning = err.Error()
 	writeJSON(w, http.StatusOK, result)
 }

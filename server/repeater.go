@@ -67,6 +67,7 @@ type repeaterSendResponse struct {
 }
 
 func (s *Server) registerRepeater(mux *http.ServeMux) {
+	assert.That(s != nil && mux != nil, "server and mux must not be nil")
 	mux.HandleFunc("POST /api/repeater/send", s.sendRepeater)
 }
 
@@ -330,6 +331,7 @@ type repeaterTargetURL struct {
 }
 
 func (t *repeaterTargetURL) requestURL() *url.URL {
+	assert.That(t != nil && t.origin != nil, "repeater target must have an origin")
 	if !t.needsOpaque {
 		u := *t.parsed
 		return &u
@@ -519,6 +521,7 @@ func repeaterAllowLocal() bool {
 }
 
 func repeaterCheckURL(u *url.URL) error {
+	assert.That(u != nil, "URL must not be nil")
 	if repeaterAllowLocal() {
 		return nil
 	}
@@ -671,6 +674,7 @@ func repeaterBlockSensitiveDial(_, address string, _ syscall.RawConn) error {
 }
 
 func repeaterRedactError(err error) string {
+	assert.That(err != nil, "error must not be nil")
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		host := ""

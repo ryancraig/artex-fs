@@ -30,6 +30,7 @@ type pathLookup interface {
 type execPathLookup struct{}
 
 func (execPathLookup) LookPath(file string) (string, error) {
+	assert.That(file != "", "file name must not be empty")
 	return exec.LookPath(file)
 }
 

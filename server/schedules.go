@@ -203,9 +203,11 @@ func (s *Server) setScheduleEnabled(w http.ResponseWriter, r *http.Request, enab
 }
 
 func (s *Server) pauseSchedule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil, "server must not be nil")
 	s.setScheduleEnabled(w, r, false)
 }
 func (s *Server) resumeSchedule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil, "server must not be nil")
 	s.setScheduleEnabled(w, r, true)
 }
 
@@ -240,10 +242,12 @@ func (s *Server) runScheduleNow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runScheduleTasks(item *db.TaskSchedule) (started int, runErrors []string) {
+	assert.That(s != nil && item != nil, "server and schedule must not be nil")
 	return s.startScheduleTasks(item, false)
 }
 
 func (s *Server) runScheduleTasksNow(item *db.TaskSchedule) (started int, runErrors []string) {
+	assert.That(s != nil && item != nil, "server and schedule must not be nil")
 	return s.startScheduleTasks(item, true)
 }
 

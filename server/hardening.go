@@ -97,6 +97,7 @@ func (l *ipRateLimiter) allow(ip string, now time.Time) (allowed bool, retryAfte
 }
 
 func clientIPFromRequest(r *http.Request) string {
+	assert.That(r != nil, "request must not be nil")
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil || host == "" {
 		return strings.TrimSpace(r.RemoteAddr)
@@ -105,6 +106,7 @@ func clientIPFromRequest(r *http.Request) string {
 }
 
 func apiOriginAllowed(r *http.Request) bool {
+	assert.That(r != nil, "request must not be nil")
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -117,6 +119,7 @@ func apiOriginAllowed(r *http.Request) bool {
 }
 
 func setAPISecurityHeaders(w http.ResponseWriter) {
+	assert.That(w != nil, "writer must not be nil")
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -162,6 +165,7 @@ func configuredJWTTTL() time.Duration {
 }
 
 func (s *Server) hardenAPI(next http.Handler) http.Handler {
+	assert.That(s != nil && next != nil, "server and next handler must not be nil")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setAPISecurityHeaders(w)
 		if !apiOriginAllowed(r) {
@@ -191,6 +195,7 @@ func (s *Server) hardenAPI(next http.Handler) http.Handler {
 }
 
 func (s *Server) auditLog(event string, r *http.Request, status int, detail string) {
+	assert.That(event != "" && r != nil, "audit event and request must be set")
 	attrs := []any{
 		"event", event,
 		"method", r.Method,
@@ -208,6 +213,7 @@ func (s *Server) auditLog(event string, r *http.Request, status int, detail stri
 }
 
 func (s *Server) initHardeningFromEnv() error {
+	assert.That(s != nil, "server must not be nil")
 	s.authLimiter = newIPRateLimiter(authRateLimitBurst, authRateLimitWindow)
 	s.allowUnsafeAdmin = parseEnvBool(envAllowUnsafeAdmin)
 	mode := strings.ToLower(strings.TrimSpace(os.Getenv(envAuthMode)))
@@ -252,6 +258,7 @@ func readFileInRoot(path string) (data []byte, err error) {
 
 // SeedAdminPasswordFromEnv hashes and stores a bootstrap password when none exists yet.
 func (s *Server) SeedAdminPasswordFromEnv() error {
+	assert.That(s != nil, "server must not be nil")
 	if s.m == nil || s.m.pg == nil {
 		return nil
 	}

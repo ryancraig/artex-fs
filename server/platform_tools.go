@@ -84,6 +84,7 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 // ---- skills ----
 
 func (s *Server) toolCreateSkill() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return wrTool("create_skill",
 		"Create a new skill (writes SKILL.md, per the agentskills.io spec). name: lower-case letters/digits/hyphens.",
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -125,6 +126,7 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateSkillFile() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return wrTool("update_skill_file",
 		"Write/overwrite one file inside a skill (default SKILL.md). Used to modify the skill content or add scripts/references.",
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -185,6 +187,7 @@ func toDBTool(a customToolToolInput) *db.Tool {
 }
 
 func (s *Server) toolCreateCustomTool() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return wrTool("create_custom_tool", "[IMPORTANT] When you install a tool the platform does not have, call this tool to register the installed tool with the platform so the platform can invoke it! Creates a custom tool (shell/command/script/http). shell = bash environment declaration; only key+description+agents are needed, no exec/schema.",
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
@@ -216,6 +219,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateCustomTool() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return wrTool("update_custom_tool", "Modify an existing custom tool (by key).",
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
@@ -277,6 +281,7 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 }
 
 func (s *Server) toolCreateMCP() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return wrTool("create_mcp", "Create an MCP server (stdio/http/sse). After creation its tools must be granted per agent visibility.",
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
@@ -296,6 +301,7 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateMCP() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return wrTool("update_mcp", "Modify an existing MCP server (by id).",
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput

@@ -22,6 +22,7 @@ import (
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
+	assert.That(s != nil && s.m != nil, "server manager must not be nil")
 	return evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
 }
 
@@ -111,6 +112,7 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 }
 
 func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
+	assert.That(s != nil && mux != nil, "server and mux must not be nil")
 	base := "/api/exploration/findings/{id}/traffic"
 	mux.HandleFunc("GET "+base, s.getFindingTraffic)
 	mux.HandleFunc("POST "+base, s.bindFindingTraffic)
@@ -122,6 +124,7 @@ func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
 }
 
 func evidenceError(w http.ResponseWriter, err error) {
+	assert.That(w != nil && err != nil, "writer and error must not be nil")
 	status := http.StatusUnprocessableEntity
 	if errors.Is(err, db.ErrEvidenceConflict) || errors.Is(err, db.ErrTaskArchiveState) {
 		status = http.StatusConflict
@@ -133,6 +136,7 @@ func evidenceError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, write bool) (int64, bool) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeErr(w, 400, "invalid finding id")
@@ -167,6 +171,7 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
 }
 
 func trafficSummary(in *db.FindingTraffic) *db.FindingTraffic {
+	assert.That(in != nil, "finding traffic must not be nil")
 	out := *in
 	out.Bindings = append([]db.FindingTrafficBinding{}, in.Bindings...)
 	for i := range out.Bindings {
@@ -177,6 +182,7 @@ func trafficSummary(in *db.FindingTraffic) *db.FindingTraffic {
 }
 
 func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := s.findingTrafficAccess(w, r, false)
 	if !ok {
 		return
@@ -190,6 +196,7 @@ func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := s.findingTrafficAccess(w, r, true)
 	if !ok {
 		return
@@ -214,6 +221,7 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := s.findingTrafficAccess(w, r, true)
 	if !ok {
 		return
@@ -343,6 +351,7 @@ func trimPartialRune(raw []byte) []byte {
 }
 
 func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := s.findingTrafficAccess(w, r, false)
 	if !ok {
 		return
@@ -373,6 +382,7 @@ func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, ok := s.findingTrafficAccess(w, r, false)
 	if !ok {
 		return
@@ -438,6 +448,7 @@ func writeEvidenceDownload(w http.ResponseWriter, store *evidence.Store, snapsho
 }
 
 func (s *Server) toolGetFindingTraffic() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return roTool("get_finding_traffic", "Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id uses the standalone finding record ID returned in the report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list and version; an empty list is normal: for non-HTTP findings such as TCP, or when nothing was captured, the report can still be written from text/command evidence, and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response) and offset. When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id still uses the exploration node ID.",
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

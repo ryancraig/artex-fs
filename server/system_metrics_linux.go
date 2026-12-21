@@ -94,6 +94,7 @@ func cgroupCPU() (use uint64, limit float64, ok bool) {
 }
 
 func parseCgroupCPUUsage(dir string) (uint64, bool) {
+	assert.That(dir != "", "cgroup directory must not be empty")
 	b, err := readFileInDir(dir, "cpu.stat")
 	if err != nil {
 		return 0, false
@@ -172,6 +173,7 @@ func cgroupMemoryUsage(d controllerDirs) (uint64, bool) {
 
 // cgroupLimit returns the smallest finite limit from leaf to mount root.
 func cgroupLimit(d controllerDirs, v2Name, v1Name string) uint64 {
+	assert.That(v2Name != "" && v1Name != "", "cgroup file names must not be empty")
 	if d.leaf == "" {
 		return 0
 	}

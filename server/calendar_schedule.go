@@ -106,6 +106,7 @@ func onceScheduleBounds(s *db.TaskSchedule, loc *time.Location) (start time.Time
 
 // evaluateOnceScheduleWindow evaluates a one-time plan at now.
 func evaluateOnceScheduleWindow(s *db.TaskSchedule, now time.Time, loc *time.Location) scheduleWindow {
+	assert.That(s != nil && loc != nil, "schedule and location must not be nil")
 	start, end, ok := onceScheduleBounds(s, loc)
 	if !ok {
 		return scheduleWindow{}
@@ -170,6 +171,7 @@ func evaluateWeeklyScheduleWindow(s *db.TaskSchedule, now time.Time, loc *time.L
 // calendar window. The date when a user made a plan does not tell when its next
 // window opens.
 func evaluateRuntimeScheduleWindow(item *db.TaskSchedule, now, startedAt time.Time) scheduleWindow {
+	assert.That(item != nil, "schedule must not be nil")
 	w := evaluateScheduleWindow(item, now)
 	if !item.Enabled || item.Status == "completed" {
 		w.active = false
@@ -199,6 +201,7 @@ func evaluateRuntimeScheduleWindow(item *db.TaskSchedule, now, startedAt time.Ti
 // next enabled calendar. After that end, the normal union of windows controls
 // plans that overlap. Open-ended or disabled plans set no deadline.
 func (s *Server) taskManualScheduleEnd(taskID string, now time.Time) (*time.Time, error) {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
 		return nil, err
@@ -209,24 +212,40 @@ func (s *Server) taskManualScheduleEnd(taskID string, now time.Time) (*time.Time
 	}
 	var until *time.Time
 	for _, item := range items {
-		for _, boundID := range item.TaskIDs {
-			if boundID != id {
-				continue
-			}
-			if until == nil {
-				unbounded := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
-				until = &unbounded
-			}
-			if item.Enabled && item.Status != "completed" {
-				w := evaluateScheduleWindow(item, now)
-				if w.nextEnd != nil && w.nextEnd.After(now) && w.nextEnd.Before(*until) {
-					until = w.nextEnd
-				}
-			}
-			break
+		if scheduleBindsTask(item, id) {
+			until = earlierScheduleEnd(item, now, until)
 		}
 	}
 	return until, nil
+}
+
+// scheduleBindsTask tells if the plan item controls the task id.
+func scheduleBindsTask(item *db.TaskSchedule, id int64) bool {
+	assert.That(item != nil, "schedule must not be nil")
+	for _, boundID := range item.TaskIDs {
+		if boundID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// earlierScheduleEnd returns the earlier of until and the next window end of an
+// enabled plan item. A nil until becomes an unbounded deadline first.
+func earlierScheduleEnd(item *db.TaskSchedule, now time.Time, until *time.Time) *time.Time {
+	assert.That(item != nil, "schedule must not be nil")
+	if until == nil {
+		unbounded := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		until = &unbounded
+	}
+	if item.Enabled && item.Status != "completed" {
+		w := evaluateScheduleWindow(item, now)
+		if w.nextEnd != nil && w.nextEnd.After(now) && w.nextEnd.Before(*until) {
+			until = w.nextEnd
+		}
+	}
+	assert.That(until != nil, "schedule end must not be nil")
+	return until
 }
 
 // scheduleQueryContext returns the context of the schedule queries. These
@@ -244,6 +263,7 @@ func (s *Server) scheduleQueryContext() context.Context {
 // calendar can run now. Tasks without a calendar stay eligible. The column
 // schedule_manual_until keeps the manual schedule releases.
 func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, error) {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
 		return false, err
@@ -278,6 +298,7 @@ func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, 
 }
 
 func (sc *Scheduler) fireTaskSchedules() {
+	assert.That(sc != nil, "scheduler must not be nil")
 	sc.fireTaskSchedulesAt(time.Now())
 }
 

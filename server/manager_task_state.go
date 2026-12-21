@@ -45,6 +45,7 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 // admit keeps its FIFO timestamp. A task that a user paused and that goes back
 // into the queue gets a new tail position.
 func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
+	assert.That(m != nil, "manager must not be nil")
 	return m.applyTaskAdmissionWithSchedule(id, expectedStatus, status, queued, mode, preservePosition, nil, false)
 }
 
@@ -52,6 +53,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 // the admit commit. So a failed resume cannot bypass a calendar, and a move up
 // the FIFO keeps the override.
 func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool, manualUntil *time.Time) error {
+	assert.That(m != nil, "manager must not be nil")
 	return m.applyTaskAdmissionWithSchedule(id, expectedStatus, status, queued, mode, preservePosition, manualUntil, false)
 }
 
@@ -350,6 +352,7 @@ func (m *Manager) ConvertProxyPauseToSchedule(id string) error {
 
 // EnqueueTask persists the concurrency hold and syncs the in-memory handle.
 func (m *Manager) EnqueueTask(id, mode string) error {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -400,6 +403,7 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 // StartTaskRunSegment records the start of the actual run, when the engine has
 // admitted a task and is about to run planner or worker work.
 func (m *Manager) StartTaskRunSegment(id string) error {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -425,6 +429,7 @@ func (m *Manager) StartTaskRunSegment(id string) error {
 // FinalizeTaskRunSegment is idempotent. The pause and terminal paths call it, and
 // they can race with a late cancel of the engine.
 func (m *Manager) FinalizeTaskRunSegment(id string) error {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -440,6 +445,7 @@ func (m *Manager) FinalizeTaskRunSegment(id string) error {
 }
 
 func (m *Manager) mirrorTaskRuntime(id string, active int64, started *time.Time) {
+	assert.That(m != nil, "manager must not be nil")
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if t := m.tasks[id]; t != nil {
@@ -451,6 +457,7 @@ func (m *Manager) mirrorTaskRuntime(id string, active int64, started *time.Time)
 }
 
 func (m *Manager) syncTaskRuntime(id string, n int64) error {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	pt, err := m.pg.GetTask(n)
 	if err != nil || pt == nil {
 		return err
@@ -473,6 +480,7 @@ func (m *Manager) syncTaskRuntime(id string, n int64) error {
 // user pauses a queued task, so that a later resume still knows if it must
 // bootstrap.
 func (m *Manager) DequeueTask(id string, clearMode bool) error {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -498,6 +506,7 @@ func (m *Manager) DequeueTask(id string, clearMode bool) error {
 
 // TaskStatus returns a task's current in-memory status (empty if unknown).
 func (m *Manager) TaskStatus(id string) string {
+	assert.That(m != nil, "manager must not be nil")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if t := m.tasks[id]; t != nil {
@@ -509,6 +518,7 @@ func (m *Manager) TaskStatus(id string) string {
 // StampTaskFirstRun stamps first_run_at + deadline_at on the first real run (idempotent
 // in DB) and mirrors deadline_at on the live handle. Returns the deadline unix (0 = unlimited).
 func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
+	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
