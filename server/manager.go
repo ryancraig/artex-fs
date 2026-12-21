@@ -21,9 +21,9 @@ import (
 	"github.com/infrashift/lantern/traffic"
 )
 
-// Task is one engagement: a description + goal + its own exploration store,
-// sharing the process-wide asset store. ID is the PG task id as a string; ExpID
-// is the exploration the task owns.
+// Task is one test job: a description, a goal and its own exploration store.
+// All tasks share the process-wide asset store. ID is the PG task id as a string; ExpID
+// is the exploration that the task owns.
 type Task struct {
 	ID                  string `json:"id"`
 	ExpID               int64  `json:"exploration_id"`
@@ -35,7 +35,7 @@ type Task struct {
 	Description         string `json:"description"`
 	Goal                string `json:"goal"`
 	CreatedAt           int64  `json:"created_at"`
-	CompletedAt         int64  `json:"completed_at,omitempty"` // unix seconds when the terminal state was entered; 0 = not finished
+	CompletedAt         int64  `json:"completed_at,omitempty"` // unix seconds when the task got to the terminal state; 0 = not finished
 	Paused              bool   `json:"paused"`
 	PauseReason         string `json:"pause_reason,omitempty"`
 	ReconnectAttempt    int    `json:"-"`
@@ -44,15 +44,15 @@ type Task struct {
 	ReconnectExhausted  bool   `json:"-"`
 	ReconnectLastError  string `json:"-"`
 	ReconnectGeneration uint64 `json:"-"`
-	Queued              bool   `json:"queued"` // held back by the concurrency limit, waiting for a free slot to start automatically; true = not started yet
-	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
-	// finer than CreatedAt so several tasks enqueued in the same second retain
+	Queued              bool   `json:"queued"` // the concurrency limit holds it back until a slot is free, then it starts automatically; true = not started yet
+	// QueuedAt is an internal Unix-nanosecond sort key. It is intentionally
+	// finer than CreatedAt, so several tasks that go into the queue in the same second keep
 	// their real FIFO order.
 	QueuedAt  int64  `json:"queued_at,omitempty"`
 	QueueMode string `json:"queue_mode,omitempty"`
-	ParentRef string `json:"parent_ref,omitempty"` // parent task id (orchestration spawn record)
+	ParentRef string `json:"parent_ref,omitempty"` // parent task id (record of the spawn_task tool)
 	// Delegator and Agent are the ACP identity that started the task through
-	// /mcp. They do not change after creation, so a read needs no lock.
+	// /mcp. They do not change after the server makes the task, so a read needs no lock.
 	Delegator          string  `json:"-"`
 	Agent              string  `json:"-"`
 	LLMProfileID       *int64  `json:"llm_profile_id,omitempty"` // LLM profile pinned to run this task's planner/worker; nil = use the globally active profile
@@ -63,7 +63,7 @@ type Task struct {
 	LLMFailoverReason  string  `json:"llm_failover_reason,omitempty"`
 	SourceTaskIDs      []int64 `json:"source_task_ids,omitempty"`
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
-	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout are terminal; empty/anything else is derived from the runtime state)
+	Status             string  `json:"status"` // stored lifecycle status (done/failed/timeout are terminal; for empty or other values the runtime state gives the status)
 	// No-result options are immutable. Mutable checkpoint fields use lifecycleMu.
 	NoResultSeconds      int                    `json:"no_result_seconds"`
 	NoResultMinFindings  int                    `json:"no_result_min_findings"`
@@ -73,7 +73,7 @@ type Task struct {
 	StopReason           string                 `json:"stop_reason"`
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner heartbeat trigger interval (seconds)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset-coverage feature switch (fixed at creation, default on)
+	CoverageEnabled      bool                   `json:"coverage_enabled"`       // asset-coverage feature switch (set when the server makes the task, default on)
 	ShareGlobalAssets    bool                   `json:"share_global_assets"`
 	WorkerCount          int                    `json:"worker_count"` // Worker count for this task; 0 = use the global default
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
@@ -88,17 +88,16 @@ type Task struct {
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
 
-	// pendingTriggers accumulates the concrete changes (worker done / finding) that
-	// fired planning rounds since the last one consumed them. The debounce coalesces
-	// a burst into one round, so several may pile up before drainTriggers() clears them.
+	// pendingTriggers collects the concrete changes (worker done / finding) that
+	// started planner rounds after the last round used them. The debounce joins
+	// a burst into one round, so several can collect before drainTriggers() clears them.
 	trigMu          sync.Mutex
 	pendingTriggers []agent.TriggerEvent
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
-// lifecycle and inherited-scope context. Callers must use lifecycleSnapshot and
-// updateLifecycle instead of reading or writing the corresponding Task fields
-// directly after the task has been published by Manager.
+// lifecycle and the inherited scope. After Manager publishes the task, callers must use lifecycleSnapshot and
+// updateLifecycle. They must not read or write the related Task fields directly.
 type taskLifecycleState struct {
 	ShareGlobalAssets   bool
 	WorkerCount         int
@@ -167,7 +166,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	}
 }
 
-func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
+func (t *Task) updateLifecycle(update func(*taskLifecycleState)) { // semscope: allow(NASA-P10-09) the update must run while this function holds lifecycleMu
 	if t == nil || update == nil {
 		return
 	}
@@ -219,8 +218,8 @@ func cloneInt64Ptr(value *int64) *int64 {
 	if value == nil {
 		return nil
 	}
-	copy := *value
-	return &copy
+	cloned := *value
+	return &cloned
 }
 
 func (t *Task) llmStateSnapshot() taskLLMState {
@@ -279,20 +278,20 @@ type Manager struct {
 	dir         string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
+	traffic     *traffic.Traffic       // process-wide recording proxy (can be nil)
 	oast        *oast.OAST             // out-of-band callback listener (nil unless LANTERN_OAST=1)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	enrich      *enrich.Engine         // engine-side asset auto-complete (DNS/HTTP)
+	interceptor *intercept.Interceptor // user-configured rules that stop tool calls
 
-	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
+	companyMu sync.Mutex // puts the task/company-scope commits and the add of live handles in one order
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
 	taskStateMu         sync.Mutex
-	controlMu           *sync.Mutex // Server's admission/task-control mutex, when attached.
+	controlMu           *sync.Mutex // the mutex of the Server for admit and task control, when attached.
 	mu                  sync.RWMutex
 	tasks               map[string]*Task
-	workerConfigChanged func()
+	workerConfigChanged func() // semscope: allow(NASA-P10-09) the engine installs its reconciler later because NewManager runs before the engine exists
 	active              string
 	trafficOn           bool // traffic capture switch (default off; settings.traffic_capture)
 	llmRecOn            bool // LLM recording switch (default off; settings.llm_record)
@@ -305,8 +304,8 @@ type Manager struct {
 	webSearchProxy   string
 	// globalProxy is the egress proxy all target traffic routes through
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
-	// capture is on it becomes the MITM's upstream; when capture is off it is
-	// injected into agent bash env / WebFetch directly. See ProxyAddr.
+	// capture is on, it becomes the upstream of the MITM. When capture is off, the server puts it
+	// into the agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy         string
 	proxyPool           *proxyPoolState
 	forwardProxy        *dynamicForwardProxy
@@ -315,13 +314,13 @@ type Manager struct {
 	proxyPoolConfigured atomic.Bool
 }
 
-// SetTaskControlMutex lets lifecycle operations that originate in Manager
-// participate in the Server's admission/task-control critical section.
+// SetTaskControlMutex lets the lifecycle operations that start in Manager
+// use the critical section of the Server for admit and task control.
 func (m *Manager) SetTaskControlMutex(mu *sync.Mutex) { m.controlMu = mu }
 
-// SetWorkerConfigChangedCallback installs the engine's live worker reconciler.
-// Successful worker-setting writes invoke it after releasing Manager locks.
-func (m *Manager) SetWorkerConfigChangedCallback(callback func()) {
+// SetWorkerConfigChangedCallback installs the live worker reconciler of the engine.
+// A successful write of a worker setting calls it after it releases the Manager locks.
+func (m *Manager) SetWorkerConfigChangedCallback(callback func()) { // semscope: allow(NASA-P10-09) the engine installs its reconciler later because NewManager runs before the engine exists
 	m.mu.Lock()
 	m.workerConfigChanged = callback
 	m.mu.Unlock()
@@ -336,24 +335,62 @@ func (m *Manager) notifyWorkerConfigChanged() {
 	}
 }
 
-// Enrich returns the asset auto-completion engine (may be nil if init failed).
+// Enrich returns the asset auto-complete engine (can be nil if init failed).
 func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 
-// NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
-// traffic-recording proxy. PostgreSQL is required (it is the single data source).
+// NewManager connects to PostgreSQL. If proxyAddr is not empty, it also starts the
+// proxy that records the traffic. PostgreSQL is necessary (it is the single data source).
 func NewManager(dir, proxyAddr string) (*Manager, error) {
-	// Resolve the data dir to an ABSOLUTE path up front. Every data path derives
-	// from it — notably the MITM CA cert, whose path is injected into worker shells
-	// (SSL_CERT_FILE/CURL_CA_BUNDLE) and read by WebFetch. A relative path (the
-	// default is "./data" under `go run`) only resolves when the current working
-	// directory happens to match, so curl/WebFetch in a different CWD fail to load
-	// the CA → TLS to the proxy breaks (curl 000 / EOF). Absolute makes it CWD-proof.
+	dir, err := managerDataDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	pg, err := openManagerDB()
+	if err != nil {
+		return nil, err
+	}
+	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m.loadFileScope()
+	m.initForwardProxy()
+	if proxyAddr != "" {
+		if err := m.openTraffic(proxyAddr); err != nil {
+			closeManagerDB(pg)
+			return nil, err
+		}
+	}
+	m.loadEgressSettings()
+	m.initProxyPool()
+	if m.traffic != nil {
+		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
+			log.Printf("[proxy] global proxy %q is invalid, ignored: %v", m.globalProxy, err)
+		}
+	}
+	m.openOAST()
+	m.enrich = enrich.New(m.assets, m, 4)
+	// Align the seeded browser MCP with the stored capture state. So a restart
+	// with capture already on keeps Playwright on the route through the proxy.
+	m.syncBrowserMCPProxy()
+	return m, nil
+}
+
+// managerDataDir makes the data dir an ABSOLUTE path and makes the directory.
+// Each data path comes from it. An example is the MITM CA cert: the server puts its path into the worker
+// shells (SSL_CERT_FILE/CURL_CA_BUNDLE), and WebFetch reads it. A relative path (the
+// default is "./data" under `go run`) is correct only when the current
+// directory is the same. Then curl and WebFetch in a different CWD cannot load
+// the CA, and TLS to the proxy breaks (curl 000 / EOF). An absolute path works from each CWD.
+func managerDataDir(dir string) (string, error) {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", err
 	}
+	return dir, nil
+}
+
+// openManagerDB opens PostgreSQL and repairs the state that a process restart leaves.
+func openManagerDB() (*pgdb.DB, error) {
 	dsn, source, err := pgdb.DSN()
 	if err != nil {
 		return nil, err
@@ -363,15 +400,15 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A live segment cannot be trusted across a process restart: its end time
-	// could be deployment/crash downtime. Clear it before tasks are restored so
-	// the next engine admission starts a fresh segment at actual execution time.
+	// A live segment is not correct after a process restart: its end time
+	// can include the downtime of a deploy or a crash. Clear it before the server puts back the tasks.
+	// So the next engine admit starts a new segment when the work starts.
 	if _, err := pg.ClearOpenTaskRunSegments(); err != nil {
-		_ = pg.Close()
+		closeManagerDB(pg)
 		return nil, fmt.Errorf("clear stale task run segments: %w", err)
 	}
 	if err := pg.RecoverFindingRetests(); err != nil {
-		pg.Close()
+		closeManagerDB(pg)
 		return nil, fmt.Errorf("recover finding retests: %w", err)
 	}
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
@@ -380,90 +417,113 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
-	m.loadFileScope()
-	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
-		m.forwardProxy = fp
-		fp.scope = m
-		// An empty runtime route means direct egress, even when the persisted
-		// pool still contains disabled or blank entries.
-		fp.direct = func() bool { return strings.TrimSpace(m.GlobalProxy()) == "" }
-	} else {
-		log.Printf("[proxy] local forwarder disabled: %v", ferr)
+	return pg, nil
+}
+
+// closeManagerDB closes pg after NewManager fails. NewManager already returns the first error,
+// so this function logs a close error.
+func closeManagerDB(pg *pgdb.DB) {
+	if err := pg.Close(); err != nil {
+		log.Printf("[pg] close after a failed start: %v", err)
 	}
-	if proxyAddr != "" {
-		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
-		if err != nil {
-			log.Printf("[traffic] disabled: %v", err)
-		} else {
-			err = tr.RecoverHostDeleteStages(pgArchiveCommitChecker{pg: pg})
-			if err != nil {
-				_ = tr.Close()
-				_ = pg.Close()
-				return nil, fmt.Errorf("recover traffic delete staging: %w", err)
-			}
-		}
-		if tr != nil {
-			m.traffic = tr
-			tr.SetTargetChecker(m)
-			go func() {
-				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
-				if err := tr.Start(); err != nil {
-					log.Printf("[traffic] proxy stopped: %v", err)
-				}
-			}()
-		}
+}
+
+// initForwardProxy starts the local forward proxy. A failure only disables it.
+func (m *Manager) initForwardProxy() {
+	fp, err := newDynamicForwardProxy(func() string { return m.GlobalProxy() })
+	if err != nil {
+		log.Printf("[proxy] local forwarder disabled: %v", err)
+		return
 	}
-	// Asset auto-completion engine (§5): HTTP probes routed through the recording
-	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
-	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
-	// LLM recording switch (default off). The recorder reads this flag on every call.
-	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
-	// Load persisted web-search config (default: off, ddgs).
-	m.webSearchOn = pg.GetBool(settingWebSearchOn, false)
-	if v, ok, _ := pg.GetSetting(settingWebSearchBackend); ok && v != "" {
+	m.forwardProxy = fp
+	fp.scope = m
+	// An empty runtime route means direct egress, also when the stored
+	// pool still has disabled or blank entries.
+	fp.direct = func() bool { return strings.TrimSpace(m.GlobalProxy()) == "" }
+}
+
+// openTraffic opens the proxy that records the traffic on proxyAddr and starts it.
+// An open failure only disables the recorder. A failed recovery of the delete stages is an error.
+func (m *Manager) openTraffic(proxyAddr string) error {
+	tr, err := traffic.Open(filepath.Join(m.dir, "traffic"), proxyAddr)
+	if err != nil {
+		log.Printf("[traffic] disabled: %v", err)
+	} else if err := tr.RecoverHostDeleteStages(pgArchiveCommitChecker{pg: m.pg}); err != nil {
+		if closeErr := tr.Close(); closeErr != nil {
+			log.Printf("[traffic] close after a failed recovery: %v", closeErr)
+		}
+		return fmt.Errorf("recover traffic delete staging: %w", err)
+	}
+	if tr == nil {
+		return nil
+	}
+	m.traffic = tr
+	tr.SetTargetChecker(m)
+	go func() {
+		log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
+		if err := tr.Start(); err != nil {
+			log.Printf("[traffic] proxy stopped: %v", err)
+		}
+	}()
+	return nil
+}
+
+// storedSetting reads one setting. It logs a read error and then acts as if the setting is not there.
+func storedSetting(pg *pgdb.DB, key string) (string, bool) {
+	v, ok, err := pg.GetSetting(key)
+	if err != nil {
+		log.Printf("[settings] read of %s failed, the default stays: %v", key, err)
+		return "", false
+	}
+	return v, ok
+}
+
+// loadEgressSettings loads the stored capture, record, web search and egress proxy settings.
+func (m *Manager) loadEgressSettings() {
+	// The asset auto-complete engine (§5) sends its HTTP probes through the recording
+	// proxy (through m.ProxyAddr, which obeys the traffic-capture switch).
+	m.trafficOn = m.pg.GetBool(settingTrafficCapture, false)
+	// LLM record switch (default off). The recorder reads this flag on each call.
+	m.llmRecOn = m.pg.GetBool(settingLLMRecord, false)
+	// Load the stored web-search config (default: off, ddgs).
+	m.webSearchOn = m.pg.GetBool(settingWebSearchOn, false)
+	if v, ok := storedSetting(m.pg, settingWebSearchBackend); ok && v != "" {
 		m.webSearchBackend = v
 	} else {
 		m.webSearchBackend = defaultWebSearchBackend
 	}
-	if v, ok, _ := pg.GetSetting(settingBraveKey); ok {
+	if v, ok := storedSetting(m.pg, settingBraveKey); ok {
 		m.braveKey = v
 	}
-	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
+	if v, ok := storedSetting(m.pg, settingTavilyKey); ok {
 		m.tavilyKey = v
 	}
-	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
+	if v, ok := storedSetting(m.pg, settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
+	// Global egress proxy (default: direct). When capture is on, the MITM uses it as its upstream,
+	// so the recorded traffic goes out through it. When capture is off, ProxyAddr gives it
+	// to the agents directly (bash env / WebFetch).
+	if v, ok := storedSetting(m.pg, settingGlobalProxy); ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
-	m.initProxyPool()
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] global proxy %q is invalid, ignored: %v", m.globalProxy, err)
-		}
+}
+
+// openOAST opens the out-of-band callback listener (default off; LANTERN_OAST=1). It binds only to
+// loopback; operators make it public through a tunnel. A failure disables the
+// feature but does not stop the server, the same as the traffic recorder.
+func (m *Manager) openOAST() {
+	cfg, on := oast.FromEnv()
+	if !on {
+		return
 	}
-	// Out-of-band callback listener (default off; LANTERN_OAST=1). It binds only to
-	// loopback; operators expose it through a tunnel. A failure disables the
-	// feature without taking the server down, matching the traffic recorder.
-	if cfg, on := oast.FromEnv(); on {
-		o, err := oast.Open(pg, cfg)
-		if err != nil {
-			log.Printf("[oast] disabled: %v", err)
-		} else {
-			m.oast = o
-			log.Printf("[oast] HTTP callback listener on %s (public URL: %s)", o.Addr(), o.PublicURL())
-		}
+	o, err := oast.Open(m.pg, cfg)
+	if err != nil {
+		log.Printf("[oast] disabled: %v", err)
+		return
 	}
-	m.enrich = enrich.New(m.assets, m, 4)
-	// Reconcile the seeded browser MCP with the persisted capture state, so a
-	// restart with capture already on keeps Playwright routed through the proxy.
-	m.syncBrowserMCPProxy()
-	return m, nil
+	m.oast = o
+	log.Printf("[oast] HTTP callback listener on %s (public URL: %s)", o.Addr(), o.PublicURL())
 }
 
 // HostTools are runtime host-provided tools added to EVERY agent's base list (via
@@ -481,21 +541,34 @@ func (m *Manager) HostTools() []actool.CoreTool {
 	return tools
 }
 
-func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
-func (m *Manager) PG() *pgdb.DB              { return m.pg }
+// Assets returns the process-wide asset store.
+func (m *Manager) Assets() *pgdb.AssetStore { return m.assets }
+
+// PG returns the PostgreSQL store.
+func (m *Manager) PG() *pgdb.DB { return m.pg }
+
+// Traffic returns the traffic recorder (can be nil).
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// Close stops the forward proxy, the traffic recorder and the OAST listener, and closes PostgreSQL.
+// It logs a close error of the listeners and returns the close error of PostgreSQL.
 func (m *Manager) Close() error {
 	if m.forwardProxy != nil {
-		_ = m.forwardProxy.Close()
+		if err := m.forwardProxy.Close(); err != nil {
+			log.Printf("[proxy] close of the local forwarder: %v", err)
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
-		m.traffic.Close()
+		if err := m.traffic.Close(); err != nil {
+			log.Printf("[traffic] close of the recording proxy: %v", err)
+		}
 	}
 	if m.oast != nil {
-		_ = m.oast.Close()
+		if err := m.oast.Close(); err != nil {
+			log.Printf("[oast] close of the callback listener: %v", err)
+		}
 	}
 	return m.pg.Close()
 }
@@ -504,7 +577,7 @@ type pgArchiveCommitChecker struct {
 	pg *pgdb.DB
 }
 
-func (c pgArchiveCommitChecker) IsCommitted(_ int64, taskID int64) (bool, error) {
+func (c pgArchiveCommitChecker) IsCommitted(_, taskID int64) (bool, error) {
 	if taskID <= 0 {
 		return false, errors.New("archive traffic staging journal is missing the task ID")
 	}

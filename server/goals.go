@@ -11,6 +11,7 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 type goalSpec struct {
@@ -18,15 +19,16 @@ type goalSpec struct {
 	VulnClass string
 }
 
-// launchTask runs the shared post-creation sequence for a task created via ANY
-// path (HTTP createTask or orchestration spawn_task), avoiding copy-paste in two places:
-//  1. seed the root assets to feed the event-driven loop;
-//  2. optional seed intents, so workers start right away without waiting for the first planner round;
-//  3. decompose the goal asynchronously in the background (emits a "Round 0 · Goal decomposition" round +
-//     the LLM decomposition steps + each goal, all visible on the page), then engine.Run -- the engine
-//     only starts once the goal nodes are ready, avoiding the race where the planner runs before the goals.
+// launchTask runs the shared sequence after the server makes a task through ANY path
+// (HTTP createTask or the spawn_task tool of the main agent). So the two paths do not copy the same code:
+//  1. seed the root assets for the event-driven loop;
+//  2. optional seed intents, so that the workers start at once and do not wait for the first planner round;
+//  3. split the goal in the background. This emits a "Round 0 · Goal decomposition" round,
+//     the LLM steps, and each goal, and the page shows all of them. Then engine.Run starts
+//     the engine only when the goal nodes are ready, so the planner cannot run before the goals.
 //
-// Asynchronous (goroutine), so the caller returns immediately and both paths behave the same: the task is created instantly and the goal is decomposed in the background.
+// The function is asynchronous (a goroutine), so the caller returns at once and the two paths do the same thing.
+// The task is there at once, and the split of the goal occurs in the background.
 func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
@@ -73,10 +75,10 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 	if lifecycle.Queued || lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
 		return false
 	}
-	// Deletion temporarily pauses the Engine but has not committed yet. Preserve
-	// the task's slot until PostgreSQL deletion succeeds; otherwise FIFO promotion
-	// during the drain window could over-admit if deletion later aborts and the
-	// persisted running task is restored.
+	// A delete pauses the Engine for a short time, but the delete is not committed yet.
+	// Keep the slot of the task until the PostgreSQL delete succeeds. If not, a FIFO start
+	// in the drain window can admit too many tasks. This occurs when the delete stops later
+	// and the server puts back the stored running task.
 	if s.engine.IsDeleting(t.ID) {
 		return true
 	}
@@ -93,18 +95,11 @@ func (s *Server) runningTaskCount(excludeID string) int {
 	return count
 }
 
-// admitTask is the single admission path for new, resumed, rerun and follow-up
+// admitTask is the single path that admits new, resumed, rerun and follow-up
 // work. It atomically either starts the task or appends it to the persistent FIFO
-// queue. mode is bootstrap for a freshly-created task and resume otherwise.
+// queue. mode is bootstrap for a new task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
 	return s.admitTaskWhen(t, mode, false)
-}
-
-// admitPausedTask is the task-control resume path. The paused precondition is
-// checked under the same scheduler lock as admission so a concurrent pause,
-// dequeue or FIFO promotion cannot leave database and Engine state divergent.
-func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true)
 }
 
 func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (bool, error) {
@@ -114,41 +109,59 @@ func (s *Server) admitTaskWhenScheduled(t *Task, mode string, requirePaused, sch
 	return s.admitTaskWhenScheduledWithReason(t, mode, requirePaused, scheduled, "", false)
 }
 
-// admitTaskWhenScheduledWithReason is the shared admission gate. A non-empty
-// requiredReason is checked after concMu is acquired, alongside the paused and
-// terminal checks, so proxy recovery cannot revive a task that was re-paused by
-// a user while the probe was in flight. preserveSchedule keeps calendar state
-// and never creates schedule_manual_until (used by proxy recovery).
+// admitTaskWhenScheduledWithReason is the shared gate that admits a task.
+// The function checks a non-empty requiredReason after it gets concMu, together with the paused and
+// terminal checks. So the proxy recovery cannot revive a task that a user paused again
+// while the probe was in flight. preserveSchedule keeps the calendar state
+// and never makes schedule_manual_until (the proxy recovery uses it).
 func (s *Server) admitTaskWhenScheduledWithReason(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool) (queued bool, err error) {
 	return s.admitTaskWhenScheduledWithGenerationChecked(t, mode, requirePaused, scheduled, requiredReason, preserveSchedule, 0, false)
 }
 
-// admitTaskWhenScheduledWithGeneration checks the supplied reconnect round.
-// Generation zero is valid; callers that do not have a round use the explicit
-// unchecked form through admitTaskWhenScheduledWithReason.
-func (s *Server) admitTaskWhenScheduledWithGeneration(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool, requiredGeneration uint64) (queued bool, err error) {
-	return s.admitTaskWhenScheduledWithGenerationChecked(t, mode, requirePaused, scheduled, requiredReason, preserveSchedule, requiredGeneration, true)
+// admissionRequest holds the conditions of one admit call.
+type admissionRequest struct {
+	mode               string
+	requirePaused      bool
+	scheduled          bool
+	requiredReason     string
+	preserveSchedule   bool
+	requiredGeneration uint64
+	checkGeneration    bool
+}
+
+// admissionState holds the state of the task before the admit call changes it.
+type admissionState struct {
+	lifecycle       taskLifecycleState
+	wasTerminal     bool
+	wasPaused       bool
+	wasQueued       bool
+	engineWasPaused bool
+	enabled         bool
+	limit           int
+	ready           bool
 }
 
 func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool, requiredGeneration uint64, checkGeneration bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
+	req := admissionRequest{mode: mode, requirePaused: requirePaused, scheduled: scheduled, requiredReason: requiredReason,
+		preserveSchedule: preserveSchedule, requiredGeneration: requiredGeneration, checkGeneration: checkGeneration}
 	manualSchedule := requirePaused && !scheduled && !preserveSchedule
 	if manualSchedule {
-		// Match the calendar tick's lock order: scheduleMu before concMu. The
+		// Use the same lock order as the calendar tick: scheduleMu before concMu. The
 		// override must commit before another tick can decide to pause this task.
 		s.scheduleMu.Lock()
 		defer s.scheduleMu.Unlock()
 	}
-	if mode != "bootstrap" {
-		mode = "resume"
+	if req.mode != "bootstrap" {
+		req.mode = "resume"
 	}
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
-	// Delete installs its barrier under concMu as well. Re-resolve after acquiring
-	// the lock so a request that captured a task pointer before successful deletion
-	// cannot revive that stale handle after StopTask clears its Engine maps.
+	// Delete also installs its barrier under concMu. Find the task again after this function gets
+	// the lock. So a request that kept a task pointer from before a successful delete
+	// cannot revive that old handle after StopTask clears its Engine maps.
 	current, exists := s.m.Task(t.ID)
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
@@ -157,33 +170,18 @@ func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode strin
 		return false, fmt.Errorf("task is being deleted")
 	}
 	defer s.engine.decInflight(t.ID)
-	if err := s.requireTaskScope(t.scope.Load()); err != nil {
-		return false, err
+	if scopeErr := s.requireTaskScope(t.scope.Load()); scopeErr != nil {
+		return false, scopeErr
 	}
+	return s.admitLockedTask(t, req, manualSchedule)
+}
+
+// admitLockedTask admits t while the caller holds concMu and an operation of the task.
+func (s *Server) admitLockedTask(t *Task, req admissionRequest, manualSchedule bool) (bool, error) {
 	lifecycle := t.lifecycleSnapshot()
-	if scheduled {
-		var managed bool
-		if err := s.m.pg.QueryRow(`SELECT schedule_paused FROM tasks WHERE id=$1`, t.ID).Scan(&managed); err != nil {
-			return false, err
-		}
-		if !managed {
-			return false, fmt.Errorf("manual pause takes priority; the schedule cannot resume the task")
-		}
-	}
-	if requirePaused {
-		if isTerminalStatus(lifecycle.Status) {
-			return false, fmt.Errorf("a task in a terminal state cannot be resumed")
-		}
-		if !lifecycle.Paused {
-			return false, fmt.Errorf("only a paused task can be resumed")
-		}
-		if requiredReason != "" && lifecycle.PauseReason != requiredReason {
-			return false, fmt.Errorf("the task pause reason has changed")
-		}
-		if requiredReason == "paused_by_proxy" && checkGeneration && lifecycle.ReconnectGeneration != requiredGeneration {
-			return false, fmt.Errorf("the task proxy reconnect generation has changed")
-		}
-		mode = s.resumeAdmissionMode(t)
+	mode, err := s.checkAdmission(t, lifecycle, req)
+	if err != nil {
+		return false, err
 	}
 	var manualUntil *time.Time
 	if manualSchedule {
@@ -192,85 +190,129 @@ func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode strin
 			return false, err
 		}
 	}
-	wasTerminal := isTerminalStatus(lifecycle.Status)
-	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
-	wasQueued := lifecycle.Queued
-	engineWasPaused := s.engine.IsPaused(t.ID)
-	enabled, limit := s.m.ConcurrencyLimit()
-	ready := s.engine.ReadyFor(t)
+	st := admissionState{
+		lifecycle:   lifecycle,
+		wasTerminal: isTerminalStatus(lifecycle.Status),
+		wasPaused:   lifecycle.Paused || s.engine.IsPaused(t.ID),
+		wasQueued:   lifecycle.Queued,
+	}
+	st.engineWasPaused = s.engine.IsPaused(t.ID)
+	st.enabled, st.limit = s.m.ConcurrencyLimit()
+	st.ready = s.engine.ReadyFor(t)
 
-	// Work added to a task that is already admitted only needs a wake-up. This
-	// matters when the configured limit was lowered below the current running
-	// count: an existing task must not suddenly mark itself queued while its
-	// planner/workers are still live. Still compare-and-commit the persisted
-	// status: a concurrent terminal transition must win instead of being silently
-	// reported as a successful follow-up admission.
-	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
-			return false, err
+	// Work that the server adds to a task that is already admitted needs only a wake-up. This
+	// is important when a user set the limit below the current count of running tasks.
+	// A task that runs must not mark itself queued while its planner and workers are still live.
+	// Still compare and commit the stored status: a terminal change at the same time must win.
+	// It must not show as a successful follow-up admit.
+	if !st.wasTerminal && !st.wasPaused && !st.wasQueued && s.engine.Started(t.ID) && (!st.enabled || st.ready) {
+		if applyErr := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); applyErr != nil {
+			return false, applyErr
 		}
 		s.startAdmittedTask(t, "resume")
 		return false, nil
 	}
+	return s.commitAdmission(t, queuedAdmissionMode(s, t, st, mode), st, manualUntil, req.preserveSchedule)
+}
 
-	// Preserve the original first-run mode across repeated admissions. Legacy
-	// queued rows have an empty queue_mode, so infer bootstrap from their graph.
-	if wasQueued {
-		switch lifecycle.QueueMode {
-		case "bootstrap":
-			mode = "bootstrap"
-		case "":
-			mode = s.resumeAdmissionMode(t)
+// checkAdmission checks the conditions of req on the task and returns the mode to use.
+func (s *Server) checkAdmission(t *Task, lifecycle taskLifecycleState, req admissionRequest) (string, error) {
+	if req.scheduled {
+		var managed bool
+		if err := s.m.pg.QueryRowContext(s.scheduleQueryContext(), `SELECT schedule_paused FROM tasks WHERE id=$1`, t.ID).Scan(&managed); err != nil {
+			return "", err
+		}
+		if !managed {
+			return "", fmt.Errorf("manual pause takes priority; the schedule cannot resume the task")
 		}
 	}
+	if !req.requirePaused {
+		return req.mode, nil
+	}
+	if isTerminalStatus(lifecycle.Status) {
+		return "", fmt.Errorf("a task in a terminal state cannot be resumed")
+	}
+	if !lifecycle.Paused {
+		return "", fmt.Errorf("only a paused task can be resumed")
+	}
+	if req.requiredReason != "" && lifecycle.PauseReason != req.requiredReason {
+		return "", fmt.Errorf("the task pause reason has changed")
+	}
+	if req.requiredReason == "paused_by_proxy" && req.checkGeneration && lifecycle.ReconnectGeneration != req.requiredGeneration {
+		return "", fmt.Errorf("the task proxy reconnect generation has changed")
+	}
+	return s.resumeAdmissionMode(t), nil
+}
 
-	readyBacklog := enabled && s.hasReadyQueuedTask(t.ID)
-	atCapacity := enabled && s.runningTaskCount(t.ID) >= limit
-	shouldQueue := enabled && (!ready || readyBacklog || atCapacity)
+// queuedAdmissionMode keeps the mode of the first run when the server admits a queued task again.
+// Old queued rows have an empty queue_mode, so the function gets bootstrap from their graph.
+func queuedAdmissionMode(s *Server, t *Task, st admissionState, mode string) string {
+	if !st.wasQueued {
+		return mode
+	}
+	switch st.lifecycle.QueueMode {
+	case "bootstrap":
+		return "bootstrap"
+	case "":
+		return s.resumeAdmissionMode(t)
+	}
+	return mode
+}
 
-	// Install the execution barrier before reviving a terminal/paused task. Without
-	// this ordering, its already-running worker loops can claim the newly-opened
-	// intent in the gap between status=running and queued=true.
-	if shouldQueue || wasTerminal || wasPaused || wasQueued {
+// commitAdmission stores the admit decision, and then either queues the task or starts it.
+func (s *Server) commitAdmission(t *Task, mode string, st admissionState, manualUntil *time.Time, preserveSchedule bool) (bool, error) {
+	readyBacklog := st.enabled && s.hasReadyQueuedTask(t.ID)
+	atCapacity := st.enabled && s.runningTaskCount(t.ID) >= st.limit
+	shouldQueue := st.enabled && (!st.ready || readyBacklog || atCapacity)
+
+	// Install the barrier before the task revives from a terminal or paused state. If not,
+	// its worker loops that run can claim the new open intent in the gap between
+	// status=running and queued=true.
+	if shouldQueue || st.wasTerminal || st.wasPaused || st.wasQueued {
 		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "Task is waiting for run admission",
 			"The task is waiting for the concurrency queue or for its admission state to be committed; this execution has stopped, and intents will only be claimed again once a run slot is obtained"))
 	}
 
-	status := lifecycle.Status
-	if wasTerminal {
+	status := st.lifecycle.Status
+	if st.wasTerminal {
 		status = "running"
 	}
-	if err := s.m.applyTaskAdmissionWithSchedule(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, manualUntil, preserveSchedule); err != nil {
-		if !engineWasPaused && !wasPaused && !wasQueued {
+	if err := s.m.applyTaskAdmissionWithSchedule(t.ID, st.lifecycle.Status, status, shouldQueue, mode, st.wasQueued, manualUntil, preserveSchedule); err != nil {
+		if !st.engineWasPaused && !st.wasPaused && !st.wasQueued {
 			s.engine.Resume(t)
 		}
 		return false, err
 	}
-	if lifecycle.Status == "timeout" && status == "running" {
-		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
-		// matching Engine gates before either parking it in FIFO or starting work;
-		// otherwise the old settling flag would make every worker skip forever.
+	if st.lifecycle.Status == "timeout" && status == "running" {
+		// ApplyTaskAdmission reset the stored clock of this timed-out run. Clear the
+		// related Engine gates before the task goes into the FIFO queue or starts work.
+		// If not, the old settle flag makes each worker skip the work for all time.
 		s.engine.resetTimeoutRevival(t.ID)
-	} else if wasTerminal {
-		// A final settle round may finish as done. Revival must release its
-		// worker/planner barrier too, while preserving its deadline/checkpoint.
+	} else if st.wasTerminal {
+		// A last settle round can finish as done. The revival must also release its
+		// worker and planner barrier, but keep its deadline and checkpoint.
 		s.engine.settling.Delete(t.ID)
 	}
 	if shouldQueue {
-		if !wasQueued {
-			summary := fmt.Sprintf("Queued: concurrency limit %d reached; will start automatically when a slot frees up", limit)
-			switch {
-			case !ready:
-				summary = "Queued: no runnable LLM profile at the moment; will start automatically once a profile is available again"
-			case readyBacklog:
-				summary = "Queued: earlier tasks are already waiting to run; will start automatically in FIFO order"
-			}
-			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
+		if !st.wasQueued {
+			s.emitQueuedActivity(t, st, readyBacklog)
 		}
 		return true, nil
 	}
 	s.startAdmittedTask(t, mode)
 	return false, nil
+}
+
+// emitQueuedActivity tells the activity feed of the task why the task is in the queue.
+func (s *Server) emitQueuedActivity(t *Task, st admissionState, readyBacklog bool) {
+	summary := fmt.Sprintf("Queued: concurrency limit %d reached; will start automatically when a slot frees up", st.limit)
+	switch {
+	case !st.ready:
+		summary = "Queued: no runnable LLM profile at the moment; will start automatically once a profile is available again"
+	case readyBacklog:
+		summary = "Queued: earlier tasks are already waiting to run; will start automatically in FIFO order"
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 }
 
 func (s *Server) hasReadyQueuedTask(excludeID string) bool {
@@ -293,10 +335,10 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
 		}
-		// A first-run task may have kept the Engine pause barrier while waiting
-		// in the concurrency queue. Clear it only after operation admission, or
-		// startTaskEngine's first execContextFor call would return a cancelled
-		// context and silently strand the dequeued task.
+		// A task on its first run can keep the Engine pause barrier while it waits
+		// in the concurrency queue. Clear it only after the operation admit. If not,
+		// the first execContextFor call of startTaskEngine returns a cancelled
+		// context, and the task that left the queue stops with no message.
 		if s.engine.IsPaused(t.ID) {
 			s.engine.Resume(t)
 		}
@@ -308,44 +350,58 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	}
 	s.engine.Run(s.ctx, t)
 	s.engine.Resume(t)
-	// Run returns early for an already-started task. Explicitly ensure a timeout
-	// coordinator exists after resume; resetTimeoutRevival cleared the completed
-	// coordinator's marker and the next real call will stamp a fresh deadline.
+	// Run returns early for a task that started before. So make sure that a timeout
+	// coordinator is there after the resume. resetTimeoutRevival cleared the marker of the
+	// completed coordinator, and the next real call puts a new deadline on it.
 	s.engine.startDeadlineCoordinator(s.ctx, t)
+}
+
+// queuedTask is a task in the FIFO queue and its state.
+type queuedTask struct {
+	task      *Task
+	lifecycle taskLifecycleState
 }
 
 func (s *Server) reconcileConcurrency() {
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
 	enabled, limit := s.m.ConcurrencyLimit()
-
-	// A task whose provider chain becomes unavailable cannot do useful work and
-	// must not reserve a limited running slot forever. Park it persistently so a
-	// later profile edit/recovery can re-enter through the same FIFO path.
 	if enabled {
-		for _, task := range s.m.List() {
-			lifecycle := task.lifecycleSnapshot()
-			if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
-				isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
-				continue
-			}
-			mode := s.resumeAdmissionMode(task)
-			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
-				"The task currently cannot resolve a runnable Planner/Worker LLM, so its concurrency slot was released; it will continue in queue order once a profile is available again"))
-			if err := s.m.EnqueueTask(task.ID, mode); err != nil {
-				s.engine.Resume(task)
-				log.Printf("[concurrency] task %s failed to enqueue after LLM became unavailable: %v", task.ID, err)
-				continue
-			}
-			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
-				Summary: "Queued: no runnable LLM profile at the moment; will start automatically once a profile is available again"})
-		}
+		s.queueUnavailableTasks()
 	}
+	queued := s.queuedTasksInOrder()
+	slots := len(queued)
+	if enabled {
+		slots = limit - s.runningTaskCount("")
+	}
+	s.startQueuedTasks(queued, enabled, slots)
+}
 
-	type queuedTask struct {
-		task      *Task
-		lifecycle taskLifecycleState
+// queueUnavailableTasks puts the running tasks that have no available provider chain into the queue.
+// Such a task cannot do useful work, and it must not keep a limited running slot for all time.
+// So keep it in the queue. A later profile edit or recovery can then admit it through the same FIFO path.
+func (s *Server) queueUnavailableTasks() {
+	for _, task := range s.m.List() {
+		lifecycle := task.lifecycleSnapshot()
+		if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
+			isTerminalStatus(lifecycle.Status) || s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
+			continue
+		}
+		mode := s.resumeAdmissionMode(task)
+		s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
+			"The task currently cannot resolve a runnable Planner/Worker LLM, so its concurrency slot was released; it will continue in queue order once a profile is available again"))
+		if err := s.m.EnqueueTask(task.ID, mode); err != nil {
+			s.engine.Resume(task)
+			log.Printf("[concurrency] task %s failed to enqueue after LLM became unavailable: %v", task.ID, err)
+			continue
+		}
+		s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
+			Summary: "Queued: no runnable LLM profile at the moment; will start automatically once a profile is available again"})
 	}
+}
+
+// queuedTasksInOrder returns the queued tasks that are not terminal, the oldest first.
+func (s *Server) queuedTasksInOrder() []queuedTask {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
@@ -354,39 +410,44 @@ func (s *Server) reconcileConcurrency() {
 		}
 	}
 	sort.SliceStable(queued, func(i, j int) bool {
-		left, right := queued[i].lifecycle.QueuedAt, queued[j].lifecycle.QueuedAt
-		if left == 0 {
-			left = queued[i].task.CreatedAt * int64(1e9)
-		}
-		if right == 0 {
-			right = queued[j].task.CreatedAt * int64(1e9)
-		}
-		if left != right {
-			return left < right
-		}
-		// Old rows may not have queued_at and task creation timestamps are only
-		// kept to second precision in memory. Task ids are monotonic, providing a
-		// deterministic oldest-first fallback for those ties.
-		leftID, leftErr := strconv.ParseInt(queued[i].task.ID, 10, 64)
-		rightID, rightErr := strconv.ParseInt(queued[j].task.ID, 10, 64)
-		if leftErr == nil && rightErr == nil {
-			return leftID < rightID
-		}
-		return queued[i].task.ID < queued[j].task.ID
+		return queuedTaskBefore(queued[i], queued[j])
 	})
-	slots := len(queued)
-	if enabled {
-		slots = limit - s.runningTaskCount("")
+	return queued
+}
+
+// queuedTaskBefore tells if left must leave the queue before right.
+func queuedTaskBefore(left, right queuedTask) bool {
+	leftAt, rightAt := left.lifecycle.QueuedAt, right.lifecycle.QueuedAt
+	if leftAt == 0 {
+		leftAt = left.task.CreatedAt * int64(1e9)
 	}
+	if rightAt == 0 {
+		rightAt = right.task.CreatedAt * int64(1e9)
+	}
+	if leftAt != rightAt {
+		return leftAt < rightAt
+	}
+	// Old rows can have no queued_at, and the memory keeps the time when the server made a task
+	// only to the second. The task IDs increase in order, so they give the oldest task first for those ties.
+	leftID, leftErr := strconv.ParseInt(left.task.ID, 10, 64)
+	rightID, rightErr := strconv.ParseInt(right.task.ID, 10, 64)
+	if leftErr == nil && rightErr == nil {
+		return leftID < rightID
+	}
+	return left.task.ID < right.task.ID
+}
+
+// startQueuedTasks starts the queued tasks in FIFO order, up to slots tasks.
+func (s *Server) startQueuedTasks(queued []queuedTask, enabled bool, slots int) {
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
 		}
 		task := entry.task
 		lifecycle := task.lifecycleSnapshot()
-		// Keep FIFO order, but do not consume a concurrency slot for a task
-		// whose explicit chain/global provider is unavailable. It will be retried
-		// after the user configures or resets its LLM chain.
+		// Keep the FIFO order, but do not use a concurrency slot for a task
+		// whose explicit chain or global provider is not available. The server tries it again
+		// after the user sets or resets its LLM chain.
 		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
 			continue
 		}
@@ -410,14 +471,14 @@ func (s *Server) reconcileConcurrency() {
 	}
 }
 
-// reviveTask gets a stopped task running again: pull a terminal state (done/failed/timeout) back to
-// running, unpause it, and (re)start the engine loops + wake them. For a task that is already running
-// and not paused only the single Notify inside Run remains, which is nearly side-effect free. Used in
-// two places: "main agent adds goals via set_goals" and "re-run a blocked intent".
+// reviveTask starts a stopped task again. It pulls a terminal state (done, failed or timeout) back to
+// running, unpauses the task, and (re)starts the engine loops and wakes them. For a task that runs
+// and is not paused, only the single Wake in Run occurs, which has almost no side effects.
+// Two places use it: "the main agent adds goals through set_goals" and "run a blocked intent again".
 //
-// Why the revival must be explicit: the terminal-state gate of the planner/worker loops (engine.go)
-// swallows ordinary notifies -- changing the graph + Notify alone cannot wake a task already judged
-// complete; after a restart a terminal task's goroutines may also be gone, hence the Run as well.
+// The revival must be explicit. The terminal-state gate of the planner and worker loops (engine.go)
+// ignores the usual wake calls. A change of the graph and a Wake alone cannot wake a task that the engine
+// marked complete. After a restart, the goroutines of a terminal task can also be gone, so Run is necessary too.
 func (s *Server) reviveTask(t *Task) {
 	if t == nil {
 		return
@@ -427,27 +488,30 @@ func (s *Server) reviveTask(t *Task) {
 	}
 }
 
-// createGoals materializes the goal node(s) under the task root (rel objective).
-// Decomposition is done ENTIRELY by the LLM (the project requires an LLM). There is
-// no rule-based fallback splitter — it only ever produced garbage (shredded URLs,
-// meaningless 2-way splits). If the LLM yields nothing (an error), the raw task goal
-// is used verbatim as a single goal so the task still has something to judge against.
-// Returns the seeded specs so callers can emit activity records for them.
-// emit, when non-nil, is forwarded to DecomposeGoals so LLM steps are visible in the UI.
+// createGoals makes the goal nodes under the task root (rel objective).
+// The LLM does ALL of the goal split (the project requires an LLM). There is
+// no rule-based fallback splitter: it gave only bad results (broken URLs,
+// meaningless 2-way splits). If the LLM gives nothing (an error), the function uses
+// the raw task goal as a single goal. So the task still has a goal to judge against.
+// It returns the seeded specs, so that callers can emit activity records for them.
+// When emit is not nil, the function gives it to DecomposeGoals, so the UI shows the LLM steps.
 func (s *Server) createGoals(ctx context.Context, t *Task, emit agent.ActivityEmitter) []goalSpec {
 	if t == nil {
 		return nil
 	}
-	// Use the SAME LLM the task runs on (its pinned profile, else the active profile),
-	// NOT agent.FromEnv() — the LLM is configured via the UI (DB profile), not env vars,
-	// so FromEnv returned empty and every task silently fell back to the crude rule
-	// splitter (which shredded URLs / made meaningless 2-way splits).
+	// Use the SAME LLM as the task (its pinned profile, else the active profile),
+	// NOT agent.FromEnv(). The user sets the LLM in the UI (DB profile), not in env vars.
+	// So FromEnv returned empty, and each task fell back to the crude rule splitter with no message.
+	// That splitter broke URLs and made meaningless 2-way splits.
 	var specs []goalSpec
 	var as *db.AssetStore
 	if s.m != nil {
 		as = s.m.Assets()
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		log.Printf("[goals] task %s: the task ID is not a number, the goal split uses task ID 0: %v", t.ID, err)
+	}
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
 	decomposed := agent.DecomposeGoalsWithProvider(s.withRuntimeHooks(ctx), goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
@@ -458,18 +522,34 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit agent.ActivityEm
 		}
 	}
 	if len(specs) == 0 {
-		// No decomposed goals (LLM error / no provider): use the raw task goal verbatim
-		// as a single goal so the task still has something to judge against. This is the
-		// only path that writes here — decomposed goals are already persisted by the tool.
-		if g := strings.TrimSpace(t.Goal); g != "" {
-			log.Printf("[goals] task %s: LLM goal decomposition produced nothing; falling back to \"original goal as the single goal\"", t.ID)
-			origin, _ := t.Store.OriginFactID()
-			id, _ := t.Store.AddNode(db.KindGoal, map[string]any{"text": g}, 0, "open", "system", nil)
-			if origin > 0 && id > 0 {
-				_ = t.Store.Link(origin, db.RelSpawns, id) // goal descends from the task root (origin fact)
-			}
-			specs = []goalSpec{{Text: g}}
-		}
+		specs = s.addOriginalGoal(t)
 	}
 	return specs
+}
+
+// addOriginalGoal writes the raw task goal as the single goal when the LLM split gave no goals
+// (an LLM error or no provider). So the task still has a goal to judge against.
+// Only this path writes here: the tool already stores the goals of a split.
+func (s *Server) addOriginalGoal(t *Task) []goalSpec {
+	g := strings.TrimSpace(t.Goal)
+	if g == "" {
+		return nil
+	}
+	assert.That(t.Store != nil, "task store must not be nil")
+	log.Printf("[goals] task %s: LLM goal decomposition produced nothing; falling back to \"original goal as the single goal\"", t.ID)
+	origin, err := t.Store.OriginFactID()
+	if err != nil {
+		log.Printf("[goals] task %s: read of the origin fact failed: %v", t.ID, err)
+	}
+	id, err := t.Store.AddNode(db.KindGoal, map[string]any{"text": g}, 0, "open", "system", nil)
+	if err != nil {
+		log.Printf("[goals] task %s: add of the original goal failed: %v", t.ID, err)
+	}
+	if origin > 0 && id > 0 {
+		// The goal comes from the task root (the origin fact).
+		if linkErr := t.Store.Link(origin, db.RelSpawns, id); linkErr != nil {
+			log.Printf("[goals] task %s: link of the original goal failed: %v", t.ID, linkErr)
+		}
+	}
+	return []goalSpec{{Text: g}}
 }
