@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/modelanswer"
 )
 
 type testReviewerFunc func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
@@ -303,5 +305,16 @@ func TestJudgeRejectsInvalidRetryBeforeWritingSettings(t *testing.T) {
 		if err := New(nil).SetJudgeConfig(cfg); err == nil {
 			t.Fatalf("accepted invalid retry: %+v", cfg)
 		}
+	}
+}
+
+func TestReviewDoesNotRepeatAnInvalidAnswer(t *testing.T) {
+	calls := 0
+	_, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 5}, testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
+		calls++
+		return Decision{}, fmt.Errorf("judge: %w", modelanswer.ErrInvalid)
+	}), ReviewInput{})
+	if !errors.Is(err, modelanswer.ErrInvalid) || calls != 1 {
+		t.Fatalf("calls=%d err=%v", calls, err)
 	}
 }

@@ -13,6 +13,8 @@ import (
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/modelanswer"
+	"github.com/infrashift/lantern/llmrec"
 )
 
 // CredentialProcessorPrompt returns the system prompt that parses raw credentials.
@@ -229,40 +231,47 @@ func ExtractCredentials(ctx context.Context, prov llm.Provider, prompt, raw stri
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("encode raw credential payload: %w", err)
 	}
-	msg, stop, usage, err := prov.Complete(ctx, llm.CompletionRequest{
-		System:    []string{prompt},
-		Messages:  []llm.Message{llm.UserText(string(data))},
-		MaxTokens: maxTokens,
-		Thinking:  "disabled",
-	})
-	if err != nil {
-		return nil, usage, errors.New("the model call did not complete; check the model configuration and retry manually")
-	}
-	if stop == "max_tokens" || stop == "length" {
-		return nil, usage, errors.New("the model output hit its limit and the original text is kept; check the configuration and retry")
-	}
-	text := stripCodeFence(strings.TrimSpace(msg.Text()))
 	var response struct {
 		Accounts []db.CredentialAccount `json:"accounts"`
 	}
-	if json.Unmarshal([]byte(text), &response) != nil || response.Accounts == nil {
-		return nil, usage, fmt.Errorf("the model did not return valid credential JSON; the original text is kept")
+	model := credentialModel{prov: prov, prompt: prompt, maxTokens: maxTokens}
+	usage, err := modelanswer.Ask(ctx, model, llm.UserText(string(data)), "#CredentialAnswer", &response)
+	if errors.Is(err, modelanswer.ErrInvalid) {
+		return nil, usage.Usage, errors.New("the model did not return valid credential JSON; the original text is kept")
 	}
-	assert.That(maxTokens > 0, "credential extraction token cap must be positive")
-	assert.That(maxTokens <= 6000, "credential extraction token cap must not exceed 6000")
+	if err != nil {
+		return nil, usage.Usage, err
+	}
 	out, err := ValidateCredentialAccounts(raw, response.Accounts)
-	return out, usage, err
+	return out, usage.Usage, err
 }
 
-func stripCodeFence(text string) string {
-	if !strings.HasPrefix(text, "```") {
-		return text
+// credentialModel makes one bounded call with no tools.
+type credentialModel struct {
+	prov      llm.Provider
+	prompt    string
+	maxTokens int
+}
+
+// Answer returns the text of one model call. It does not give the cause of
+// a failed call, because that text can contain a secret.
+func (m credentialModel) Answer(ctx context.Context, messages []llm.Message, repair bool) (string, llm.Usage, error) {
+	assert.That(m.prov != nil && len(messages) > 0, "extraction must have a provider and a question")
+	assert.That(m.maxTokens > 0 && m.maxTokens <= 6000, "credential extraction token cap is out of range")
+	if repair {
+		ctx = llmrec.WithRepair(ctx)
 	}
-	lines := strings.Split(text, "\n")
-	if len(lines) > 2 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
-		out := strings.Join(lines[1:len(lines)-1], "\n")
-		assert.That(len(out) <= len(text), "unwrapped fence cannot grow text")
-		return out
+	msg, stop, usage, err := m.prov.Complete(ctx, llm.CompletionRequest{
+		System:    []string{m.prompt},
+		Messages:  messages,
+		MaxTokens: m.maxTokens,
+		Thinking:  "disabled",
+	})
+	if err != nil {
+		return "", usage, errors.New("the model call did not complete; check the model configuration and retry manually")
 	}
-	return text
+	if stop == "max_tokens" || stop == "length" {
+		return "", usage, errors.New("the model output hit its limit and the original text is kept; check the configuration and retry")
+	}
+	return msg.Text(), usage, nil
 }

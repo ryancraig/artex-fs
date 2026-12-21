@@ -13,6 +13,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/modelanswer"
 	"github.com/infrashift/lantern/llmrec"
 )
 
@@ -293,7 +294,7 @@ func TestCredentialFailedModelCanRetry(t *testing.T) {
 	}
 	s.processCredentialJob(t.Context(), job)
 	got, _ := s.m.pg.GetIntelligence(t.Context(), item.ID)
-	if got.Credentials.State != "error" || mock.calls != 1 {
+	if got.Credentials.State != "error" || mock.calls != 1+modelanswer.MaxRepairs {
 		t.Fatal("failure not recorded")
 	}
 	if again, err := s.m.pg.ClaimCredentialJob(t.Context(), false, taskID); err != nil || again != nil {
@@ -309,7 +310,7 @@ func TestCredentialFailedModelCanRetry(t *testing.T) {
 	}
 	s.processCredentialJob(t.Context(), job)
 	got, _ = s.m.pg.GetIntelligence(t.Context(), item.ID)
-	if got.Credentials.State != "ready" || len(got.Credentials.Accounts) != 1 || mock.calls != 2 {
+	if got.Credentials.State != "ready" || len(got.Credentials.Accounts) != 1 || mock.calls != 2+modelanswer.MaxRepairs {
 		t.Fatal("explicit retry did not call model again")
 	}
 }

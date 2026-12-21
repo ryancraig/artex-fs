@@ -19,6 +19,8 @@ import (
 type taskIDContextKey struct{}
 type workerContextKey struct{}
 
+type repairContextKey struct{}
+
 // RecordToggle reports whether full LLM body capture is active.
 type RecordToggle interface {
 	LLMRecordEnabled() bool
@@ -72,6 +74,29 @@ func WithWorker(ctx context.Context, worker string) context.Context {
 	out := context.WithValue(ctx, workerContextKey{}, worker)
 	assert.That(out != nil, "derived context must not be nil")
 	return out
+}
+
+// WithRepair marks a call that asks a model to correct its answer. The usage
+// record of the call gets the status "repair".
+func WithRepair(ctx context.Context) context.Context {
+	assert.That(ctx != nil, "context must not be nil")
+	out := context.WithValue(ctx, repairContextKey{}, true)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
+}
+
+// callStatus returns the status for the usage record of a call.
+func callStatus(repair bool, err error) string {
+	status := "ok"
+	if repair {
+		status = "repair"
+	}
+	if err != nil {
+		status = "error"
+	}
+	assert.That(status != "", "status must not be empty")
+	assert.That(err == nil || status == "error", "a failed call must have the error status")
+	return status
 }
 
 func workerFrom(ctx context.Context) string {
@@ -147,6 +172,7 @@ func parseSession(s string) (taskID, worker string) {
 }
 
 type callMeta struct {
+	repair       bool
 	recordBodies bool
 	start        time.Time
 	session      string
@@ -175,6 +201,7 @@ func (r *Recorder) prepareCall(ctx context.Context, req llm.CompletionRequest) (
 		taskID:       taskID,
 		worker:       worker,
 		expID:        db.ParseExpID(parsedID),
+		repair:       ctx.Value(repairContextKey{}) != nil,
 	}
 	if meta.recordBodies {
 		meta.reqBody = r.serializeRequest(req)
@@ -250,11 +277,8 @@ func (r *Recorder) finishStream(req llm.CompletionRequest, meta callMeta, acc *s
 		return
 	}
 	acc.finished = true
-	status := "ok"
-	if err != nil {
-		status = "error"
-	}
-	assert.That(status == "ok" || status == "error", "status must be ok or error")
+	status := callStatus(meta.repair, err)
+	assert.That(status != "", "status must not be empty")
 	r.recordUsage(meta.taskID, meta.expID, meta.worker, acc.usage, int(time.Since(meta.start).Milliseconds()), status)
 	if meta.recordBodies {
 		r.record(req, meta, acc.text.String(), acc.thinking.String(), acc.usage, acc.stopReason, err)
@@ -266,11 +290,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	assert.That(r != nil && r.inner != nil, "recorder must be initialized")
 	ctx, meta := r.prepareCall(ctx, req)
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
-	status := "ok"
-	if err != nil {
-		status = "error"
-	}
-	assert.That(status == "ok" || status == "error", "status must be ok or error")
+	status := callStatus(meta.repair, err)
+	assert.That(status != "", "status must not be empty")
 	r.recordUsage(meta.taskID, meta.expID, meta.worker, usage, int(time.Since(meta.start).Milliseconds()), status)
 	if meta.recordBodies {
 		r.record(req, meta, msg.Text(), thinkingText(msg), usage, stopReason, err)

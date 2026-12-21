@@ -2,10 +2,12 @@ package intercept
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/modelanswer"
 )
 
 const (
@@ -80,6 +82,10 @@ func reviewWithRetry(ctx context.Context, cfg JudgeConfig, rv Reviewer, input Re
 		if err == nil {
 			assert.That(out.Action == "allow" || out.Action == "ask" || out.Action == "deny", "successful retry must return valid action")
 			return out, nil
+		}
+		if errors.Is(err, modelanswer.ErrInvalid) {
+			// The reviewer already asked for corrections with the exact error.
+			return out, err
 		}
 	}
 	assert.That(err != nil, "exhausted retry loop must return an error")

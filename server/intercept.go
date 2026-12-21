@@ -20,6 +20,8 @@ import (
 	"github.com/infrashift/lantern/guard"
 	"github.com/infrashift/lantern/intercept"
 	"github.com/infrashift/lantern/intercept/jev"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/modelanswer"
 	"github.com/infrashift/lantern/llmrec"
 )
 
@@ -80,13 +82,9 @@ func (r serverInterceptReviewer) Review(ctx context.Context, profileID int64, pr
 	// Tag this call's usage as the "judge" lane so the config page can report
 	// how much the fallback approval has spent, separate from model profiles.
 	ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
-	text, err := reviewCompletion(ctx, prov, prompt, input)
+	v, err := reviewCompletion(ctx, prov, prompt, input)
 	if err != nil {
 		return intercept.Decision{ProfileID: profileID}, err
-	}
-	v := intercept.ParseVerdict(text)
-	if v.Action == "" {
-		return intercept.Decision{ProfileID: profileID}, fmt.Errorf("invalid model verdict format: it must include the verdict, the actual operation, the consequence if successful and the matched rule")
 	}
 	return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
 }
@@ -117,36 +115,54 @@ func (s *Server) recordJevJudgeUsage(ctx context.Context, profile *db.LLMProfile
 	}
 }
 
-func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (string, error) {
+// reviewCompletion asks the judge for a verdict. The answer must agree with the
+// CUE contract, and the judge gets the exact error to correct it.
+func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (intercept.Verdict, error) {
+	assert.That(ctx != nil && prov != nil, "context and provider must not be nil")
 	user, err := json.Marshal(input)
 	if err != nil {
-		return "", err
+		return intercept.Verdict{}, fmt.Errorf("encode the review input: %w", err)
 	}
-	return streamCollectText(ctx, prov, prompt, string(user))
+	var answer intercept.VerdictAnswer
+	model := judgeModel{prov: prov, system: prompt}
+	if _, err := modelanswer.Ask(ctx, model, llm.UserText(string(user)), intercept.VerdictContract, &answer); err != nil {
+		return intercept.Verdict{}, err
+	}
+	return answer.Verdict(), nil
 }
 
-// streamCollectText runs a single non-streaming-style completion (thinking off,
-// low temperature, bounded output) and returns the concatenated text. The
-// budget includes the explanation and complete closing JSON delimiters.
-func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
+// judgeModel makes one short call: no thinking, a low temperature and a limit
+// that has space for the explanation and the end of the JSON object.
+type judgeModel struct {
+	prov   llm.Provider
+	system string
+}
+
+// Answer returns the full text of one judge call.
+func (m judgeModel) Answer(ctx context.Context, messages []llm.Message, repair bool) (string, llm.Usage, error) {
+	assert.That(m.prov != nil && len(messages) > 0, "judge must have a provider and a question")
+	if repair {
+		ctx = llmrec.WithRepair(ctx)
+	}
 	temp := 0.0
 	req := llm.CompletionRequest{
-		System:      []string{system},
-		Messages:    []llm.Message{llm.UserText(user)},
+		System:      []string{m.system},
+		Messages:    messages,
 		MaxTokens:   1024,
 		Temperature: &temp,
 		Thinking:    "disabled",
 	}
 	var sb strings.Builder
-	for ev, err := range prov.Stream(ctx, req) {
+	for ev, err := range m.prov.Stream(ctx, req) {
 		if err != nil {
-			return "", err
+			return "", llm.Usage{}, err
 		}
 		if ev.Type == llm.SETextDelta {
 			sb.WriteString(ev.Text)
 		}
 	}
-	return sb.String(), nil
+	// The recorder of the provider stores the usage of each call.
+	return sb.String(), llm.Usage{}, nil
 }
 
 // --- intercept rule CRUD ---

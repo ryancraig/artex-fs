@@ -21,7 +21,7 @@ Lantern embeds closed CUE v0.18.0 schemas in `schema/` and validates JSON payloa
 | Schema file | Boundary | Purpose |
 | --- | --- | --- |
 | `schema/tools.cue` | Agent tools | Checks the input of each built-in tool before the tool runs. |
-| `schema/judge.cue` | Safety judge | Enforces the closed verdict object and comment format. |
+| `schema/answers.cue` | JSON answers of a model | Checks the judge verdict and the credentials that a model finds in a text. |
 | `schema/requests.cue`, `schema/api.cue` | HTTP `/api/` routes | Checks each JSON request body. |
 | `schema/api.cue` | `/mcp` JSON-RPC | Checks the JSON-RPC envelope and the arguments of each tool. |
 | `schema/config.cue` | `config.json` | Fails startup when configuration fields are invalid. |
@@ -33,6 +33,7 @@ Lantern embeds closed CUE v0.18.0 schemas in `schema/` and validates JSON payloa
 
 ## Rules
 
+- `internal/modelanswer` reads each JSON answer of a model. When the answer is not valid, the model gets the exact error and can correct it two times. Then the call fails.
 - A handler reads a JSON body only with `decodeBody` or `decodeOptionalBody`. Each call names a definition.
 - The contract name of a tool comes from the tool name. For example, `list_facts` uses `#ListFactsInput`. The MCP tool `list_tasks` uses `#MCPListTasksInput`.
 - `server/contracts_test.go` fails when a handler has no contract, or when no code uses a definition.

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/modelanswer"
 )
 
 type reviewCaptureProvider struct{ request llm.CompletionRequest }
@@ -42,8 +44,8 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	p := &reviewCaptureProvider{}
 	prompt := intercept.EffectiveJudgePrompt(intercept.DefaultJudgePrompt)
 	reply, err := reviewCompletion(ctx, p, prompt, input)
-	if err != nil || intercept.ParseVerdict(reply).Action != "ask" {
-		t.Fatalf("%s %v", reply, err)
+	if err != nil || reply.Action != "ask" {
+		t.Fatalf("%+v %v", reply, err)
 	}
 	if len(p.request.System) != 1 || p.request.System[0] != prompt || len(p.request.Messages) != 1 {
 		t.Fatal("wrong review request roles")
@@ -73,5 +75,43 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	}
 	if got.Version != 5 || got.Background == nil || got.Background.Source != intercept.BackgroundUserMessage || got.Background.Text != "clean up the files from this test" || got.WorkingDir != "/tmp/review-fixture" || string(got.Arguments) != string(args) || strings.Contains(body, "worker speculation") || strings.Contains(body, "GLOBAL_OVERVIEW_SENTINEL") {
 		t.Fatalf("wrong model input: %s", body)
+	}
+}
+
+type sequenceProvider struct {
+	replies  []string
+	requests []llm.CompletionRequest
+}
+
+func (p *sequenceProvider) Stream(_ context.Context, request llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	p.requests = append(p.requests, request)
+	reply := p.replies[min(len(p.requests), len(p.replies))-1]
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: reply}, nil)
+	}
+}
+
+func (p *sequenceProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return accumulateStreamForTest(ctx, p.Stream, req)
+}
+
+func TestReviewCompletionRepairsTheVerdict(t *testing.T) {
+	const good = `{"decision":"deny","comment":"Actual operation: delete a table; Consequence if successful: data loss; Matched rule: D1"}`
+	p := &sequenceProvider{replies: []string{`{"decision":"block","comment":"no"}`, good}}
+	verdict, err := reviewCompletion(t.Context(), p, "policy", intercept.ReviewInput{})
+	if err != nil || verdict.Action != "deny" || len(p.requests) != 2 {
+		t.Fatalf("verdict=%+v err=%v calls=%d", verdict, err, len(p.requests))
+	}
+	messages := p.requests[1].Messages
+	if len(messages) != 3 || !strings.Contains(messages[2].Text(), "#JudgeVerdict.decision") {
+		t.Fatalf("the judge did not get the exact error: %+v", messages)
+	}
+}
+
+func TestReviewCompletionNeverAllowsAnInvalidVerdict(t *testing.T) {
+	p := &sequenceProvider{replies: []string{"ALLOW"}}
+	verdict, err := reviewCompletion(t.Context(), p, "policy", intercept.ReviewInput{})
+	if !errors.Is(err, modelanswer.ErrInvalid) || verdict.Action != "" || len(p.requests) != 1+modelanswer.MaxRepairs {
+		t.Fatalf("verdict=%+v err=%v calls=%d", verdict, err, len(p.requests))
 	}
 }

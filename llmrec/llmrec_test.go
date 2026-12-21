@@ -2,6 +2,7 @@ package llmrec
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"testing"
@@ -137,5 +138,11 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 	}
 	if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
 		t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
+	}
+}
+
+func TestCallStatus(t *testing.T) {
+	if callStatus(false, nil) != "ok" || callStatus(true, nil) != "repair" || callStatus(true, errors.New("closed")) != "error" {
+		t.Fatal("the usage status is not correct")
 	}
 }

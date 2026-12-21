@@ -310,6 +310,7 @@ type JudgeDayUsage struct {
 // JudgeUsage holds cumulative totals and daily series for the fallback judge.
 type JudgeUsage struct {
 	Calls            int             `json:"calls"`
+	Repairs          int             `json:"repairs"` // calls that asked the model to correct its answer
 	InputTokens      int             `json:"input_tokens"`
 	OutputTokens     int             `json:"output_tokens"`
 	CacheReadTokens  int             `json:"cache_read_tokens"`
@@ -325,10 +326,11 @@ func (d *DB) JudgeUsageStats(days int) (u JudgeUsage, err error) {
 		days = 30
 	}
 	err = d.queryRowBG(`
-SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'repair'),
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
-WHERE worker = 'judge'`).Scan(&u.Calls, &u.InputTokens, &u.OutputTokens,
+WHERE worker = 'judge'`).Scan(&u.Calls, &u.Repairs, &u.InputTokens, &u.OutputTokens,
 		&u.CacheReadTokens, &u.CacheWriteTokens)
 	if err != nil {
 		return JudgeUsage{}, err

@@ -6,6 +6,8 @@ internal/assert
 internal/schema
 internal/authz
 internal/fingerprint
+internal/modelanswer
+internal/toolcontract
 internal/untrusted
 internal/httpidentity
 internal/webfetch

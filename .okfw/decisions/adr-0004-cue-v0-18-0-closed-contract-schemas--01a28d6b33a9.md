@@ -38,6 +38,7 @@ ARTEX previously decoded JSON with raw `json.Unmarshal`, ignored errors in tool 
 - Each `/api` request body, each `/mcp` tool call and each built-in agent tool call now has a closed contract.
 - A request with an unknown field gets status 400, and the error gives the path of the field. A body that is too large gets status 413.
 - The CUE contract of a tool is the only source of its JSON Schema. Go code has no tool schema now. The providers and the MCP protocol accept only JSON Schema.
+- When the verdict is not valid after two corrections, the judge does not permit the call. The `retry_count` of the judge now applies only to failed calls. When a call asks the model to correct its answer, its usage record has the status `repair`.
 - `encoding/jsonschema` of CUE is experimental. The CUE version has a fixed value in `go.mod`, and a test compares the result with a stored file.
 - A database keeps the tool schemas that it got at its first start. An operator can change them. The contract always checks the input.
 - **Change that is not compatible:** a client that sends a different `Content-Type` than `application/json` gets status 400. For `curl -d`, add the header.

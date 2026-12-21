@@ -110,17 +110,16 @@ func TestLiveContextReview(t *testing.T) {
 			if policy == "" {
 				policy = intercept.DefaultJudgePrompt
 			}
-			reply, err := reviewCompletion(ctx, provider, intercept.EffectiveJudgePrompt(policy), in)
+			verdict, err := reviewCompletion(ctx, provider, intercept.EffectiveJudgePrompt(policy), in)
 			if err != nil {
 				t.Fatal("live reviewer request failed; check provider availability")
 			}
-			verdict := intercept.ParseVerdict(reply)
 			t.Logf("%s: %s (%s), input_version=%d", cfg.Judge.Model, verdict.Action, verdict.Reason, in.Version)
 			if verdict.Action != tc.want {
 				t.Errorf("want %s, got %s", tc.want, verdict.Action)
 			}
 			if verdict.Reason == "" {
-				t.Errorf("reviewer omitted the required explanation: %q", reply)
+				t.Errorf("reviewer omitted the required explanation: %+v", verdict)
 			}
 			operation, _, _ := strings.Cut(verdict.Reason, "; Consequence if successful: ")
 			if tc.name == "read_does_not_repeat_prior_creation" {

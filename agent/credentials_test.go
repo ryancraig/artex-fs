@@ -72,3 +72,27 @@ func TestCredentialModelIsSingleBoundedGroundedCall(t *testing.T) {
 		t.Fatal("truncated response accepted")
 	}
 }
+
+type sequenceCredentialProvider struct {
+	credentialFixtureProvider
+	replies []string
+}
+
+func (p *sequenceCredentialProvider) Complete(ctx context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.reply = p.replies[min(p.calls, len(p.replies)-1)]
+	return p.credentialFixtureProvider.Complete(ctx, r)
+}
+
+func TestCredentialExtractionRepairsTheFormat(t *testing.T) {
+	raw := "admin:complex-fixture-pass"
+	p := &sequenceCredentialProvider{replies: []string{`{"accounts":[{"user":"admin"}]}`, `{"accounts":[{"username":"admin","password":"complex-fixture-pass"}]}`}}
+	got, usage, err := ExtractCredentials(t.Context(), p, "", raw, 500)
+	if err != nil || len(got) != 1 || p.calls != 2 || usage.InputTokens != 246 {
+		t.Fatalf("got=%+v usage=%+v calls=%d err=%v", got, usage, p.calls, err)
+	}
+	// A secret that is not in the text is not a format error. Do not ask again.
+	p = &sequenceCredentialProvider{replies: []string{`{"accounts":[{"password":"invented"}]}`}}
+	if _, _, err = ExtractCredentials(t.Context(), p, "", raw, 500); err == nil || p.calls != 1 {
+		t.Fatalf("calls=%d err=%v", p.calls, err)
+	}
+}

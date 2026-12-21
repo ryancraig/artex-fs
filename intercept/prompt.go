@@ -1,12 +1,10 @@
 package intercept
 
 import (
-	"encoding/json"
-	"io"
 	"strings"
 
 	"github.com/infrashift/lantern/internal/assert"
-	cueschema "github.com/infrashift/lantern/internal/schema"
+	"github.com/infrashift/lantern/internal/modelanswer"
 )
 
 // JudgeContextBoundary defines the immutable input envelope contract for judge prompts.
@@ -133,90 +131,29 @@ type Verdict struct {
 	Reason string
 }
 
-// stripCodeFence removes one outer markdown code fence from text.
-func stripCodeFence(text string) string {
-	t := strings.TrimSpace(text)
-	if len(t) <= 6 || !strings.HasPrefix(t, "```") || !strings.HasSuffix(t, "```") {
-		assert.That(len(t) <= len(text), "trimmed text cannot grow")
-		return t
-	}
-	t = strings.TrimSpace(t[3 : len(t)-3])
-	if !strings.HasPrefix(t, "{") {
-		if _, rest, ok := strings.Cut(t, "\n"); ok {
-			t = strings.TrimSpace(rest)
-		}
-	}
-	assert.That(len(t) < len(text), "unwrapped text must be shorter than fenced input")
-	return t
-}
-
-func hasUniqueJSONObjectKeys(raw []byte) bool {
-	d := json.NewDecoder(strings.NewReader(string(raw)))
-	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
-		return false
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		tok, err := d.Token()
-		if err != nil {
-			return false
-		}
-		key, ok := tok.(string)
-		if !ok || seen[key] {
-			return false
-		}
-		seen[key] = true
-		var skip json.RawMessage
-		if d.Decode(&skip) != nil {
-			return false
-		}
-	}
-	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
-		return false
-	}
-	_, err := d.Token()
-	ok := err == io.EOF
-	assert.That(!ok || seen != nil, "valid JSON object scanned cleanly")
-	return ok
-}
-
-// ParseVerdict verifies a judge reply against the CUE verdict schema.
+// ParseVerdict compares a judge reply with the CUE verdict contract. The verdict
+// has no action when the reply is not valid.
 func ParseVerdict(text string) Verdict {
-	raw := []byte(stripCodeFence(text))
-	if !hasUniqueJSONObjectKeys(raw) {
+	var answer VerdictAnswer
+	if err := modelanswer.Parse(VerdictContract, text, &answer); err != nil {
 		return Verdict{}
 	}
-	v, err := cueschema.Shared()
-	if err != nil {
-		return Verdict{}
-	}
-	var parsed struct {
-		Decision string `json:"decision"`
-		Comment  string `json:"comment"`
-	}
-	if err := v.Verify("#JudgeVerdict", raw, &parsed); err != nil {
-		return Verdict{}
-	}
-	reason := strings.TrimSpace(parsed.Comment)
-	if !hasValidVerdictSegments(reason) {
-		return Verdict{}
-	}
-	assert.That(parsed.Decision != "" && reason != "", "verified verdict must have action and reason")
-	return Verdict{Action: parsed.Decision, Reason: reason}
+	return answer.Verdict()
 }
 
-func hasValidVerdictSegments(reason string) bool {
-	if len(reason) > 2400 || !strings.HasPrefix(reason, "Actual operation: ") {
-		return false
-	}
-	operation, rest, ok := strings.Cut(strings.TrimPrefix(reason, "Actual operation: "), "; Consequence if successful: ")
-	if !ok || strings.TrimSpace(operation) == "" {
-		return false
-	}
-	consequence, rule, ok := strings.Cut(rest, "; Matched rule: ")
-	if !ok || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
-		return false
-	}
-	assert.That(strings.TrimSpace(operation) != "" && strings.TrimSpace(rule) != "", "segments must not be empty")
-	return true
+// VerdictContract is the CUE definition of a judge answer.
+const VerdictContract = "#JudgeVerdict"
+
+// VerdictAnswer is the JSON answer of the judge.
+type VerdictAnswer struct {
+	Decision string `json:"decision"`
+	Comment  string `json:"comment"`
+}
+
+// Verdict returns the verdict of an answer that agrees with the contract.
+func (a VerdictAnswer) Verdict() Verdict {
+	reason := strings.TrimSpace(a.Comment)
+	assert.That(a.Decision != "" && reason != "", "a valid answer must have an action and a reason")
+	assert.That(len(reason) <= len(a.Comment), "trimmed text cannot grow")
+	return Verdict{Action: a.Decision, Reason: reason}
 }
