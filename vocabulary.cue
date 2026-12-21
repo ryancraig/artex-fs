@@ -38,38 +38,42 @@ vocabulary: {
 	postcondition:  true // Power of 10 rule 5 check after execution
 	transaction:    true // PostgreSQL or SQLite atomic unit
 	ingestion:      true // deterministic scan-output parsing
-	compaction:     true // folding cold exploration nodes into digests
-	truncation:     true // capping tool output bytes with a disk spill pointer
-	enumeration:    true // target surface discovery
-	exploitation:   true // active vulnerability proof
-	invocation:     true // SARIF 2.1.0 run.invocations entry
-	location:       true // SARIF 2.1.0 result.locations entry
-	retest:         true // independent verification of a reported finding
-	finding:        true // a security vulnerability or linter diagnostic
-	findings:       true // plural of finding
-	pentesting:     true // authorized security testing
-	pending:        true // staged restore or approval state
-	signing:        true // cryptographic signature operation
-	logging:        true // structured audit log emission
-	routing:        true // model tier or HTTP path selection
-	streaming:      true // SSE or LLM response stream
-	serving:        true // HTTP or MCP listener operation
-	testing:        true // automated or manual verification
-	staging:        true // temporary pre-commit file preparation
-	binding:        true // linking captured traffic to a finding
-	scoping:        true // restricting targets to authorized hosts and CIDRs
-	gating:         true // blocking a pipeline on policy findings
-	blocking:       true // a finding that fails the policy gate
-	tracking:       true // recording work state across phases
-	tooling:        true // dedicated security operations ACP deployment
-	running:        true // active task or container state
-	audience:       true // OAuth2 and JWT aud claim
-	issuer:         true // JWT iss claim
-	headless:       true // API-only server without a browser console
-	surrogate:      true // ACP short-lived exchange token
-	sidequestion:   true // Go package name for independent side questions
-	usage:          true // LLM token usage counts
-	intelligence:   true // task intelligence records (credentials, leads, sensitive data)
-	exploration:    true // exploration graph of intents, facts, and findings
-	conversation:   true // persisted agent chat thread
+
+	// Model API request fields.
+	thinking:     true // the thinking field of an Anthropic request
+	reasoning:    true // the reasoning effort setting of a model profile
+	compaction:   true // folding cold exploration nodes into digests
+	truncation:   true // capping tool output bytes with a disk spill pointer
+	enumeration:  true // target surface discovery
+	exploitation: true // active vulnerability proof
+	invocation:   true // SARIF 2.1.0 run.invocations entry
+	location:     true // SARIF 2.1.0 result.locations entry
+	retest:       true // independent verification of a reported finding
+	finding:      true // a security vulnerability or linter diagnostic
+	findings:     true // plural of finding
+	pentesting:   true // authorized security testing
+	pending:      true // staged restore or approval state
+	signing:      true // cryptographic signature operation
+	logging:      true // structured audit log emission
+	routing:      true // model tier or HTTP path selection
+	streaming:    true // SSE or LLM response stream
+	serving:      true // HTTP or MCP listener operation
+	testing:      true // automated or manual verification
+	staging:      true // temporary pre-commit file preparation
+	binding:      true // linking captured traffic to a finding
+	scoping:      true // restricting targets to authorized hosts and CIDRs
+	gating:       true // blocking a pipeline on policy findings
+	blocking:     true // a finding that fails the policy gate
+	tracking:     true // recording work state across phases
+	tooling:      true // dedicated security operations ACP deployment
+	running:      true // active task or container state
+	audience:     true // OAuth2 and JWT aud claim
+	issuer:       true // JWT iss claim
+	headless:     true // API-only server without a browser console
+	surrogate:    true // ACP short-lived exchange token
+	sidequestion: true // Go package name for independent side questions
+	usage:        true // LLM token usage counts
+	intelligence: true // task intelligence records (credentials, leads, sensitive data)
+	exploration:  true // exploration graph of intents, facts, and findings
+	conversation: true // persisted agent chat thread
 }

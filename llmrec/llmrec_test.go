@@ -142,7 +142,9 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 }
 
 func TestCallStatus(t *testing.T) {
-	if callStatus(false, nil) != "ok" || callStatus(true, nil) != "repair" || callStatus(true, errors.New("closed")) != "error" {
+	if callStatus(false, "end_turn", nil) != "ok" || callStatus(true, "", nil) != "repair" ||
+		callStatus(true, "", errors.New("closed")) != "error" || callStatus(false, "refusal", nil) != "refusal" ||
+		callStatus(false, "refusal", errors.New("closed")) != "error" {
 		t.Fatal("the usage status is not correct")
 	}
 }

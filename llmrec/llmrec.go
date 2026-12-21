@@ -7,6 +7,7 @@ import (
 	"iter"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -85,11 +86,16 @@ func WithRepair(ctx context.Context) context.Context {
 	return out
 }
 
-// callStatus returns the status for the usage record of a call.
-func callStatus(repair bool, err error) string {
+// callStatus returns the status for the usage record of a call. A model can
+// refuse a request with the stop reason "refusal"; that call gets the status
+// "refusal", so a report can count refusals.
+func callStatus(repair bool, stopReason string, err error) string {
 	status := "ok"
 	if repair {
 		status = "repair"
+	}
+	if stopReason == "refusal" {
+		status = "refusal"
 	}
 	if err != nil {
 		status = "error"
@@ -122,6 +128,8 @@ type Recorder struct {
 	thinkingType    string
 	reasoningEffort string
 	enabled         RecordToggle
+	// unpricedOnce makes the log line for a model with no price appear one time.
+	unpricedOnce *atomic.Bool
 }
 
 // Wrap returns a Recorder that stores bodies when enabled reports true.
@@ -135,6 +143,7 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 		thinkingType:    thinkingType,
 		reasoningEffort: reasoningEffort,
 		enabled:         enabled,
+		unpricedOnce:    &atomic.Bool{},
 	}
 	assert.That(rec.inner != nil, "recorder inner provider must not be nil")
 	return rec
@@ -277,7 +286,7 @@ func (r *Recorder) finishStream(req llm.CompletionRequest, meta callMeta, acc *s
 		return
 	}
 	acc.finished = true
-	status := callStatus(meta.repair, err)
+	status := callStatus(meta.repair, acc.stopReason, err)
 	assert.That(status != "", "status must not be empty")
 	r.recordUsage(meta.taskID, meta.expID, meta.worker, acc.usage, int(time.Since(meta.start).Milliseconds()), status)
 	if meta.recordBodies {
@@ -290,7 +299,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	assert.That(r != nil && r.inner != nil, "recorder must be initialized")
 	ctx, meta := r.prepareCall(ctx, req)
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
-	status := callStatus(meta.repair, err)
+	status := callStatus(meta.repair, stopReason, err)
 	assert.That(status != "", "status must not be empty")
 	r.recordUsage(meta.taskID, meta.expID, meta.worker, usage, int(time.Since(meta.start).Milliseconds()), status)
 	if meta.recordBodies {
@@ -334,6 +343,7 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
+		CostUSD:       r.costUSD(usage),
 	})
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)
@@ -427,4 +437,18 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 	}
 	assert.That(len(b) > 0, "serialized request JSON must not be empty")
 	return string(b)
+}
+
+// costUSD returns the list price of one call. It logs a model with no price
+// one time, because a cost limit cannot count that model.
+func (r *Recorder) costUSD(usage llm.Usage) float64 {
+	assert.That(r != nil, "recorder must not be nil")
+	cost, known := CostUSD(r.model, usage)
+	if !known && r.model != "" && r.unpricedOnce != nil && r.unpricedOnce.CompareAndSwap(false, true) {
+		// The model name is not logged: it comes from the operator, and the
+		// llm_usage rows already hold it.
+		log.Print("[llmusage] a model of this profile has no price: its calls have a cost of 0")
+	}
+	assert.That(cost >= 0, "a cost must not be negative")
+	return cost
 }

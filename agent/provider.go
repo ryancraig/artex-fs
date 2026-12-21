@@ -270,13 +270,17 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	if c.Format == FormatGemini {
 		return newGeminiProvider(c, client)
 	}
+	var rules claudeRules
+	if c.Format == llm.FormatAnthropic {
+		rules = claudeRulesFor(c.Model, c.ReasoningEffort)
+	}
 	lc := llm.Config{
 		Format:                c.Format,
 		BaseURL:               c.BaseURL,
 		APIKey:                c.APIKey,
 		Model:                 c.Model,
 		HTTPClient:            client,
-		ThinkingType:          c.ThinkingType,
+		ThinkingType:          rules.thinking(c.ThinkingType),
 		ReasoningEffort:       c.ReasoningEffort,
 		MaxTokensField:        c.MaxTokensField,
 		MaxRetries:            c.Retry.ConnectAttempts,
@@ -285,7 +289,11 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 		EmptyResponseInterval: c.Retry.EmptyInterval,
 	}
 	assert.That(lc.HTTPClient != nil, "provider HTTP client must not be nil")
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil || c.Format != llm.FormatAnthropic {
+		return prov, err
+	}
+	return claudeCompat{inner: prov, rules: rules}, nil
 }
 
 const (
