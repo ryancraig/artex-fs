@@ -106,6 +106,7 @@ func (s *Server) validBasicAuthCookie(r *http.Request, cfg basicAuthConfig) bool
 	if err != nil || cfg.Revision == "" {
 		return false
 	}
+	assert.That(cookie != nil, "a found cookie must not be nil")
 	claims := &jwt.RegisteredClaims{}
 	_, err = jwt.ParseWithClaims(cookie.Value, claims, func(*jwt.Token) (any, error) {
 		return s.basicAuthSigningKey(), nil
@@ -146,6 +147,7 @@ func (s *Server) setBasicAuthCookie(w http.ResponseWriter, r *http.Request, cfg 
 func (s *Server) requireBasicAuth(next http.Handler) http.Handler {
 	assert.That(s != nil && next != nil, "server and next handler must not be nil")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.That(w != nil && r != nil, "writer and request must not be nil")
 		cfg := s.basicAuth.snapshot()
 		if !cfg.Enabled || (r.Method == "OPTIONS" && strings.HasPrefix(r.URL.Path, "/api/")) {
 			next.ServeHTTP(w, r)
@@ -175,7 +177,9 @@ func (s *Server) requireBasicAuth(next http.Handler) http.Handler {
 }
 
 func basicAuthPublicSettings(cfg basicAuthConfig) map[string]any {
-	return map[string]any{"enabled": cfg.Enabled, "username": cfg.Username, "password_set": cfg.PasswordHash != ""}
+	out := map[string]any{"enabled": cfg.Enabled, "username": cfg.Username, "password_set": cfg.PasswordHash != ""}
+	assert.That(len(out) == 3, "public settings must have exactly three fields")
+	return out
 }
 
 func (s *Server) getBasicAuthSettings(w http.ResponseWriter, _ *http.Request) {
@@ -190,7 +194,7 @@ type saveBasicAuthReq struct {
 	Password string  `json:"password"`
 }
 
-func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (int, string, string, map[string]any) {
+func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (status int, code, msg string, params map[string]any) {
 	assert.That(cfg != nil, "basic auth config must not be nil")
 	if req.Enabled != nil {
 		cfg.Enabled = *req.Enabled
@@ -202,9 +206,9 @@ func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (int, strin
 		return 400, "basic_auth_username_invalid", "Basic Auth username must not be empty, exceed 128 bytes, or contain colons or control characters", nil
 	}
 	if req.Password != "" {
-		if msg := validatePassword(req.Password); msg != "" {
-			code, params := passwordValidationCode(req.Password)
-			return 400, code, msg, params
+		if bad := validatePassword(req.Password); bad != "" {
+			badCode, badParams := passwordValidationCode(req.Password)
+			return 400, badCode, bad, badParams
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if err != nil {

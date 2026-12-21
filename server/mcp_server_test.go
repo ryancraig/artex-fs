@@ -370,7 +370,7 @@ func TestNormalizeMCPAccessConfig(t *testing.T) {
 func TestMCPServerInitializeNegotiatesVersion(t *testing.T) {
 	s, _ := mcpTestServer(t)
 	for requested, want := range map[string]string{
-		"2025-03-26": "2025-03-26", "2024-11-05": "2024-11-05", "1999-01-01": mcpProtocolVersions[0], "": mcpProtocolVersions[0],
+		"2025-03-26": "2025-03-26", "2024-11-05": "2024-11-05", "1999-01-01": mcpProtocolVersions()[0], "": mcpProtocolVersions()[0],
 	} {
 		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + requested + `","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
 		if got := decodeMCP(t, mcpPost(s, mcpTestReadToken, body)).Result.ProtocolVersion; got != want {

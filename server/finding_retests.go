@@ -64,7 +64,7 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"retests": items})
 }
 
-func (s *Server) validateFindingRetestReady(pg *db.DB, id int64) (int, string) {
+func (s *Server) validateFindingRetestReady(pg *db.DB, id int64) (status int, msg string) {
 	assert.That(s != nil && pg != nil && id > 0, "server, database, and finding id must be valid")
 	f, err := pg.GetFinding(id)
 	if err != nil {
@@ -152,7 +152,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 // findingRetestTools returns retest tools bound to the server conversation context.
 func (s *Server) findingRetestTools() []actool.CoreTool {
 	assert.That(s != nil, "server must not be nil")
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		roTool("get_finding_retest_context", "Read the finding evidence snapshot, retest status, supplementary notes and current task constraints linked to the current retest session. Takes no parameters; can only read this session.",
 			func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 				r, err := s.m.pg.FindingRetestForConversation(ctx, intercept.ConvIDFromContext(ctx))
@@ -193,6 +193,8 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
 			}),
 	}
+	assert.That(len(tools) == 2, "the retest agent must have two tools")
+	return tools
 }
 
 const (
@@ -202,18 +204,8 @@ const (
 
 func (s *Server) seedFindingRetester() error {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
-	for _, t := range s.findingRetestTools() {
-		schema, err := json.Marshal(t.InputSchema())
-		if err != nil {
-			return err
-		}
-		bindings, err := json.Marshal([]string{db.FindingRetestAgentKey})
-		if err != nil {
-			return err
-		}
-		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
-			return err
-		}
+	if err := s.seedFindingRetestTools(); err != nil {
+		return err
 	}
 	const flag = "finding_retester_seed_v1"
 	ctx := context.WithoutCancel(s.ctx)
@@ -233,28 +225,57 @@ func (s *Server) seedFindingRetester() error {
 	if done == "true" {
 		return nil
 	}
-	var id int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
-	VALUES ($1,$2,$3,'assistant',false,true)
-	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey, retesterAgentName, retesterAgentDescription).Scan(&id)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if id > 0 {
-		var pid int64
-		if err = tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
-		VALUES ($1,1,$2,'Built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
-			return err
-		}
+	if seedErr := seedFindingRetesterAgent(ctx, tx); seedErr != nil {
+		return seedErr
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
 		return err
 	}
 	assert.That(flag != "", "seed flag must not be empty")
 	return tx.Commit()
+}
+
+// seedFindingRetestTools saves the retest tools and binds them to the retest agent.
+func (s *Server) seedFindingRetestTools() error {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
+	for _, t := range s.findingRetestTools() {
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			return err
+		}
+		bindings, err := json.Marshal([]string{db.FindingRetestAgentKey})
+		if err != nil {
+			return err
+		}
+		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// seedFindingRetesterAgent adds the retest agent and its first prompt when the agent does not exist.
+func seedFindingRetesterAgent(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	var id int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
+	VALUES ($1,$2,$3,'assistant',false,true)
+	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey, retesterAgentName, retesterAgentDescription).Scan(&id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if id <= 0 {
+		return nil
+	}
+	var pid int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+	VALUES ($1,1,$2,'Built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Server) finishRetest(id int64, status, reason string) {
