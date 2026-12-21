@@ -206,6 +206,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Fatalf("[auth] bootstrap password: %v", serr)
 	}
 	m.SetTaskControlMutex(&s.concMu)
+	// Complete the server context before a goroutine starts to read it.
+	if m.pg != nil {
+		domainReg := buildDomainReg(m.Assets())
+		s.runtimeHooks = newServerRuntimeHooks(m.pg, s.skillDir, m.dir, s.hostTools, domainReg, s.credentialWake)
+		s.ctx = agent.WithRuntimeHooks(s.ctx, s.runtimeHooks)
+	}
 	s.initSideQuestions()
 	if m.pg != nil {
 		if err := s.basicAuth.load(m.pg); err != nil {
@@ -243,9 +249,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Wire DB-stored prompt templates into the agents (new design §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
-		domainReg := buildDomainReg(m.Assets())
-		s.runtimeHooks = newServerRuntimeHooks(m.pg, s.skillDir, m.dir, s.hostTools, domainReg, s.credentialWake)
-		s.ctx = agent.WithRuntimeHooks(s.ctx, s.runtimeHooks)
 		seedTools(m.pg)            // built-in tools table: seed catalog (first-insert only)
 		seedPrompts(m.pg)          // seed built-in agents' default prompt bodies into agent_prompts (only when empty)
 		s.seedOrchestrationTools() // seed the P2 cross-task orchestration tools into the tools table (bindable per agent)
