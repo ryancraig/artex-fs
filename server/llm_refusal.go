@@ -6,7 +6,6 @@ import (
 	"log"
 
 	"github.com/infrashift/lantern/agent"
-	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/refusal"
 )
@@ -38,29 +37,18 @@ func (r *taskLLMRuntime) noteRefusal(err error) {
 // pauseTaskForRefusal pauses a running task and records the refusal in its activity.
 func (s *Server) pauseTaskForRefusal(taskID, role string, ref *refusal.Error) {
 	assert.That(s != nil && ref != nil, "server and refusal must not be nil")
-	if s.m == nil || s.engine == nil {
-		return
-	}
-	t, ok := s.m.Task(taskID)
-	if !ok {
-		return
-	}
-	lifecycle := t.lifecycleSnapshot()
-	if lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
-		return
-	}
-	log.Printf("[llm] task %s is paused: the %s role: %v", taskID, role, ref)
-	s.engine.Pause(taskID, agent.AbortPausedByRefusal)
-	if err := s.m.ApplyTaskPauseOriginReason(taskID, pauseReasonRefusal, false); err != nil {
-		log.Printf("[llm] store the pause of task %s: %v", taskID, err)
-	}
-	s.cancelTaskChat(taskID, agent.AbortChatPausedWithTask)
 	metadata, err := json.Marshal(refusalAudit{Role: role, Model: ref.Model, Category: ref.Category,
 		Explanation: ref.Explanation, RequestID: ref.RequestID})
 	if err != nil {
 		log.Printf("[llm] encode the refusal of task %s: %v", taskID, err)
 	}
-	summary := fmt.Sprintf("The model declined a request of the %s role; the task is paused", role)
-	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "llm_refusal", IsError: true,
-		Summary: summary, Detail: ref.Error(), Metadata: metadata})
+	s.pauseTaskFor(taskID, taskAutoPause{
+		cause:    agent.AbortPausedByRefusal,
+		reason:   pauseReasonRefusal,
+		kind:     "llm_refusal",
+		isError:  true,
+		summary:  fmt.Sprintf("The model declined a request of the %s role; the task is paused", role),
+		detail:   ref.Error(),
+		metadata: metadata,
+	})
 }

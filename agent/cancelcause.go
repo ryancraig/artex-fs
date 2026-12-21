@@ -50,6 +50,8 @@ const (
 	AbortPausedOnReload AbortCode = "paused_on_reload"
 	// AbortPausedByRefusal marks a task paused after the model declined a request.
 	AbortPausedByRefusal AbortCode = "paused_by_refusal"
+	// AbortPausedByBudget marks a task paused after it reached a token or cost limit.
+	AbortPausedByBudget AbortCode = "paused_by_budget"
 	// AbortGoalMet marks workers stopped after the planner declared the goal met.
 	AbortGoalMet AbortCode = "goal_met"
 	// AbortNoResultStop marks a run stopped after the no-result grace window ended.
@@ -138,6 +140,9 @@ func abortCodeDetails(c AbortCode) (short, text string) {
 	case AbortPausedByRefusal:
 		return "model declined a request, task paused",
 			"The model stopped a request with the refusal stop reason. Lantern does not send it again, because the same conversation gets the same answer and each attempt costs money. The task activity gives the refusal category and the request ID. An operator can resume the task after a change, or apply to the program that the category names"
+	case AbortPausedByBudget:
+		return "task reached its budget, task paused",
+			"The task reached a token or cost limit of its run budget (LANTERN_RUN_BUDGET). Its workers had time to record their results, then the task paused. To continue, raise the limit in the budget file and resume the task"
 	case AbortGoalMet:
 		return "Planner judged the task goal met",
 			"The Planner judged the task goal met and set the task to done, then cancelled the Workers that were still running; those intents are marked stopped rather than failed"

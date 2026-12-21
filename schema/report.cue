@@ -127,5 +127,5 @@ import "strings"
 	max_tokens_per_intent: int & >=0 | *0
 	max_task_tokens:       int & >=0 | *0
 	max_cost_usd:          number & >=0 | *0
-	tool_output_chars:     int & >=1024 & <=65536 | *8000
+	tool_output_chars:     int & >=1024 & <=65536 | *30000
 }

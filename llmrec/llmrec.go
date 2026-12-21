@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"iter"
 	"log"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -160,6 +161,23 @@ func (r *Recorder) bodiesEnabled() bool {
 	return out
 }
 
+// workerSessionMark comes before the intent ID in a worker session ID, as in "exp5-worker-i42".
+const workerSessionMark = "-worker-i"
+
+// intentFromSession returns the intent ID of a worker session ID, or 0.
+func intentFromSession(s string) int64 {
+	i := strings.LastIndex(s, workerSessionMark)
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.ParseInt(s[i+len(workerSessionMark):], 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	assert.That(n >= 0, "an intent ID is not negative")
+	return n
+}
+
 func parseSession(s string) (taskID, worker string) {
 	assert.That(len(s) <= 1024, "session ID exceeds cap")
 	if !strings.HasPrefix(s, "exp") {
@@ -189,6 +207,7 @@ type callMeta struct {
 	taskID       string
 	worker       string
 	expID        int64
+	intentID     int64
 	reqBody      string
 	capt         *Capture
 }
@@ -211,6 +230,7 @@ func (r *Recorder) prepareCall(ctx context.Context, req llm.CompletionRequest) (
 		taskID:       taskID,
 		worker:       worker,
 		expID:        db.ParseExpID(parsedID),
+		intentID:     intentFromSession(session),
 		repair:       ctx.Value(repairContextKey{}) != nil,
 	}
 	if meta.recordBodies {
@@ -336,6 +356,7 @@ func (r *Recorder) recordUsage(meta callMeta, usage llm.Usage, status string, re
 	row := &db.LLMUsage{
 		TaskID:        meta.taskID,
 		ExplorationID: meta.expID,
+		IntentID:      meta.intentID,
 		Worker:        meta.worker,
 		Model:         r.model,
 		ProfileName:   r.prof,

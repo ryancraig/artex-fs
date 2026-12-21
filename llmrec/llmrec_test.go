@@ -150,3 +150,18 @@ func TestCallStatus(t *testing.T) {
 		t.Fatal("the usage status is not correct")
 	}
 }
+
+func TestIntentFromSession(t *testing.T) {
+	cases := map[string]int64{
+		"exp5-worker-i42": 42,
+		"exp5-planner":    0,
+		"exp5-worker-ix":  0,
+		"":                0,
+		"exp5-main-s2":    0,
+	}
+	for session, want := range cases {
+		if got := intentFromSession(session); got != want {
+			t.Errorf("intentFromSession(%q) = %d, want %d", session, got, want)
+		}
+	}
+}

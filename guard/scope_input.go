@@ -69,6 +69,15 @@ func (e *ScopeEnforcer) checkScopeTarget(target scopeTarget) string {
 	return e.CheckTarget(target.host, target.port)
 }
 
+// IsNetworkTool reports whether the tool toolName can connect to a target.
+func IsNetworkTool(toolName string) bool {
+	switch toolName {
+	case "Bash", "shell_open", "Monitor", "shell_send", "WebFetch", "deepseek_fetch":
+		return true
+	}
+	return strings.HasPrefix(toolName, "mcp__")
+}
+
 // toolTargets lists the targets of the tools that can use the network. The
 // graph, file and evidence tools of Lantern do not connect to a target.
 func toolTargets(toolName string, input []byte) ([]scopeTarget, error) {

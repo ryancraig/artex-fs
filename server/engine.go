@@ -139,6 +139,14 @@ type Engine struct {
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 
+	// budget reads LANTERN_RUN_BUDGET. budgetUse caches usage readings by
+	// "task/intent". budgetHold marks the tasks that wait to pause for their
+	// budget. budgetPause pauses such a task.
+	budget      agent.BudgetSource
+	budgetUse   sync.Map
+	budgetHold  sync.Map
+	budgetPause func(taskID, reason string)
+
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
 	// Task-level timeout (see the task-level timeout and wrap-up design doc):
@@ -571,6 +579,10 @@ type steerHooks struct {
 	limit int
 	// label looks like "worker-1 · #42" and is only used for logging.
 	label string
+	// budget returns why this intent or its task must stop, or "". budgetCalls
+	// counts the tool calls after that. A pointer, for the same reason as nudges.
+	budget      func() string
+	budgetCalls *atomic.Int64
 }
 
 // Default number of continuations for an empty turn (thinking only, with neither text nor a tool
@@ -620,6 +632,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 				"\n(This is an immediate instruction from the Planner for this intent; this tool call was NOT executed, so adjust your next step accordingly. If it conflicts with what you currently intend to do, this instruction takes precedence.)", nil
 		}
 	}
+	if blocked, msg := h.checkBudget(name); blocked {
+		return true, msg, nil
+	}
 	if h.failLoop != nil {
 		if blocked, msg := h.failLoop.Check(name, input); blocked {
 			log.Printf("[work %s] blocking repeated failing tool call %s", h.label, name)
@@ -658,7 +673,7 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	// inner already decided to hard-stop, or already wants to inject its own continuation message →
 	// respect it and do not stack. limit<=0 = the user set the "empty response retry count" to -1,
 	// i.e. explicitly turned this layer off.
-	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || h.budgetReached() || !isThinkingOnlyTurn(messages) {
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
@@ -931,6 +946,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if e.IsPaused(t.ID) {
 			return // user-paused: don't plan
 		}
+		if e.isBudgetHeld(t.ID) || e.taskOverBudget(t.ID) {
+			return // the task reached its run budget: it pauses when its work ends
+		}
 		if e.IsDeleting(t.ID) {
 			return
 		}
@@ -1068,6 +1086,12 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, contr
 			}
 			continue // user-paused: don't claim/execute intents
 		}
+		if e.isBudgetHeld(t.ID) || e.taskOverBudget(t.ID) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
+				return
+			}
+			continue // the task reached its run budget: claim no new intents
+		}
 		if e.IsDeleting(t.ID) {
 			return
 		}
@@ -1146,7 +1170,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		nudges:   &atomic.Int64{},
 		limit:    e.emptyTurnNudgeLimit(),
 		label:    label,
+		budget: func() string {
+			reason, _ := e.budgetReason(t.ID, iid)
+			return reason
+		},
+		budgetCalls: &atomic.Int64{},
 	}
+	defer e.forgetBudget(t.ID, iid)
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason

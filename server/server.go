@@ -241,6 +241,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return s.llmOn
 	})
 	s.engine.SetProxyFailureHandler(s.handleProxyFailure)
+	s.engine.SetBudgetPauseHandler(s.pauseTaskForBudget)
 	if m.traffic != nil {
 		m.traffic.SetUpstreamFailureHandler(serverTrafficUpstreamObserver{server: s})
 	}

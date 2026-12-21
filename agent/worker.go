@@ -344,6 +344,22 @@ func effectiveWorkerMaxTurns(configured int) int {
 	return b.MaxTurnsPerIntent
 }
 
+// workerToolOutputChars is the tool_output_chars limit of LANTERN_RUN_BUDGET.
+// A longer tool output goes to a file in the run folder, and the worker gets
+// the start of it and the file path. With no budget file it returns 0, and the
+// agent library uses its own limit of 30000 characters.
+func workerToolOutputChars() int {
+	if strings.TrimSpace(os.Getenv(envRunBudgetPath)) == "" {
+		return 0
+	}
+	b, err := LoadRunBudgetFromEnv()
+	if err != nil {
+		return 0
+	}
+	assert.That(b.ToolOutputChars >= 0, "the tool output limit is not negative")
+	return b.ToolOutputChars
+}
+
 type intentTaggedEmitter struct {
 	intentID int64
 	worker   string
@@ -483,6 +499,7 @@ func (w *Worker) buildWorkerOptions(ctx context.Context, taskID int64, as *db.As
 		MaxDuration:        maxDur,
 		Settlement:         settle,
 		ToolOutputDir:      cmdOutDir(runDir),
+		MaxToolOutputChars: workerToolOutputChars(),
 		Compaction:         compactionConfig(w.compactionWindow()),
 		Todos:              actool.NewTodoStore(),
 		NonStreaming:       w.nonStreaming(),

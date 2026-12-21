@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 )
@@ -14,7 +16,7 @@ import (
 const (
 	envRunBudgetPath    = "LANTERN_RUN_BUDGET"
 	maxBudgetFileBytes  = 64 << 10
-	defaultToolOutChars = 8000
+	defaultToolOutChars = 30000
 )
 
 // RunBudget mirrors CUE #RunBudget to cap turns, tokens, cost, and tool output size.
@@ -77,42 +79,82 @@ func LoadRunBudgetFromEnv() (budget RunBudget, err error) {
 	return ParseRunBudget(raw)
 }
 
-// BudgetTracker tracks cumulative token and cost usage against a RunBudget.
-type BudgetTracker struct {
-	mu          sync.Mutex
-	budget      RunBudget
-	taskTokens  int
-	taskCostUSD float64
+// Usage is the recorded model use of a task or of one intent.
+type Usage = db.UsageTotal
+
+// Limited reports whether b sets a token or cost limit.
+func (b RunBudget) Limited() bool {
+	return b.MaxTokensPerIntent > 0 || b.MaxTaskTokens > 0 || b.MaxCostUSD > 0
 }
 
-// NewBudgetTracker creates a BudgetTracker for b.
-func NewBudgetTracker(b RunBudget) *BudgetTracker {
-	tracker := &BudgetTracker{budget: b}
-	assert.That(tracker != nil, "budget tracker must not be nil")
-	assert.That(tracker.taskTokens == 0, "new budget tracker must start at zero tokens")
-	return tracker
+// Exceeded returns the first limit that task or intent use reached, and
+// whether that limit is for the whole task. It returns "" when use is under every limit.
+func (b RunBudget) Exceeded(task, intent Usage) (reason string, taskWide bool) {
+	assert.That(task.Tokens >= 0 && intent.Tokens >= 0, "recorded tokens are not negative")
+	if b.MaxTaskTokens > 0 && task.Tokens >= int64(b.MaxTaskTokens) {
+		return fmt.Sprintf("the task used %d tokens of its limit of %d (max_task_tokens)", task.Tokens, b.MaxTaskTokens), true
+	}
+	if b.MaxCostUSD > 0 && task.CostUSD >= b.MaxCostUSD {
+		return fmt.Sprintf("the task cost $%.2f of its limit of $%.2f (max_cost_usd)", task.CostUSD, b.MaxCostUSD), true
+	}
+	if b.MaxTokensPerIntent > 0 && intent.Tokens >= int64(b.MaxTokensPerIntent) {
+		return fmt.Sprintf("the intent used %d tokens of its limit of %d (max_tokens_per_intent)", intent.Tokens, b.MaxTokensPerIntent), false
+	}
+	return "", false
 }
 
-// Record adds tokens and cost and returns a non-empty reason when usage hits a cap.
-func (t *BudgetTracker) Record(tokens int, costUSD float64) (exceeded bool, reason string) {
-	if t == nil {
-		return false, ""
+// statBudgetFile reads the size and time of the run budget file inside its folder.
+func statBudgetFile(path string) (info os.FileInfo, err error) {
+	clean := filepath.Clean(path)
+	root, err := os.OpenRoot(filepath.Dir(clean))
+	if err != nil {
+		return nil, fmt.Errorf("open run budget dir: %w", err)
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if tokens > 0 {
-		t.taskTokens += tokens
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	info, err = root.Stat(filepath.Base(clean))
+	if err != nil {
+		return nil, fmt.Errorf("stat run budget: %w", err)
 	}
-	if costUSD > 0 {
-		t.taskCostUSD += costUSD
+	assert.That(info != nil, "a file that exists has information")
+	return info, nil
+}
+
+// BudgetSource reads the LANTERN_RUN_BUDGET file again when the file changes,
+// so a raised limit applies without a restart. The zero value is ready to use.
+type BudgetSource struct {
+	mu     sync.Mutex
+	path   string
+	mod    time.Time
+	size   int64
+	loaded bool
+	budget RunBudget
+	err    error
+}
+
+// Load returns the current run budget.
+func (s *BudgetSource) Load() (RunBudget, error) {
+	assert.That(s != nil, "budget source must not be nil")
+	path := strings.TrimSpace(os.Getenv(envRunBudgetPath))
+	var mod time.Time
+	var size int64
+	if path != "" {
+		info, err := statBudgetFile(path)
+		if err != nil {
+			return RunBudget{}, err
+		}
+		mod, size = info.ModTime(), info.Size()
 	}
-	assert.That(t.taskTokens >= 0, "tracked task tokens must be non-negative")
-	assert.That(t.taskCostUSD >= 0, "tracked task cost must be non-negative")
-	if t.budget.MaxTaskTokens > 0 && t.taskTokens >= t.budget.MaxTaskTokens {
-		return true, fmt.Sprintf("task token budget exhausted (%d/%d)", t.taskTokens, t.budget.MaxTaskTokens)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loaded && s.path == path && s.mod.Equal(mod) && s.size == size {
+		return s.budget, s.err
 	}
-	if t.budget.MaxCostUSD > 0 && t.taskCostUSD >= t.budget.MaxCostUSD {
-		return true, fmt.Sprintf("task cost budget exhausted ($%.4f/$%.4f)", t.taskCostUSD, t.budget.MaxCostUSD)
-	}
-	return false, ""
+	s.budget, s.err = LoadRunBudgetFromEnv()
+	s.path, s.mod, s.size, s.loaded = path, mod, size, true
+	assert.That(s.loaded, "the source holds a loaded budget")
+	return s.budget, s.err
 }

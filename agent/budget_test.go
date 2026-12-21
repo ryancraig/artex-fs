@@ -22,12 +22,14 @@ func TestParseRunBudgetDefaultsAndTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRunBudget custom failed: %v", err)
 	}
-	tracker := NewBudgetTracker(custom)
-	if exceeded, _ := tracker.Record(600, 0.20); exceeded {
-		t.Fatalf("expected under budget")
+	if !custom.Limited() {
+		t.Fatal("a budget with a token limit is not limited")
 	}
-	if exceeded, reason := tracker.Record(500, 0.10); !exceeded || reason == "" {
-		t.Fatalf("expected token budget exceeded, got exceeded=%v reason=%q", exceeded, reason)
+	if reason, _ := custom.Exceeded(Usage{Tokens: 600, CostUSD: 0.2}, Usage{}); reason != "" {
+		t.Fatalf("under the limit, got %q", reason)
+	}
+	if reason, taskWide := custom.Exceeded(Usage{Tokens: 1100}, Usage{}); reason == "" || !taskWide {
+		t.Fatalf("the task token limit: %q %v", reason, taskWide)
 	}
 }
 
@@ -55,6 +57,9 @@ func TestWorkerScopedOverviewAndBudgetTurns(t *testing.T) {
 	if got := effectiveWorkerMaxTurns(12); got != 12 {
 		t.Fatalf("expected explicit turns 12 preserved, got %d", got)
 	}
+	if got := workerToolOutputChars(); got != defaultToolOutChars {
+		t.Fatalf("the tool output limit is %d, want the default %d", got, defaultToolOutChars)
+	}
 
 	t.Setenv(envRunBudgetPath, filepath.Join("..", "policy", "sshadowforge-budget.json"))
 	repoBudget, err := LoadRunBudgetFromEnv()
@@ -63,5 +68,41 @@ func TestWorkerScopedOverviewAndBudgetTurns(t *testing.T) {
 	}
 	if repoBudget.MaxTurnsPerIntent <= 0 || repoBudget.MaxCostUSD <= 0 {
 		t.Fatalf("unexpected repo budget: %+v", repoBudget)
+	}
+}
+
+func TestBudgetSourceReloadsAChangedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "budget.json")
+	if err := os.WriteFile(path, []byte(`{"max_task_tokens":1000}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envRunBudgetPath, path)
+	var src BudgetSource
+	b, err := src.Load()
+	if err != nil || b.MaxTaskTokens != 1000 {
+		t.Fatalf("first load: %+v %v", b, err)
+	}
+	if err = os.WriteFile(path, []byte(`{"max_task_tokens":250000}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err = src.Load(); err != nil || b.MaxTaskTokens != 250000 {
+		t.Fatalf("the raised limit was not read: %+v %v", b, err)
+	}
+	t.Setenv(envRunBudgetPath, "")
+	if b, err = src.Load(); err != nil || b.Limited() {
+		t.Fatalf("with no file the budget sets no limit: %+v %v", b, err)
+	}
+}
+
+func TestBudgetExceededOrder(t *testing.T) {
+	b := RunBudget{MaxTokensPerIntent: 100, MaxTaskTokens: 1000, MaxCostUSD: 2}
+	if r, wide := b.Exceeded(Usage{Tokens: 10}, Usage{Tokens: 100}); r == "" || wide {
+		t.Errorf("the intent limit: %q %v", r, wide)
+	}
+	if r, wide := b.Exceeded(Usage{Tokens: 10, CostUSD: 2.5}, Usage{Tokens: 100}); r == "" || !wide {
+		t.Errorf("the task limit comes first: %q %v", r, wide)
+	}
+	if r, _ := (RunBudget{}).Exceeded(Usage{Tokens: 1 << 40, CostUSD: 1e6}, Usage{Tokens: 1 << 40}); r != "" {
+		t.Errorf("a budget with no limit reported %q", r)
 	}
 }

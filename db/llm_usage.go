@@ -12,15 +12,17 @@ import (
 type LLMUsage struct {
 	TaskID        string `json:"task_id"`
 	ExplorationID int64  `json:"exploration_id"`
-	Worker        string `json:"worker"`
-	Model         string `json:"model"`
-	ProfileName   string `json:"profile_name"`
-	LatencyMs     int    `json:"latency_ms"`
-	InputTokens   int    `json:"input_tokens"`
-	OutputTokens  int    `json:"output_tokens"`
-	CacheRead     int    `json:"cache_read"`
-	CacheWrite    int    `json:"cache_write"`
-	Status        string `json:"status"`
+	// IntentID is the intent of a worker call, and 0 for the other roles.
+	IntentID     int64  `json:"intent_id,omitempty"`
+	Worker       string `json:"worker"`
+	Model        string `json:"model"`
+	ProfileName  string `json:"profile_name"`
+	LatencyMs    int    `json:"latency_ms"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	CacheRead    int    `json:"cache_read"`
+	CacheWrite   int    `json:"cache_write"`
+	Status       string `json:"status"`
 	// CostUSD is the list price of the call. It is 0 for a model with no known price.
 	CostUSD float64 `json:"cost_usd"`
 	// Only a declined call has a RefusalCategory and a RequestID.
@@ -50,6 +52,8 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS refusal_category TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS intent_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_llm_usage_intent ON llm_usage(task_id, intent_id);
 `
 
 // EnsureLLMUsageTable creates the llm_usage table when absent.
@@ -76,16 +80,40 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 	assert.That(d != nil, "DB must not be nil")
 	assert.That(u != nil, "u must not be nil")
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
-	var expID any
+	var expID, intentID any
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
 	}
+	if u.IntentID > 0 {
+		intentID = u.IntentID
+	}
 	_, err := d.execBG(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, cost_usd, refusal_category, request_id)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,NULLIF($13,''),NULLIF($14,''))`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, cost_usd, refusal_category, request_id, intent_id)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,NULLIF($13,''),NULLIF($14,''),$15)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.CostUSD, u.RefusalCategory, u.RequestID)
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.CostUSD, u.RefusalCategory, u.RequestID, intentID)
 	return err
+}
+
+// UsageTotal is the recorded model use of a task or of one intent. Tokens
+// counts input, output and cache-write tokens. Cache reads count only in
+// CostUSD.
+type UsageTotal struct {
+	Tokens  int64
+	CostUSD float64
+}
+
+// UsageTotals returns the recorded use of taskID and of intentID in it.
+func (d *DB) UsageTotals(taskID string, intentID int64) (task, intent UsageTotal, err error) {
+	assert.That(d != nil && d.DB != nil, "DB must not be nil")
+	assert.That(taskID != "", "task ID must not be empty")
+	err = d.queryRowBG(`
+SELECT COALESCE(SUM(input_tokens + output_tokens + cache_write), 0),
+       COALESCE(SUM(cost_usd), 0),
+       COALESCE(SUM(input_tokens + output_tokens + cache_write) FILTER (WHERE intent_id = $2), 0),
+       COALESCE(SUM(cost_usd) FILTER (WHERE intent_id = $2), 0)
+FROM llm_usage WHERE task_id = $1`, taskID, intentID).Scan(&task.Tokens, &task.CostUSD, &intent.Tokens, &intent.CostUSD)
+	return task, intent, err
 }
 
 // TokenByModel returns token totals for taskID grouped by model.
