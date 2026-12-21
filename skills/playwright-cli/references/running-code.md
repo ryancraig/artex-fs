@@ -18,7 +18,7 @@ playwright-cli run-code --filename=./my-script.js
 ```
 
 
-The code must be a single function expression; it is wrapped in `(...)` and evaluated.
+The code must be a single function expression. `playwright-cli` wraps it in `(...)` and evaluates it.
 import/export/require syntax is not supported.
 
 ## Geolocation

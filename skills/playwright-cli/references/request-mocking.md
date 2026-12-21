@@ -1,6 +1,6 @@
 # Request Mocking
 
-Intercept, mock, modify, and block network requests.
+Intercept, mock, change, and block network requests.
 
 ## CLI Route Commands
 
@@ -36,7 +36,7 @@ playwright-cli unroute
 
 ## Advanced Mocking with run-code
 
-For conditional responses, request body inspection, response modification, or delays:
+To send conditional responses, inspect the request body, change the response, or add delays:
 
 ### Conditional Response Based on Request
 

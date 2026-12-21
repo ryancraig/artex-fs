@@ -1,6 +1,6 @@
 # Video Recording
 
-Capture browser automation sessions as video for debugging, documentation, or verification. Produces WebM (VP8/VP9 codec).
+Capture automated browser sessions as video. Use the video to debug, to document, or to verify. Produces WebM (VP8/VP9 codec).
 
 ## Basic Recording
 
@@ -39,14 +39,14 @@ playwright-cli video-start recordings/checkout-test-run-42.webm
 
 ### 2. Record entire hero scripts.
 
-When recording a video for the user or as a proof of work, it is best to create a code snippet and execute it with run-code.
-It allows inserting appropriate pauses between the actions and annotating the video. There are new Playwright APIs for that.
+When you record a video for the user or as a proof of work, it is best to create a code snippet. Execute it with run-code.
+With it, you can insert appropriate pauses between the actions and annotate the video. There are new Playwright APIs for that.
 
-1) Perform scenario using CLI and take note of all locators and actions. You'll need those locators to request their bounding boxes for highlight.
-2) Create a file with the intended script for video (below). Use pressSequentially w/ delay for nice typing, make reasonable pauses.
-3) Use playwright-cli run-code --filename your-script.js
+1) Perform scenario with the CLI and take note of all locators and actions. You need those locators to request their `boundingBox()` for highlight.
+2) Create a file with the intended script for video (below). Use pressSequentially w/ delay for nice keyboard input. Make reasonable pauses.
+3) Use `playwright-cli run-code --filename your-script.js`
 
-**Important**: Overlays are `pointer-events: none` — they do not interfere with page interactions. You can safely keep sticky overlays visible while clicking, filling, or performing any actions on the page.
+**Important**: Overlays are `pointer-events: none` — they do not interfere with page interactions. You can safely keep sticky overlays visible while you click, fill, or perform any actions on the page.
 
 ```js
 async page => {
@@ -117,7 +117,7 @@ async page => {
 }
 ```
 
-Embrace creativity, overlays are powerful.
+Be creative: overlays can do many things.
 
 ### Overlay API Summary
 
@@ -139,5 +139,5 @@ Embrace creativity, overlays are powerful.
 
 ## Limitations
 
-- Recording adds slight overhead to automation
+- Recording adds slight overhead to automated runs
 - Large recordings can consume significant disk space

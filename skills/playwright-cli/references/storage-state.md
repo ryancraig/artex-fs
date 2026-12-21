@@ -4,7 +4,7 @@ Manage cookies, localStorage, sessionStorage, and browser storage state.
 
 ## Storage State
 
-Save and restore complete browser state including cookies and storage.
+Save and restore complete browser state, with cookies and storage.
 
 ### Save Storage State
 
@@ -109,7 +109,7 @@ playwright-cli cookie-clear
 
 ### Advanced: Multiple Cookies or Custom Options
 
-For complex scenarios like adding multiple cookies at once, use `run-code`:
+For complex scenarios, for example to add multiple cookies at once, use `run-code`:
 
 ```bash
 playwright-cli run-code "async page => {
@@ -268,8 +268,8 @@ playwright-cli open https://example.com
 
 ## Security Notes
 
-- Never commit storage state files containing auth tokens
+- Never commit storage state files that contain auth tokens
 - Add `*.auth-state.json` to `.gitignore`
-- Delete state files after automation completes
+- Delete state files after the automated session completes
 - Use environment variables for sensitive data
 - By default, sessions run in-memory mode which is safer for sensitive operations

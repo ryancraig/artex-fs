@@ -1,11 +1,11 @@
 ---
 name: scopesentry-mcp
-description: Manage the ScopeSentry security scanning platform (projects, tasks, templates, assets, nodes) through ScopeSentry MCP. Use when the user mentions ScopeSentry, MCP, API Key, scan tasks, or asset queries.
+description: Manage the ScopeSentry security scan platform (projects, tasks, templates, assets, nodes) through ScopeSentry MCP. Use when the user mentions ScopeSentry, MCP, API Key, scan tasks, or asset queries.
 ---
 
 # ScopeSentry MCP usage guide
 
-For users of a **deployed ScopeSentry instance**. Connect to the platform through Cursor (or another MCP client); no local source is required.
+For users of a **deployed ScopeSentry instance**. Connect to the platform through Cursor (or another MCP client). You do not need the local source.
 
 ## 1. Preparation
 
@@ -17,8 +17,9 @@ For users of a **deployed ScopeSentry instance**. Connect to the platform throug
 ### 1.2 Create an API Key
 
 1. Log in to the ScopeSentry web interface in a browser
-2. Go to the **API Key** management page and create a key (or create one through an admin-provided endpoint)
-3. Save the returned `ssk_...` string (**it is shown only once**)
+2. Go to the page where you manage the **API Key** values.
+   Create a key there (or create one through an admin-provided endpoint)
+3. Save the returned `ssk_...` string (**the interface shows it only once**)
 
 ### 1.3 Configure Cursor MCP
 
@@ -39,7 +40,7 @@ Cursor → Settings → MCP → Add server:
 
 You can also use: `Authorization: Bearer ssk_your-key`
 
-After configuration, restart MCP or reload Cursor, and confirm that tools such as `list_projects` and `list_assets` appear in the tool list.
+After you configure it, restart MCP or reload Cursor. Then verify that tools such as `list_projects` and `list_assets` appear in the tool list.
 
 ---
 
@@ -67,9 +68,9 @@ After configuration, restart MCP or reload Cursor, and confirm that tools such a
 | `list_nodes`           | Scan node list            |
 
 
-Tool parameters follow the MCP tool descriptions (schema); the search and filter syntax of `list_assets` / `count_assets` is identical, so read the `list_assets` description before querying assets.
+Tool parameters follow the MCP tool descriptions (schema). `list_assets` and `count_assets` use the same search and filter syntax. Read the `list_assets` description before you query assets.
 
-When you need to know "how many in total", use `count_assets` (corresponding to the web pagination total endpoint); do not page through `list_assets` repeatedly just to count.
+When you need to know "how many in total", use `count_assets` (it is the same as the total endpoint of the paged web list). Do not page through `list_assets` repeatedly only to count.
 
 ---
 
@@ -77,7 +78,7 @@ When you need to know "how many in total", use `count_assets` (corresponding to 
 
 ### 3.1 Query assets by project
 
-When the user or context **already has a project condition**, include `filter.project` first to narrow the scope, avoiding excessive cross-project data that slows responses. If no project is specified, do not force a project filter.
+When the user or context **already has a project condition**, include `filter.project` first to narrow the scope. This prevents excessive cross-project data that slows responses. If the user or context does not specify a project, do not force a project filter.
 
 1. Use `list_projects` or `list_projects_data` to get the target project's **ObjectID** (`id` / `children[].value`)
 2. Pass `filter.project` to `list_assets` (**it must be an ID, not the project's display name**)
@@ -98,7 +99,7 @@ When the user or context **already has a project condition**, include `filter.pr
 
 1. Use `list_nodes` to get online node names
 2. Use `list_scan_templates` or `create_scan_template` to get the template **ObjectID**
-3. `create_scan_task`: `name` and `node` are required; `template` takes the template ID (not the template name)
+3. `create_scan_task`: you must give `name` and `node`. `template` takes the template ID (not the template name)
 
 **Target source `targetSource` (same as the web UI):**
 
@@ -125,7 +126,7 @@ When the user or context **already has a project condition**, include `filter.pr
 }
 ```
 
-**Example — continue scanning from the subdomain store (filter by the previous task name):**
+**Example — continue the scan from the subdomain store (filter by the previous task name):**
 
 ```json
 {
@@ -140,24 +141,24 @@ When the user or context **already has a project condition**, include `filter.pr
 
 ### 3.3 Full information gathering for root domains (two phases recommended)
 
-When the input is a **root domain** and you need **full information gathering**, it is recommended to scan in two passes rather than running the whole pipeline at once.
+For a **root domain** input that needs **full information collection**, we recommend two scan passes instead of one run of the whole pipeline.
 
-**Reason:** distributed tasks are dispatched in units of **a single target**. With a root domain as the target, once a node is assigned that root domain, subdomains discovered on that node continue running downstream modules on the same node, which easily causes uneven load, slow speed, and errors.
+**Reason:** ScopeSentry dispatches distributed tasks in units of **a single target**. When a node gets a root domain as its target, the subdomains that it discovers go through the downstream modules on the same node. This is likely to cause uneven load, slow speed, and errors.
 
 **Best practice:**
 
 1. **Phase 1 — subdomain collection only**
    - `targetSource`: `general`
    - `target`: all root domains (one per line)
-   - Template: enable only `SubdomainScan` and `SubdomainSecurity` (subdomain scanning + subdomain takeover)
-   - Use `get_task` to wait for completion
+   - Template: enable only `SubdomainScan` and `SubdomainSecurity` (subdomain scan + subdomain takeover)
+   - Use `get_task` to wait until the task completes
 
 2. **Phase 2 — downstream modules**
    - `targetSource`: `subdomain`
    - `search`: `task=="<phase 1 task name>"` (exact task-name match)
    - Optionally use `project` to narrow the scope
-   - Template: port scanning, asset mapping, vulnerability scanning, etc. (may omit SubdomainScan)
-   - Subdomains are dispatched to nodes as independent targets, which parallelizes more efficiently
+   - Template: port scan, asset mapping, vulnerability scan, etc. (you can omit SubdomainScan)
+   - ScopeSentry dispatches the subdomains to nodes as independent targets, so the work runs in parallel more efficiently
 
 You can also filter by task name on the web UI's "Subdomains" asset page and use "Create task from subdomains", which has the same effect.
 
@@ -179,7 +180,7 @@ flowchart LR
 
 ## 4. Asset queries (`list_assets` / `count_assets`)
 
-`count_assets` and `list_assets` use the same `asset_type`, `search`, and `filter`, and return `{ "total": N }`, corresponding to the web UI's `/api/assets/common/total`.
+`count_assets` and `list_assets` use the same `asset_type`, `search`, and `filter`. `count_assets` returns `{ "total": N }`, the same as the web UI's `/api/assets/common/total`.
 
 ```json
 {
@@ -189,7 +190,7 @@ flowchart LR
 }
 ```
 
-**Performance advice (common to `list_assets` / `count_assets`):** when a project condition exists, prefer `filter.project` to narrow the scope; for indexed fields in `search`, prefer exact `==` matches or `^` prefix matches (see [4.3](#43-search-expressions)), avoiding large `=` fuzzy queries that slow responses. Without project context, do not force a project filter.
+**Advice for fast queries (common to `list_assets` / `count_assets`):** when a project condition exists, prefer `filter.project` to narrow the scope. For indexed fields in `search`, prefer exact `==` matches or `^` prefix matches (see [4.3](#43-search-expressions)). Avoid large `=` fuzzy queries, because they slow responses. Without project context, do not force a project filter.
 
 For the types that support `filter.project`, see the table in [4.4](#44-filter-exact-filtering).
 
@@ -211,7 +212,7 @@ Aliases: `web`→asset, `vuln`→vulnerability, `ip`→IPAsset, `url`→UrlScan
 | `sid`                    | SensitiveResult only: sensitive rule name                |
 
 
-`search` and `filter` **can be used together**.
+You **can use** `search` and `filter` **together**.
 
 ### 4.3 search expressions
 
@@ -227,11 +228,11 @@ A custom DSL (**not SQL**):
 | `||` | Or    | — | `title=admin || body=login` |
 
 
-**Indexes and operators:** fields such as `domain`, `ip`, `port`, and `title` are indexed, but only **`==` equality** or **prefix matches where the value starts with `^`** (e.g. `domain=^example.com`) can use the index; **`=` becomes a regex fuzzy match and cannot use the index**, and slows down easily on large data sets.
+**Indexes and operators:** the index includes fields such as `domain`, `ip`, `port`, and `title`. But only **`==` equality** or **prefix matches where the value starts with `^`** (e.g. `domain=^example.com`) can use the index. **`=` becomes a regex fuzzy match and cannot use the index**. It is likely to become slow on large data sets.
 
 **Search fields common to all types:** `tag`, `task` (task name), `rootDomain`
 
-**project cannot be written in search** (it is invalid or errors when combined with `&&`). To filter by project, use `filter.project`.
+**You cannot write project in search** (it is invalid, or it causes errors when you combine it with `&&`). To filter by project, use `filter.project`.
 
 **Common search fields per type:**
 
@@ -262,13 +263,18 @@ A custom DSL (**not SQL**):
 - `level==high` (vulnerability)
 - `statuscode==200` (DirScanResult)
 
-Use `=` only when fuzzy containment is needed, e.g. `title=admin` (not indexed; combine it with project and other conditions to narrow the scope).
+Use `=` only when you need a fuzzy "contains" match, e.g. `title=admin` (not indexed; combine it with project and other conditions to narrow the scope).
 
 ### 4.4 filter exact filtering
 
 JSON object: multiple values for the same key are **OR**, different keys are **AND**.
 
-**Prefer `project` when a project condition exists:** if the user or context already specifies a project and the asset_type supports `project`, include it to narrow the scope; do not force it when there is no project information.
+**Prefer `project` when a project condition exists.** Include it to narrow the scope if:
+
+- the user or context already specifies a project, and
+- the asset_type supports `project`.
+
+When there is no project information, do not force it.
 
 
 | filter key   | Meaning       | Value description                                                     |
@@ -328,7 +334,7 @@ JSON object: multiple values for the same key are **OR**, different keys are **A
 
 - Prefer `filter.project` when a project condition exists (where supported); no project context does not force it
 - Do not put a project display name in `filter.project`
-- Use `==` for known values and `^` for prefixes; avoid abusing `=` fuzzy matching on large tables
+- Use `==` for known values and `^` for prefixes; do not use too many `=` fuzzy matches on large tables
 - For UrlScan HTTP status use `filter.status`; for DirScanResult use `statuscode==200` in search
 - For SensitiveResult by rule name: use `sname=rule-name` in `search`, or `filter.sname`
 
@@ -340,7 +346,7 @@ Only **UrlScan** and **DirScanResult** support it:
 {"length": "ascending"}
 ```
 
-Other types ignore `sort` and use the default time ordering.
+Other types ignore `sort` and use the default sort order by time.
 
 ---
 
