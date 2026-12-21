@@ -54,3 +54,15 @@ ADR-0010 added ACP mode for `/api` and `/mcp`. A review found that this mode did
 - An operator gives an Agent access to Lantern in the ACP catalog, not with a Lantern token.
 - An Agent has no Lantern quota for each hour or for active tasks. ACP limits the session time of the Agent.
 - The isolation rule of ADR-0010 stays: never use the ACP of a stack that Lantern tests.
+
+## Verification
+
+On 2026-12-21, an end-to-end test ran Lantern behind the dev stack of ACP. The Delegator had `lantern-mcp`, `lantern-read` and `lantern-create`, but not `lantern-control`.
+
+- `tools/list` showed the 10 read and create tools, and not the control tools.
+- `spawn_task` made a task. The task and its `PentestReport` named the Delegator and the Agent.
+- `pause_task` gave the code -32001, and the audit log kept the refusal.
+- A request that did not go through Oathkeeper got status 401.
+- After the orchestrator revoked the session, Oathkeeper refused the next request with status 403.
+
+The `sub` claim is the identity ID of the person in Kratos, not an e-mail address. Reports show this ID as the Delegator.

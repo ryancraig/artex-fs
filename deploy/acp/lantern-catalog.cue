@@ -19,7 +19,7 @@ acp_apis: lantern: {
 	environments: dev: {
 		match_host:  "http://127.0.0.1:5655"
 		path_prefix: "/dev/lantern"
-		upstream:    "http://127.0.0.1:8080"
+		upstream:    "http://127.0.0.1:8787"
 	}
 	endpoints: mcp: {
 		method: "POST"
