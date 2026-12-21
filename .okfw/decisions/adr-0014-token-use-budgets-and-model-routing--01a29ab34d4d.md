@@ -1,0 +1,47 @@
+---
+x-okfw-id: "01a29ab3-4d4d-7a73-a787-c05fca1208a0"
+title: "ADR-0014: Token use, budgets and model routing"
+type: "ADR"
+tags:
+  - "adr"
+  - "tokens"
+  - "agents"
+x-okfw-created: "2026-12-21T16:22:51-06:00"
+x-okfw-timestamp: "2026-12-21T16:22:51-06:00"
+description: "Lantern caches Claude history, records cost, applies run budgets and routes tiers to LLM profiles."
+---
+
+# ADR-0014: Token use, budgets and model routing
+
+**Status:** Accepted
+**Date:** 2026-12-21
+
+## Context
+
+ADR-0009 set the aims for token use: stable prompt prefixes, a smaller worker overview, model tiers and run budgets. A review on 2026-12-21 found that most of it did not work:
+
+- The built-in prompts did not use `{{.Now}}`, but Claude requests had no cache breakpoint on the conversation history. Each turn of a worker paid the full input price for its history again.
+- The scoped worker overview removed keys that do not exist, so it did not become smaller.
+- The run budget had limits for tokens, cost and tool output. No code applied them.
+- An intent had no `tier` that selected an LLM profile.
+- Current Claude models refused the requests of five roles, and Lantern did not record the cost of a call.
+
+## Decision
+
+- **Cache:** each Claude request asks for the automatic cache. So the next turn reads the conversation history from the cache. The system prompt keeps its own breakpoint. `{{.Now}}` stays in operator prompts only, rounded to the hour.
+- **Cost:** each row of `llm_usage` has the list price of the call and the intent of a worker call. A declined call also has its refusal category and request ID.
+- **Refusal:** Lantern does not send a declined request again. It pauses the task with the reason `paused_by_refusal`.
+- **Scoped overview:** with `LANTERN_WORKER_SCOPED_OVERVIEW`, a worker sees the intents of its own chain and of its assets, and their facts. Each list keeps 12 items and a count of the others. The setting stays off until the token test set measures it.
+- **Budgets:** the engine reads the totals of a task and of an intent from `llm_usage`. Tokens are input, output and cache-write tokens. At `max_tokens_per_intent`, `max_task_tokens` or `max_cost_usd`, the worker cannot reach the target again and has six calls to record its results. A task over its limit claims no new intent, and pauses with the reason `paused_by_budget` when its work ends. Lantern reads the budget file again when it changes, so an operator can raise a limit and resume. A budget file that Lantern cannot read stops the task.
+- **Tool output:** the worker gives `tool_output_chars` to the agent library, which writes a longer output to a file that the worker can read. The default stays at 30000 characters.
+- **Routing:** `LANTERN_MODEL_ROUTING` names a file that CUE `#ModelRouting` checks. It maps the intent tiers `recon`, `exploit` and `verify`, compaction and titles to LLM profiles by name. A slot that a task pins to a profile keeps its pin. The safety judge does not move.
+
+With no budget file and no routing file, only the cache, the cost record and the refusal pause change the behaviour of Lantern.
+
+## Consequences
+
+- An operator can limit the cost of a task and of one intent, and the limit is correct after a restart.
+- An operator can run recon intents, compaction and titles on a model with a lower price.
+- A change of the default behaviour ships only after the token test set shows two results. The issues found must not decrease. The false positives must not increase.
+- On 2026-12-21, Claude Sonnet 5.5 declined the first two requests of the baseline run. So the test set has no results yet, and the scoped overview, a lower `tool_output_chars` and a default routing stay off.
+- Refer to the note "Phase 5 token test results" in the metrics folder.
