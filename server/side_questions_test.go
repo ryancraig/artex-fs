@@ -16,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/sidequestion"
@@ -29,13 +30,15 @@ type sideHTTPProvider struct {
 
 func (p *sideHTTPProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(y func(llm.StreamEvent, error) bool) {
-		p.started <- req
 		if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 19}}, nil) {
 			return
 		}
 		if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial answer"}, nil) {
 			return
 		}
+		// Give the signal after the text, so that a test can cancel here and find
+		// the partial answer.
+		p.started <- req
 		select {
 		case <-p.release:
 			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
