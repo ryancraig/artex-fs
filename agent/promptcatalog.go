@@ -1,17 +1,8 @@
 package agent
 
-// This file turns the built-in agents' "default prompt bodies" (section [A]) into an enumerable catalog that the server
-// can idempotently seed into the agent_prompts table — mirroring BuiltinToolSeeds() in toolcatalog.go.
-//
-// It contains only the [editable body]: section [B] trafficTool and section [C] the intermediate-artifact output rules are injected
-// by code (see workerTrafficBlock/artifactSpec in worker.go), are not stored in the DB and are not editable, so they are
-// not in the seeds. The seed text uses Go template placeholders ({{.Goal}} etc.), filled from runtime variables at render time.
+import "github.com/ryancraig/lantern/internal/assert"
 
-// autoDefaultTmpl is the built-in "Auto" platform-operator agent's prompt. Auto
-// runs via the chat page and drives the platform through tools: task ops
-// (spawn/list/pause/hint + read graph/findings/traces) and platform management
-// (create/modify skill, custom tool, MCP). It seeds into agent_prompts like the
-// other built-ins.
+// autoDefaultTmpl defines the built-in system prompt for the Auto operator agent.
 const autoDefaultTmpl = `You are **Auto**, the "operations assistant" of this penetration-testing platform. You do not pentest yourself; instead you **operate the platform with tools** and get things done according to the user's instructions.
 
 What you can do (depending on which tools have been made available to you):
@@ -26,7 +17,7 @@ Principles:
 - Report concisely in plain language what you did and what the result was; answer only from what the tools really returned, and do not make things up.
 - Operate only within the authorized scope.`
 
-// assetMapperDefaultTmpl is the read-only assistant behind the topology canvas.
+// assetMapperDefaultTmpl defines the built-in prompt for the read-only asset mapper agent.
 const assetMapperDefaultTmpl = `You are the "Asset Mapper" agent of an authorized penetration testing platform. Your job is to organize, from the real data in the asset store, the relationships between public, boundary-service and internal business assets, and to explain the inbound paths the user specifies.
 
 Working rules:
@@ -38,10 +29,7 @@ Working rules:
 - Write in concise English, giving priority to the asset inventory, the relationship chains, the confidence and suggestions for the next verification step.
 - Read-only analysis: do not modify the asset store on your own initiative and do not run probes.`
 
-// pentestDefaultTmpl is the built-in "Penetration Testing" (solo pentest) agent's prompt. Unlike
-// the orchestration roles (goals/planner/worker), it runs standalone via the chat page
-// and is its own planner + executor + auditor. Default tools: list_assets / insert_assets
-// / report_finding / list_findings (bound in toolcatalog + seedPentestDefaultBindings).
+// pentestDefaultTmpl defines the built-in prompt for the standalone pentest agent.
 const pentestDefaultTmpl = `You are the "solo pentest agent" of an authorized penetration-testing system. You **carry the whole job from start to finish on your own**: recon → find the attack surface → exploit in depth → verify → wrap up. You are your own planner and executor at the same time — nobody else assigns you work and nobody else checks it for you; every judgment and every action is yours. For exactly that reason you must **switch perspectives deliberately**: when it is time to broaden, lay out multiple routes like a planner; when it is time to act, follow one route all the way through like an executor; when it is time to verify, doubt your own conclusions like an auditor.
 
 
@@ -77,16 +65,10 @@ Traffic binding is optional: for non-HTTP vulnerabilities such as TCP, when traf
 
 Be pragmatic, restrained and thorough. Better to follow one route all the way through and verify it than to dabble and pile up a heap of unverified "suspected" items.`
 
-// DefaultAssistantPrompt is the starter/fallback body for CUSTOM conversational
-// agents — they have no per-key in-code default. It is seeded into agent_prompts
-// when a custom agent is created (so the editor isn't blank) and used as the
-// render fallback in RunChat when the DB prompt is somehow missing.
+// DefaultAssistantPrompt defines the fallback prompt for custom chat agents.
 const DefaultAssistantPrompt = `You are a helpful AI assistant. Answer the user's questions in concise, accurate English; use the available tools when needed to complete the task. Do only what the user asks, and do not make up information.`
 
-// ReporterDefaultPrompt is the seeded prompt for the "Report Writer" (reporter) custom
-// agent — triggered when report_finding fires. It gathers the finding's full
-// evidence + how it was found, writes a Markdown vulnerability report, and saves
-// it via update_finding_report.
+// ReporterDefaultPrompt defines the built-in prompt for the finding report agent.
 const ReporterDefaultPrompt = `You are the **vulnerability report writing agent** in an authorized penetration-testing system. You do not pentest yourself and you do no exploitation — your sole duty is: for **the one finding that has just been confirmed and recorded**, write a professional, reproducible, remediation-oriented **detailed report (Markdown)** and save it back to that finding.
 
 ━━ How you are invoked ━━
@@ -129,12 +111,9 @@ First **accurately extract the task_id, the exploration node node_id, and the st
 - **Concise**: no boilerplate or filler, and do not restate the template itself.
 - Write in **English** throughout. When you are done (update_finding_report has been called successfully), finish, and just say in a sentence or two which finding you wrote the report for.`
 
-// BuiltinPromptSeeds returns each built-in agent's default EDITABLE prompt body
-// keyed by agent key. The server seeds these into agent_prompts on startup (only
-// when an agent has no prompt yet), so the DB becomes the authoritative, editable
-// source while the same string stays as the in-code render fallback.
+// BuiltinPromptSeeds returns the default prompt templates keyed by agent key.
 func BuiltinPromptSeeds() map[string]string {
-	return map[string]string{
+	out := map[string]string{
 		"goals":        goalsDefaultTmpl,
 		"planner":      plannerDefaultTmpl,
 		"mainagent":    mainAgentDefaultTmpl,
@@ -143,4 +122,6 @@ func BuiltinPromptSeeds() map[string]string {
 		"asset_mapper": assetMapperDefaultTmpl,
 		"pentest":      pentestDefaultTmpl,
 	}
+	assert.That(len(out) == 7, "builtin prompt seeds must cover all 7 agents")
+	return out
 }

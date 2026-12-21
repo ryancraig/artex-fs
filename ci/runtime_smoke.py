@@ -58,7 +58,7 @@ try:
         raise RuntimeError('PostgreSQL did not become ready')
     docker('run', '-d', '--name', app, '--network', name,
            '--security-opt', 'no-new-privileges:true', '--shm-size=1g',
-           '-e', f'ARTEX_PG_DSN=postgres://artex:smoke-db-fixture@{pg}:5432/artex?sslmode=disable',
+           '-e', f'LANTERN_PG_DSN=postgres://artex:smoke-db-fixture@{pg}:5432/artex?sslmode=disable',
            '-v', data + ':/app/data', '-v', keys + ':/app/keys',
            '-v', str(Path(__file__).resolve().parent) + ':/ci:ro', IMAGE)
     for attempt in range(90):

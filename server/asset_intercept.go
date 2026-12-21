@@ -6,15 +6,15 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// --- asset intercept rule CRUD ---
-//
-// Global asset blocklist: exact/fuzzy domain·ip·url + CIDR. This layer only
-// persists rules; the actual match/enforcement logic lives elsewhere.
+// Asset intercept rule CRUD handlers.
+// These handlers save global asset blocklist rules.
 
-func (s *Server) assetInterceptListRules(w http.ResponseWriter, r *http.Request) {
+func (s *Server) assetInterceptListRules(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and response writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -27,10 +27,12 @@ func (s *Server) assetInterceptListRules(w http.ResponseWriter, r *http.Request)
 	if rules == nil {
 		rules = []db.AssetInterceptRule{}
 	}
+	assert.That(rules != nil, "rules slice must not be nil")
 	writeJSON(w, 200, map[string]any{"rules": rules})
 }
 
 func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -49,10 +51,12 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(rule.ID > 0, "created rule id must be positive")
 	writeJSON(w, 200, rule)
 }
 
 func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -76,10 +80,12 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(rule.ID == id, "updated rule id mismatch")
 	writeJSON(w, 200, rule)
 }
 
 func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -93,10 +99,12 @@ func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(id > 0, "deleted rule id must be positive")
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
 func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -117,10 +125,9 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(id > 0, "toggled rule id must be positive")
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }
-
-// --- helpers ---
 
 type assetInterceptRuleReq struct {
 	Enabled bool   `json:"enabled"`
@@ -129,18 +136,15 @@ type assetInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateAssetInterceptRuleReq normalizes and validates a rule. It trims the
-// pattern and, for the strictly-formatted kinds (exact_ip / cidr), rejects
-// malformed values; fuzzy kinds and domain/url patterns are left as free text
-// (the enforcement layer decides how to interpret them).
+// validateAssetInterceptRuleReq trims the pattern and checks exact_ip and cidr formats.
 func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
+	assert.That(req != nil, "asset intercept rule request must not be nil")
 	req.Pattern = strings.TrimSpace(req.Pattern)
 	if req.Pattern == "" {
 		return fmt.Errorf("pattern must not be empty")
 	}
 	switch req.Kind {
 	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
-		// free-form, no format check
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {
 			return fmt.Errorf("exact_ip is not a valid IP address: %s", req.Pattern)
@@ -152,5 +156,6 @@ func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	default:
 		return fmt.Errorf("invalid kind: %s", req.Kind)
 	}
+	assert.That(req.Pattern != "", "validated pattern must not be empty")
 	return nil
 }

@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/evidence"
-	"github.com/Autumn-27/artex/report"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/evidence"
+	"github.com/ryancraig/lantern/report"
 )
 
 type exportedScreenshot struct {
@@ -26,7 +26,7 @@ type exportedScreenshot struct {
 
 var screenshotMarkdownLink = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)\)`)
 
-func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time, workspaceDir string) error {
+func writeFindingsEvidenceZip(out io.Writer, findings []*db.Finding, stage string, now time.Time, workspaceDir string) error {
 	zw := zip.NewWriter(out)
 	if err := writeFindingsZipEntries(zw, findings, stage, now, workspaceDir); err != nil {
 		zw.Close()
@@ -35,7 +35,7 @@ func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage str
 	return zw.Close()
 }
 
-func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time, workspaceDir string) error {
+func writeFindingsZipEntries(zw *zip.Writer, findings []*db.Finding, stage string, now time.Time, workspaceDir string) error {
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
 	used := map[string]int{}
 	evidencePaths := map[string]bool{}
@@ -124,7 +124,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 	return nil
 }
 
-func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time, workspaceDir string) error {
+func buildFindingsEvidenceZip(path string, findings []*db.Finding, stage string, now time.Time, workspaceDir string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err

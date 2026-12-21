@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/ryancraig/lantern/agent"
 )
 
 func TestPauseCancelsWithNamedCause(t *testing.T) {
@@ -125,7 +125,7 @@ func TestControlWorkRejectsConcurrentController(t *testing.T) {
 
 func TestSettleDrainAndGoalMetCausesAreDistinct(t *testing.T) {
 	for _, tc := range []struct {
-		cause *agent.AbortCause
+		cause error
 		code  string
 	}{
 		{agent.AbortSettleDrainTimeout, "settle_drain_timeout"},

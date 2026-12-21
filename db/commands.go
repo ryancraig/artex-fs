@@ -3,11 +3,13 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strconv"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// CommandRecord is a paired tool_use + tool_result from the activity table
-// (any tool, not just Bash). Command holds the raw tool input (JSON).
+// CommandRecord is one paired tool_use and tool_result row from activity.
 type CommandRecord struct {
 	ID        int64     `json:"id"`
 	ExpID     int64     `json:"exploration_id"`
@@ -19,41 +21,34 @@ type CommandRecord struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// commandFilter builds the WHERE clause shared by the tool-execution list and
-// its per-tool tally, so the summary always describes exactly the rows the table
-// pages through. Returns the clause, its args, and the next placeholder index.
-func commandFilter(expID *int64, q string) (string, []any, int) {
-	where := `WHERE u.kind = 'tool_use'`
-	args := []any{}
-	argN := 1
-
+func commandFilter(expID *int64, q string) (where string, args []any) {
+	where = `WHERE u.kind = 'tool_use'`
+	args = []any{}
 	if expID != nil {
-		where += fmt.Sprintf(` AND u.exploration_id = $%d`, argN)
 		args = append(args, *expID)
-		argN++
+		where += fmt.Sprintf(` AND u.exploration_id = $%d`, len(args))
 	}
 	if q != "" {
-		where += fmt.Sprintf(` AND (u.tool ILIKE $%d OR u.detail ILIKE $%d)`, argN, argN)
 		args = append(args, "%"+q+"%")
-		argN++
+		argIdx := len(args)
+		where += fmt.Sprintf(` AND (u.tool ILIKE $%d OR u.detail ILIKE $%d)`, argIdx, argIdx)
 	}
-	return where, args, argN
+	return where, args
 }
 
-// ToolStat is one tool's execution tally for the usage summary.
+// ToolStat holds call and error totals for one tool.
 type ToolStat struct {
 	Tool   string `json:"tool"`
 	Total  int    `json:"total"`
 	Errors int    `json:"errors"`
 }
 
-// ToolStats counts executions grouped by tool under the same filters
-// ListCommands takes. Unpaginated on purpose: the tally describes the whole
-// filtered set, not the page currently on screen.
-func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
-	where, args, _ := commandFilter(expID, q)
-
-	rows, err := d.Query(`
+// ToolStats returns call and error counts grouped by tool name.
+func (d *DB) ToolStats(expID *int64, q string) (out []ToolStat, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	where, args := commandFilter(expID, q)
+	rows, err := d.queryBG(`
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
@@ -64,41 +59,41 @@ ORDER BY total DESC, tool ASC`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := []ToolStat{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []ToolStat{}
 	for rows.Next() {
 		var s ToolStat
-		if err := rows.Scan(&s.Tool, &s.Total, &s.Errors); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&s.Tool, &s.Total, &s.Errors); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, s)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// ListCommands returns tool executions (tool_use + paired tool_result) across all
-// explorations, with optional filtering and pagination. Covers every tool, not
-// just Bash; q matches the tool name or its input.
-func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandRecord, int, error) {
+// ListCommands returns paginated tool_use and tool_result records with the total count.
+func (d *DB) ListCommands(expID *int64, q string, page, size int) (out []CommandRecord, total int, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if size <= 0 {
 		size = 50
 	}
+	assert.That(size > 0, "page size must be positive")
 	if page < 0 {
 		page = 0
 	}
 	offset := page * size
-
-	where, args, argN := commandFilter(expID, q)
-
-	// count
-	var total int
-	countQ := `SELECT COUNT(*) FROM activity u ` + where
-	if err := d.QueryRow(countQ, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	where, args := commandFilter(expID, q)
+	if countErr := d.queryRowBG(`SELECT COUNT(*) FROM activity u `+where, args...).Scan(&total); countErr != nil {
+		return nil, 0, countErr
 	}
-
-	// data query: join tool_use with its tool_result
+	argN := len(args) + 1
 	dataQ := `
 SELECT u.id, u.exploration_id, COALESCE(u.worker,''), COALESCE(u.tool,''), COALESCE(u.detail,''),
        COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at
@@ -106,27 +101,31 @@ FROM activity u
 LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
 ` + where + `
 ORDER BY u.id DESC
-LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
-
+LIMIT $` + strconv.Itoa(argN) + ` OFFSET $` + strconv.Itoa(argN+1)
 	args = append(args, size, offset)
-	rows, err := d.Query(dataQ, args...)
+	rows, err := d.queryBG(dataQ, args...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-
-	out := []CommandRecord{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []CommandRecord{}
 	for rows.Next() {
 		var c CommandRecord
-		if err := rows.Scan(&c.ID, &c.ExpID, &c.Worker, &c.Tool, &c.Command, &c.Output, &c.IsError, &c.CreatedAt); err != nil {
-			return nil, 0, err
+		if scanErr := rows.Scan(&c.ID, &c.ExpID, &c.Worker, &c.Tool, &c.Command, &c.Output, &c.IsError, &c.CreatedAt); scanErr != nil {
+			return nil, 0, scanErr
 		}
 		out = append(out, c)
 	}
+	assert.That(out != nil, "result collection must not be nil")
 	return out, total, rows.Err()
 }
 
-// LLMRecord is one recorded LLM API call (request + response).
+// LLMRecord is one recorded LLM API request and response.
 type LLMRecord struct {
 	ID           int64     `json:"id"`
 	Ts           time.Time `json:"ts"`
@@ -144,13 +143,8 @@ type LLMRecord struct {
 	Error        string    `json:"error,omitempty"`
 	RequestBody  string    `json:"request_body,omitempty"`
 	ResponseBody string    `json:"response_body,omitempty"`
-	// RawRequest / RawResponse are the untouched HTTP bodies exchanged with the
-	// provider — the request as buildBody() sent it (full tool schemas included)
-	// and the raw SSE frames. RequestBody/ResponseBody above are the normalized
-	// view, which drops tool schemas and tool_use blocks entirely. Empty for
-	// records written before this was added, or when the call never reached HTTP.
-	RawRequest  string `json:"raw_request,omitempty"`
-	RawResponse string `json:"raw_response,omitempty"`
+	RawRequest   string    `json:"raw_request,omitempty"`
+	RawResponse  string    `json:"raw_response,omitempty"`
 }
 
 const llmRecordsSchema = `
@@ -178,7 +172,6 @@ CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
 `
 
-// llmRecordsMigrate adds new columns to existing tables.
 const llmRecordsMigrate = `
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS task_id TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS worker TEXT;
@@ -187,20 +180,23 @@ ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_request TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_response TEXT;
 `
 
-// EnsureLLMRecordsTable creates the llm_records table if it does not exist.
+// EnsureLLMRecordsTable creates and migrates the llm_records table when absent.
 func (d *DB) EnsureLLMRecordsTable() error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(llmRecordsSchema); err != nil {
+	if _, err := txExecBG(tx, llmRecordsSchema); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(llmRecordsMigrate); err != nil {
+	if _, err := txExecBG(tx, llmRecordsMigrate); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -208,7 +204,10 @@ func (d *DB) EnsureLLMRecordsTable() error {
 
 // InsertLLMRecord stores one LLM call record.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
-	_, err := d.Exec(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(r != nil, "LLM record must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
@@ -218,67 +217,69 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 	return err
 }
 
-// ListLLMRecords returns paginated LLM records with optional filters.
-func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMRecord, int, error) {
+func llmRecordFilter(model, session, task string) (where string, args []any) {
+	where = `WHERE true`
+	args = []any{}
+	if model != "" {
+		args = append(args, model)
+		where += fmt.Sprintf(` AND model = $%d`, len(args))
+	}
+	if session != "" {
+		args = append(args, "%"+session+"%")
+		where += fmt.Sprintf(` AND session_id ILIKE $%d`, len(args))
+	}
+	if task != "" {
+		args = append(args, task)
+		where += fmt.Sprintf(` AND COALESCE(task_id,'') = $%d`, len(args))
+	}
+	return where, args
+}
+
+// ListLLMRecords returns paginated LLM records and the total match count.
+func (d *DB) ListLLMRecords(model, session, task string, page, size int) (out []LLMRecord, total int, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if size <= 0 {
 		size = 50
 	}
+	assert.That(size > 0, "page size must be positive")
 	if page < 0 {
 		page = 0
 	}
-	offset := page * size
-
-	where := `WHERE true`
-	args := []any{}
-	argN := 1
-	if model != "" {
-		where += fmt.Sprintf(` AND model = $%d`, argN)
-		args = append(args, model)
-		argN++
+	where, args := llmRecordFilter(model, session, task)
+	if countErr := d.queryRowBG(`SELECT COUNT(*) FROM llm_records `+where, args...).Scan(&total); countErr != nil {
+		return nil, 0, countErr
 	}
-	if session != "" {
-		where += fmt.Sprintf(` AND session_id ILIKE $%d`, argN)
-		args = append(args, "%"+session+"%")
-		argN++
-	}
-	if task != "" {
-		where += fmt.Sprintf(` AND COALESCE(task_id,'') = $%d`, argN)
-		args = append(args, task)
-		argN++
-	}
-
-	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records `+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-
+	argN := len(args) + 1
 	dataQ := `SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
 		COALESCE(latency_ms,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read,0), COALESCE(cache_write,0),
 		COALESCE(status,''), COALESCE(error,'')
-		FROM llm_records ` + where + ` ORDER BY id DESC LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
-	args = append(args, size, offset)
-
-	rows, err := d.Query(dataQ, args...)
+		FROM llm_records ` + where + ` ORDER BY id DESC LIMIT $` + strconv.Itoa(argN) + ` OFFSET $` + strconv.Itoa(argN+1)
+	args = append(args, size, page*size)
+	rows, err := d.queryBG(dataQ, args...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-
-	out := []LLMRecord{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []LLMRecord{}
 	for rows.Next() {
 		var r LLMRecord
-		if err := rows.Scan(&r.ID, &r.Ts, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
-			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error); err != nil {
-			return nil, 0, err
+		if scanErr := rows.Scan(&r.ID, &r.Ts, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
+			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error); scanErr != nil {
+			return nil, 0, scanErr
 		}
 		out = append(out, r)
 	}
+	assert.That(out != nil, "result collection must not be nil")
 	return out, total, rows.Err()
 }
 
-// ModelTokenStat is one model's aggregated token usage for a task, summed from the
-// llm_usage metering ledger (see db/llm_usage.go). Calls is the number of LLM calls
-// that hit this model.
+// ModelTokenStat holds summed token usage for one model in a task.
 type ModelTokenStat struct {
 	Model            string `json:"model"`
 	Calls            int    `json:"calls"`
@@ -288,47 +289,56 @@ type ModelTokenStat struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// LLMTask is one distinct task with its LLM-record count.
+// LLMTask holds one distinct task ID and its LLM record count.
 type LLMTask struct {
 	TaskID string `json:"task_id"`
 	Count  int    `json:"count"`
 }
 
-// LLMTasks returns distinct non-empty task_ids with record counts, most recent
-// first — powers the LLM-records page's task picker.
-func (d *DB) LLMTasks() ([]LLMTask, error) {
-	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
+// LLMTasks returns distinct non-empty task IDs with LLM record counts, newest first.
+func (d *DB) LLMTasks() (out []LLMTask, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT task_id, COUNT(*) AS n FROM llm_records
 WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []LLMTask
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var t LLMTask
-		if err := rows.Scan(&t.TaskID, &t.Count); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&t.TaskID, &t.Count); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, t)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
 	return out, rows.Err()
 }
 
-// DeleteLLMRecords removes every LLM record for one exact task_id — the same
-// match the page's task picker/filter uses. Returns rows deleted.
+// DeleteLLMRecords removes all LLM records for one task ID and returns the deleted count.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
-	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	return res.RowsAffected()
 }
 
-// GetLLMRecord returns a single LLM record with full request/response bodies.
+// GetLLMRecord returns one LLM record with full request and response bodies.
 func (d *DB) GetLLMRecord(id int64) (*LLMRecord, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var r LLMRecord
 	var reqBody, respBody, rawReq, rawResp sql.NullString
-	err := d.QueryRow(`SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
+	err := d.queryRowBG(`SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
 		COALESCE(latency_ms,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read,0), COALESCE(cache_write,0),
 		COALESCE(status,''), COALESCE(error,''), request_body, response_body, raw_request, raw_response
 		FROM llm_records WHERE id=$1`, id).

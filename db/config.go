@@ -6,86 +6,52 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// ---------- LLM profiles ----------
-
+// LLMProfile configures one model endpoint and its rate and retry settings.
 type LLMProfile struct {
-	ID            int64   `json:"id"`
-	Name          string  `json:"name"`
-	Format        string  `json:"format"`
-	BaseURL       string  `json:"base_url,omitempty"`
-	Proxy         string  `json:"proxy,omitempty"` // LLM outbound proxy (http/https/socks5); empty = use environment variables
-	Model         string  `json:"model"`
-	APIKey        string  `json:"-"` // never serialized to UI
-	APIKeyHint    string  `json:"api_key_hint,omitempty"`
-	RatePerSecond float64 `json:"rate_per_second"`
-	RatePerMinute float64 `json:"rate_per_minute"`
-	// ContextWindowK is the model's context window in K tokens, used to size
-	// compaction thresholds. 0 = use a 200K default; capped at 1000 (1M).
-	ContextWindowK int `json:"context_window_k"`
-	// ThinkingType independently controls the thinking "switch" (thinking.type): "" = not sent (default);
-	// "disabled" = explicitly off; "enabled" = on. Decoupled from ReasoningEffort.
-	ThinkingType string `json:"thinking_type"`
-	// ReasoningEffort independently controls the thinking "effort": "" = not sent (default);
-	// "low"/"medium"/"high"/"xhigh"/"max" = the corresponding effort. See agent.Config.NewProvider.
-	ReasoningEffort string `json:"reasoning_effort"`
-	IsDefault       bool   `json:"is_default"`
-	// Priority orders the failover chain: higher goes first. The ACTIVE profile
-	// (IsDefault) always heads the chain regardless of this value.
-	Priority int `json:"priority"`
-	// PoolExclude=true keeps this profile out of the failover chain — it stays
-	// usable when an agent/task binds it explicitly, it just never gets picked up
-	// as a fallback target.
-	PoolExclude bool `json:"pool_exclude"`
-	// Streaming selects the wire protocol: true (default) = streaming (SSE);
-	// false = real non-streaming (stream:false, single JSON response via
-	// Provider.Complete). Non-streaming sidesteps flaky gateway SSE at the cost of
-	// live in-run progress. Maps to agent.Config.Stream.
-	Streaming bool `json:"streaming"`
-	// MaxTokens caps a single reply's output in tokens. 0 = send no cap and let
-	// the endpoint's own default apply (the historical behaviour). Unlike
-	// ContextWindowK — the model's total capacity, used locally to size compaction
-	// — this value travels with every request.
-	MaxTokens int `json:"max_tokens"`
-	// MaxTokensField picks the request key carrying MaxTokens, for format
-	// "openai" only: "" = max_tokens (default); "max_completion_tokens" = the
-	// newer key, which OpenAI's reasoning models require and whose budget covers
-	// reasoning tokens plus visible output. Ignored by anthropic,
-	// openai-responses, and gemini, which name the field themselves.
-	MaxTokensField string `json:"max_tokens_field"`
-	// SessionHeaderKey, when non-empty, names a custom HTTP header sent on every
-	// request built from this profile; its value is the current run's session id
-	// (chat conversation / worker intent). For gateways that key prompt caching
-	// or sticky routing off a session-id header. "" = not sent. Maps to
-	// agent.Config.SessionHeaderKey.
-	SessionHeaderKey string `json:"session_header_key"`
-	// Retry overrides this profile's share of the retry ladder. Zero value =
-	// inherit the global policy (LLMRetryPolicy), so an untouched profile behaves
-	// exactly as before. See RetryOverride.
-	Retry RetryOverride `json:"retry"`
+	ID               int64         `json:"id"`
+	Name             string        `json:"name"`
+	Format           string        `json:"format"`
+	BaseURL          string        `json:"base_url,omitempty"`
+	Proxy            string        `json:"proxy,omitempty"`
+	Model            string        `json:"model"`
+	APIKey           string        `json:"-"`
+	APIKeyHint       string        `json:"api_key_hint,omitempty"`
+	RatePerSecond    float64       `json:"rate_per_second"`
+	RatePerMinute    float64       `json:"rate_per_minute"`
+	ContextWindowK   int           `json:"context_window_k"`
+	ThinkingType     string        `json:"thinking_type"`
+	ReasoningEffort  string        `json:"reasoning_effort"`
+	IsDefault        bool          `json:"is_default"`
+	Priority         int           `json:"priority"`
+	PoolExclude      bool          `json:"pool_exclude"`
+	Streaming        bool          `json:"streaming"`
+	MaxTokens        int           `json:"max_tokens"`
+	MaxTokensField   string        `json:"max_tokens_field"`
+	SessionHeaderKey string        `json:"session_header_key"`
+	Retry            RetryOverride `json:"retry"`
 }
 
-// RetryOverride is one profile's optional override of the three retry layers
-// that are per-endpoint: connection (connect) / empty response (empty) / same-provider safe window
-// (stream). Each rule's zero value means "inherit the global policy"; see
-// RetryRule for the -1 / 0 / >0 semantics.
+// RetryOverride overrides global connect, empty, and stream retry rules per profile.
 type RetryOverride struct {
 	Connect RetryRule `json:"connect"`
 	Empty   RetryRule `json:"empty"`
 	Stream  RetryRule `json:"stream"`
 }
 
-// profileCols is the read column list (hint variant, no api key) shared by the
-// list query; profileColsKey is the same with api_key for the single-row loads.
 const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
 const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols
 const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols
 
-// scanProfile reads one row in the profileCols / profileColsKey column order. The
-// 7th column lands in APIKeyHint or APIKey depending on which list the caller used.
 func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile) error {
+	assert.That(sc != nil, "row scanner must not be nil")
+	assert.That(into != nil, "into must not be nil")
+	assert.That(p != nil, "p must not be nil")
 	return sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming,
 		&p.MaxTokens, &p.MaxTokensField, &p.SessionHeaderKey,
@@ -94,76 +60,95 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS)
 }
 
-func (d *DB) ListProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileCols + ` FROM llm_profiles ORDER BY id`)
+// ListProfiles returns all configured LLM profiles without raw API keys.
+func (d *DB) ListProfiles() (out []*LLMProfile, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + profileCols + ` FROM llm_profiles ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*LLMProfile
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKeyHint, &p); err != nil {
-			return nil, err
+		if scanErr := scanProfile(rows, &p.APIKeyHint, &p); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, &p)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
 }
 
-// ActiveProfile returns the default (active) profile with its api key, or nil.
+// ActiveProfile returns the default LLM profile with its API key, or nil when absent.
 func (d *DB) ActiveProfile() (*LLMProfile, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p)
-	if err == sql.ErrNoRows {
+	err := scanProfile(d.queryRowBG(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return &p, err
 }
 
-// ProfileByID returns one profile with its api key by id, or nil if not found.
-// Used to run a task on a specific (non-default) LLM profile.
+// ProfileByID returns one LLM profile with its API key by ID, or nil when absent.
 func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p)
-	if err == sql.ErrNoRows {
+	err := scanProfile(d.queryRowBG(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return &p, err
 }
 
-// PoolProfiles returns the failover chain in run order, api keys included: the
-// active profile first, then every other keyed profile that isn't excluded, by
-// priority DESC (id ASC to stay stable). Profiles without an api key can't serve
-// a request, so they never enter the chain. The ordering IS the policy — callers
-// walk the slice front to back.
-func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
+// PoolProfiles returns eligible failover LLM profiles ordered by default and priority.
+func (d *DB) PoolProfiles() (out []*LLMProfile, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + profileColsKey + ` FROM llm_profiles
 WHERE format <> 'jev' AND COALESCE(api_key,'') <> '' AND (is_default OR NOT pool_exclude)
 ORDER BY is_default DESC, priority DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*LLMProfile
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
-			return nil, err
+		if scanErr := scanProfile(rows, &p.APIKey, &p); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, &p)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
 }
 
-// SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
+// SaveProfile inserts a new LLM profile or updates a current one.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(p != nil, "p must not be nil")
 	if p.Format == "jev" && p.IsDefault {
 		return 0, ErrJevProfileJudgeOnly
 	}
 	if p.Format == "jev" && p.ID != 0 {
 		var active bool
-		if err := d.QueryRow(`SELECT is_default FROM llm_profiles WHERE id=$1`, p.ID).Scan(&active); err == nil && active {
+		if err := d.queryRowBG(`SELECT is_default FROM llm_profiles WHERE id=$1`, p.ID).Scan(&active); err == nil && active {
 			return 0, ErrJevProfileJudgeOnly
 		}
 	}
@@ -174,41 +159,44 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	r := p.Retry.Clamped()
 	if p.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
+		err := d.queryRowBG(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS).Scan(&id)
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22 WHERE id=$23`,
+		_, err := d.execBG(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22 WHERE id=$23`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
 		return p.ID, err
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
 		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
 	return p.ID, err
 }
 
-var (
-	ErrActiveLLMProfileDelete      = errors.New("cannot delete the active LLM profile; activate another profile first")
-	ErrLLMProfileReferencesChanged = errors.New("LLM profile references changed while deleting; retry the request")
-	ErrLLMProfileNotFound          = errors.New("LLM profile not found")
-	ErrJevProfileJudgeOnly         = errors.New("Jev System One profiles can only be used as the intercept verdict model, not for chat or tasks")
+// Sentinel errors for LLM profile operations.
+const (
+	ErrActiveLLMProfileDelete      = sentinelError("cannot delete the active LLM profile; activate another profile first")
+	ErrLLMProfileReferencesChanged = sentinelError("LLM profile references changed while deleting; retry the request")
+	ErrLLMProfileNotFound          = sentinelError("LLM profile not found")
+	ErrJevProfileJudgeOnly         = sentinelError("Jev System One profiles can only be used as the intercept verdict model, not for chat or tasks")
 )
 
+// DeleteProfile deletes a non-default LLM profile and updates task failover cursors.
 func (d *DB) DeleteProfile(id int64) error {
-	return d.DeleteProfileContext(context.Background(), id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.reqCtx != nil, "DB request context must not be nil")
+	return d.DeleteProfileContext(d.reqCtx, id)
 }
 
-// DeleteProfileContext removes a non-default profile while preserving the task
-// failover cursor. Reference changes are retried because a task, agent, or
-// conversation may start pointing at the profile between the initial scan and
-// the profile row lock. A bound prevents a continuously changing workload from
-// keeping an HTTP request alive forever.
+// DeleteProfileContext deletes a non-default LLM profile with bounded lock-order retries.
 func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
 	const (
 		maxAttempts = 8
 		maxDuration = 15 * time.Second
@@ -227,268 +215,291 @@ func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
 	return fmt.Errorf("%w: profile %d", ErrLLMProfileReferencesChanged, id)
 }
 
+type affectedProfileTask struct {
+	id        int64
+	position  int
+	wasActive bool
+}
+
+type lockedProfileRefs struct {
+	tasks         map[int64]struct{}
+	agents        map[int64]struct{}
+	conversations map[int64]struct{}
+}
+
 func (d *DB) deleteProfile(ctx context.Context, id int64) (bool, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	refs, err := lockAllProfileRefsTx(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	if checkErr := checkDeletableProfileTx(ctx, tx, id); checkErr != nil {
+		return false, checkErr
+	}
+	changed, err := hasUncheckedProfileRefsTx(ctx, tx, id, refs)
+	if err != nil || changed {
+		return changed, err
+	}
+	affected, err := loadAffectedProfileTasksTx(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	if _, delErr := tx.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id=$1`, id); delErr != nil {
+		return false, delErr
+	}
+	if advErr := advanceAffectedProfileTasksTx(ctx, tx, affected); advErr != nil {
+		return false, advErr
+	}
+	return false, tx.Commit()
+}
 
-	// Reference setters lock their task/agent/conversation row before an
-	// llm_profiles row can be locked by a foreign-key check. Keep deletion in the
-	// same order: the old profile -> child order deadlocked with a setter's child
-	// -> profile order. Sorting also gives concurrent profile deletions a stable
-	// order when their chains overlap multiple tasks.
-	lockedTasks, err := lockProfileReferenceRows(ctx, tx, `SELECT t.id
+func lockAllProfileRefsTx(ctx context.Context, tx *sql.Tx, id int64) (lockedProfileRefs, error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
+	var refs lockedProfileRefs
+	var err error
+	refs.tasks, err = lockProfileReferenceRows(ctx, tx, `SELECT t.id
 FROM tasks t
 WHERE t.llm_profile_id=$1
    OR t.active_llm_profile_id=$1
-   OR EXISTS (
-       SELECT 1 FROM task_llm_profiles x
-       WHERE x.task_id=t.id AND x.profile_id=$1
-   )
-ORDER BY t.id
-FOR UPDATE OF t`, id)
+   OR EXISTS (SELECT 1 FROM task_llm_profiles x WHERE x.task_id=t.id AND x.profile_id=$1)
+ORDER BY t.id FOR UPDATE OF t`, id)
 	if err != nil {
-		return false, err
+		return refs, err
 	}
-	lockedAgents, err := lockProfileReferenceRows(ctx, tx, `SELECT id FROM agents
-WHERE llm_profile_id=$1
-ORDER BY id
-FOR UPDATE`, id)
+	refs.agents, err = lockProfileReferenceRows(ctx, tx, `SELECT id FROM agents WHERE llm_profile_id=$1 ORDER BY id FOR UPDATE`, id)
 	if err != nil {
-		return false, err
+		return refs, err
 	}
-	lockedConversations, err := lockProfileReferenceRows(ctx, tx, `SELECT id FROM conversations
-WHERE llm_profile_id=$1
-ORDER BY id
-FOR UPDATE`, id)
-	if err != nil {
-		return false, err
-	}
+	refs.conversations, err = lockProfileReferenceRows(ctx, tx, `SELECT id FROM conversations WHERE llm_profile_id=$1 ORDER BY id FOR UPDATE`, id)
+	return refs, err
+}
 
+func checkDeletableProfileTx(ctx context.Context, tx *sql.Tx, id int64) error {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
 	var isDefault bool
 	if err := tx.QueryRowContext(ctx, `SELECT is_default FROM llm_profiles WHERE id=$1 FOR UPDATE`, id).Scan(&isDefault); err != nil {
-		if err == sql.ErrNoRows {
-			return false, ErrLLMProfileNotFound
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLLMProfileNotFound
 		}
-		return false, err
+		return err
 	}
 	if isDefault {
-		return false, ErrActiveLLMProfileDelete
+		return ErrActiveLLMProfileDelete
 	}
+	return nil
+}
 
-	type affectedTask struct {
-		id        int64
-		position  int
-		wasActive bool
-	}
-	// A task may have committed a new reference after the first statement took
-	// its snapshot but before this transaction acquired the profile lock. The
-	// profile lock now prevents further references; retry if that committed task
-	// was not part of the task-first lock set. Never acquire a new task lock while
-	// holding the profile lock, because that would recreate the inversion.
+func hasUncheckedProfileRefsTx(ctx context.Context, tx *sql.Tx, id int64, refs lockedProfileRefs) (changed bool, err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
 	rows, err := tx.QueryContext(ctx, `SELECT ref_kind, ref_id FROM (
 	SELECT 'task'::text AS ref_kind, t.id AS ref_id
 FROM tasks t
 WHERE t.llm_profile_id=$1
    OR t.active_llm_profile_id=$1
-   OR EXISTS (
-       SELECT 1 FROM task_llm_profiles x
-       WHERE x.task_id=t.id AND x.profile_id=$1
-   )
+   OR EXISTS (SELECT 1 FROM task_llm_profiles x WHERE x.task_id=t.id AND x.profile_id=$1)
 	UNION ALL
 	SELECT 'agent', a.id FROM agents a WHERE a.llm_profile_id=$1
 	UNION ALL
 	SELECT 'conversation', c.id FROM conversations c WHERE c.llm_profile_id=$1
-) refs
-ORDER BY ref_kind, ref_id`, id)
+) refs ORDER BY ref_kind, ref_id`, id)
 	if err != nil {
 		return false, err
 	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
-		var (
-			kind  string
-			rowID int64
-		)
-		if err := rows.Scan(&kind, &rowID); err != nil {
-			rows.Close()
-			return false, err
+		var kind string
+		var rowID int64
+		if scanErr := rows.Scan(&kind, &rowID); scanErr != nil {
+			return false, scanErr
 		}
 		locked := false
 		switch kind {
 		case "task":
-			_, locked = lockedTasks[rowID]
+			_, locked = refs.tasks[rowID]
 		case "agent":
-			_, locked = lockedAgents[rowID]
+			_, locked = refs.agents[rowID]
 		case "conversation":
-			_, locked = lockedConversations[rowID]
+			_, locked = refs.conversations[rowID]
 		}
 		if !locked {
-			rows.Close()
 			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return false, err
-	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	return false, rows.Err()
+}
 
-	rows, err = tx.QueryContext(ctx, `SELECT x.task_id, x.position, COALESCE(t.active_llm_profile_id=$1, false)
+func loadAffectedProfileTasksTx(ctx context.Context, tx *sql.Tx, id int64) (affected []affectedProfileTask, err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
+	rows, err := tx.QueryContext(ctx, `SELECT x.task_id, x.position, COALESCE(t.active_llm_profile_id=$1, false)
 FROM task_llm_profiles x
 JOIN tasks t ON t.id=x.task_id
 WHERE x.profile_id=$1
 ORDER BY x.task_id`, id)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	var affected []affectedTask
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
-		var task affectedTask
-		if err := rows.Scan(&task.id, &task.position, &task.wasActive); err != nil {
-			rows.Close()
-			return false, err
+		var task affectedProfileTask
+		if scanErr := rows.Scan(&task.id, &task.position, &task.wasActive); scanErr != nil {
+			return nil, scanErr
 		}
 		affected = append(affected, task)
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return false, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
-		return false, err
-	}
-	// Only a successor after the deleted cursor is eligible. If there is none,
-	// clear the explicit chain so the task falls back to its Agent/global provider;
-	// profiles before a manually selected cursor must never be revived.
+	return affected, nil
+}
+
+func advanceAffectedProfileTasksTx(ctx context.Context, tx *sql.Tx, affected []affectedProfileTask) error {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
 	for _, task := range affected {
 		if !task.wasActive {
 			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET llm_chain_revision=llm_chain_revision+1 WHERE id=$1`, task.id); err != nil {
-				return false, err
+				return err
 			}
 			continue
 		}
 		var next int64
 		err := tx.QueryRowContext(ctx, `SELECT profile_id FROM task_llm_profiles
 WHERE task_id=$1 AND position>$2 AND status='ready'
-ORDER BY position
-LIMIT 1`, task.id, task.position).Scan(&next)
-		if err != nil && err != sql.ErrNoRows {
-			return false, err
+ORDER BY position LIMIT 1`, task.id, task.position).Scan(&next)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-		if err == sql.ErrNoRows {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM task_llm_profiles WHERE task_id=$1`, task.id); err != nil {
-				return false, err
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM task_llm_profiles WHERE task_id=$1`, task.id); delErr != nil {
+				return delErr
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE tasks
-SET active_llm_profile_id=NULL, llm_profile_id=NULL, llm_chain_revision=llm_chain_revision+1
-WHERE id=$1`, task.id); err != nil {
-				return false, err
+			if _, updErr := tx.ExecContext(ctx, `UPDATE tasks SET active_llm_profile_id=NULL, llm_profile_id=NULL, llm_chain_revision=llm_chain_revision+1 WHERE id=$1`, task.id); updErr != nil {
+				return updErr
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks
-SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
-WHERE id=$1`, task.id, next); err != nil {
-			return false, err
+		if _, updErr := tx.ExecContext(ctx, `UPDATE tasks SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1 WHERE id=$1`, task.id, next); updErr != nil {
+			return updErr
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return false, nil
+	return nil
 }
 
-func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, profileID int64) (map[int64]struct{}, error) {
+func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, profileID int64) (locked map[int64]struct{}, err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
 	rows, err := tx.QueryContext(ctx, query, profileID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	locked := make(map[int64]struct{})
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	locked = make(map[int64]struct{})
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
 		}
 		locked[id] = struct{}{}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
 	return locked, nil
 }
 
-// SetActiveProfile makes one profile the global default (single-default invariant).
+// SetActiveProfile sets one non-Jev profile as the global default.
 func (d *DB) SetActiveProfile(id int64) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	var format string
-	if err := tx.QueryRow(`SELECT format FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, id).Scan(&format); err != nil {
-		if err == sql.ErrNoRows {
+	if scanErr := txQueryRowBG(tx, `SELECT format FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, id).Scan(&format); scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
 			return ErrLLMProfileNotFound
 		}
-		return err
+		return scanErr
 	}
 	if format == "jev" {
 		return ErrJevProfileJudgeOnly
 	}
-	if _, err := tx.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
-		return err
+	if _, updErr := txExecBG(tx, `UPDATE llm_profiles SET is_default=false WHERE is_default`); updErr != nil {
+		return updErr
 	}
-	res, err := tx.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
+	res, err := txExecBG(tx, `UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	assert.That(res != nil, "SQL result must not be nil")
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
 		return ErrLLMProfileNotFound
 	}
 	return tx.Commit()
 }
 
-// ---------- Agents / prompts ----------
-
+// Agent describes one built-in or custom agent configuration row.
 type Agent struct {
-	ID               int64  `json:"id"`
-	Key              string `json:"key"`
-	Name             string `json:"name"`
-	Description      string `json:"description"`
-	Role             string `json:"role"`
-	Builtin          bool   `json:"builtin"`
-	Enabled          bool   `json:"enabled"`
-	LLMProfileID     *int64 `json:"llm_profile_id"`    // bound LLM profile; nil = follow the task/conversation pin, then fall back to the globally active one
-	MaxTurns         int    `json:"max_turns"`         // max turns per run; 0 = unlimited
-	RunSecs          int    `json:"run_seconds"`       // worker per-run wall-clock cap (seconds); 0 = unlimited
-	WebSearch        bool   `json:"web_search"`        // whether web search is enabled (gated by the system-wide switch)
-	InteractiveShell bool   `json:"interactive_shell"` // whether the interactive shell is enabled (persistent PTY session tool family)
-	WrapupPrompt     string `json:"wrapup_prompt"`     // wrap-up prompt (the settlement prompt on timeout / turn exhaustion); empty = use the code's built-in default
-	WrapupMaxTurns   int    `json:"wrapup_max_turns"`  // the wrap-up phase's own turn budget; 0 = use the code's built-in default (per agent)
-	// Task-level timeout wrap-up prompt (separate from the per-run one; worker/planner only); empty/0 = use the code's built-in default.
+	ID                        int64  `json:"id"`
+	Key                       string `json:"key"`
+	Name                      string `json:"name"`
+	Description               string `json:"description"`
+	Role                      string `json:"role"`
+	Builtin                   bool   `json:"builtin"`
+	Enabled                   bool   `json:"enabled"`
+	LLMProfileID              *int64 `json:"llm_profile_id"`
+	MaxTurns                  int    `json:"max_turns"`
+	RunSecs                   int    `json:"run_seconds"`
+	WebSearch                 bool   `json:"web_search"`
+	InteractiveShell          bool   `json:"interactive_shell"`
+	WrapupPrompt              string `json:"wrapup_prompt"`
+	WrapupMaxTurns            int    `json:"wrapup_max_turns"`
 	TaskTimeoutWrapupPrompt   string `json:"task_timeout_wrapup_prompt"`
 	TaskTimeoutWrapupMaxTurns int    `json:"task_timeout_wrapup_max_turns"`
-	// P3 trigger post-processing policy (only meaningful for custom agents):
-	// TriggerRunMode  serial|parallel — queue serially / each trigger runs its own concurrent session
-	// TriggerMergeMode by_task|all|none — serial only: merge within the same task / merge all / no merge
-	// TriggerMaxParallel — parallel only: per-agent concurrency cap; 0 = unlimited
-	TriggerRunMode     string `json:"trigger_run_mode"`
-	TriggerMergeMode   string `json:"trigger_merge_mode"`
-	TriggerMaxParallel int    `json:"trigger_max_parallel"`
+	TriggerRunMode            string `json:"trigger_run_mode"`
+	TriggerMergeMode          string `json:"trigger_merge_mode"`
+	TriggerMaxParallel        int    `json:"trigger_max_parallel"`
 }
 
 const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COALESCE(max_turns,0),COALESCE(run_seconds,600),COALESCE(web_search,false),COALESCE(interactive_shell,false),COALESCE(wrapup_prompt,''),COALESCE(wrapup_max_turns,0),COALESCE(task_timeout_wrapup_prompt,''),COALESCE(task_timeout_wrapup_max_turns,0),COALESCE(trigger_run_mode,'serial'),COALESCE(trigger_merge_mode,'all'),COALESCE(trigger_max_parallel,5),llm_profile_id`
 
 func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
+	assert.That(sc != nil, "row scanner must not be nil")
 	var a Agent
-	var prof sql.NullInt64 // llm_profile_id is nullable: NULL when unbound
+	var prof sql.NullInt64
 	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof)
 	if err == nil && prof.Valid {
 		v := prof.Int64
@@ -497,26 +508,39 @@ func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
 	return &a, err
 }
 
-func (d *DB) ListAgents() ([]*Agent, error) {
-	rows, err := d.Query(`SELECT ` + agentCols + ` FROM agents ORDER BY id`)
+// ListAgents returns all configured agents ordered by ID.
+func (d *DB) ListAgents() (out []*Agent, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + agentCols + ` FROM agents ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*Agent
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
-		a, err := scanAgent(rows)
-		if err != nil {
-			return nil, err
+		a, scanErr := scanAgent(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
 }
 
+// GetAgentByKey returns one agent row by key, or nil when absent.
 func (d *DB) GetAgentByKey(key string) (*Agent, error) {
-	a, err := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
-	if err == sql.ErrNoRows {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	a, err := scanAgent(d.queryRowBG(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -525,138 +549,162 @@ func (d *DB) GetAgentByKey(key string) (*Agent, error) {
 	return a, nil
 }
 
-// AgentBindingCounts returns per-agent binding counts in a few grouped queries
-// (NO N+1): visible MCP servers and skills keyed by agent id, and bound tools
-// keyed by agent key (tools.agents is a JSONB array of agent keys). Missing keys
-// mean zero. Used to show "MCP N · Skill N · Tools N" on the agent cards.
-func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools map[string]int, err error) {
-	mcp, skill, tools = map[int64]int{}, map[int64]int{}, map[string]int{}
-	byID := func(q string, into map[int64]int) error {
-		rows, e := d.Query(q)
-		if e != nil {
-			return e
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id int64
-			var n int
-			if e := rows.Scan(&id, &n); e != nil {
-				return e
-			}
-			into[id] = n
-		}
-		return rows.Err()
+// AgentBindingCounts returns MCP, skill, and tool link counts per agent.
+func (d *DB) AgentBindingCounts() (mcp, skill map[int64]int, tools map[string]int, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	mcp, err = d.queryCountByInt64(`SELECT agent_id, count(DISTINCT resource_id) FROM agent_visibility WHERE resource_kind='mcp' AND enabled GROUP BY agent_id`)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	if err = byID(`SELECT agent_id, count(DISTINCT resource_id) FROM agent_visibility WHERE resource_kind='mcp' AND enabled GROUP BY agent_id`, mcp); err != nil {
-		return
+	skill, err = d.queryCountByInt64(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	if err = byID(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`, skill); err != nil {
-		return
+	tools, err = d.queryCountByString(`SELECT elem, count(*) FROM tools, jsonb_array_elements_text(agents) AS elem GROUP BY elem`)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	rows, e := d.Query(`SELECT elem, count(*) FROM tools, jsonb_array_elements_text(agents) AS elem GROUP BY elem`)
-	if e != nil {
-		err = e
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var k string
-		var n int
-		if e := rows.Scan(&k, &n); e != nil {
-			err = e
-			return
-		}
-		tools[k] = n
-	}
-	err = rows.Err()
-	return
+	return mcp, skill, tools, nil
 }
 
-// CreateAgent inserts a custom (builtin=false) conversational agent with role
-// 'assistant'. Returns the new row. Callers validate key/name upstream; the DB
-// enforces key charset + uniqueness and the role check constraint.
-func (d *DB) CreateAgent(key, name, description string) (*Agent, error) {
-	a, err := scanAgent(d.QueryRow(`
-INSERT INTO agents(key, name, description, role, builtin, enabled)
-VALUES ($1, $2, NULLIF($3,''), 'assistant', false, true)
-RETURNING `+agentCols, key, name, description))
+func (d *DB) queryCountByInt64(query string) (out map[int64]int, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(query)
 	if err != nil {
 		return nil, err
 	}
-	return a, nil
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = map[int64]int{}
+	for rows.Next() {
+		var id int64
+		var n int
+		if scanErr := rows.Scan(&id, &n); scanErr != nil {
+			return nil, scanErr
+		}
+		out[id] = n
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
 }
 
-// UpdateAgentMeta updates a custom agent's display name + description. Built-in
-// agents are left untouched (guarded by the caller / the builtin flag).
+func (d *DB) queryCountByString(query string) (out map[string]int, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(query)
+	if err != nil {
+		return nil, err
+	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if scanErr := rows.Scan(&k, &n); scanErr != nil {
+			return nil, scanErr
+		}
+		out[k] = n
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
+}
+
+// CreateAgent inserts a new custom agent with role assistant.
+func (d *DB) CreateAgent(key, name, description string) (*Agent, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	return scanAgent(d.queryRowBG(`
+INSERT INTO agents(key, name, description, role, builtin, enabled)
+VALUES ($1, $2, NULLIF($3,''), 'assistant', false, true)
+RETURNING `+agentCols, key, name, description))
+}
+
+// UpdateAgentMeta updates a custom agent name and description.
 func (d *DB) UpdateAgentMeta(key, name, description string) error {
-	_, err := d.Exec(`UPDATE agents SET name=$2, description=NULLIF($3,'') WHERE key=$1 AND builtin=false`, key, name, description)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE agents SET name=$2, description=NULLIF($3,'') WHERE key=$1 AND builtin=false`, key, name, description)
 	return err
 }
 
-// DeleteAgent removes a custom agent. Built-in agents are protected by the
-// builtin=false guard. agent_prompts / agent_prompt_vars / visibility rows cascade
-// via FK; tools.agents bindings for the key are cleaned by the caller.
+// DeleteAgent deletes a custom agent by key.
 func (d *DB) DeleteAgent(key string) error {
-	_, err := d.Exec(`DELETE FROM agents WHERE key=$1 AND builtin=false`, key)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`DELETE FROM agents WHERE key=$1 AND builtin=false`, key)
 	return err
 }
 
-// SetAgentMaxTurns updates an agent's max_turns (0 = unlimited).
+// SetAgentMaxTurns updates the per-run turn limit for an agent.
 func (d *DB) SetAgentMaxTurns(key string, maxTurns int) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if maxTurns < 0 {
 		maxTurns = 0
 	}
-	_, err := d.Exec(`UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
+	_, err := d.execBG(`UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
 	return err
 }
 
-// SetAgentLLMProfile binds an agent to a specific LLM profile (id != nil), or clears
-// the binding (id == nil) so the agent follows the task/conversation pin, else the
-// global active profile. Precedence at runtime: agent binding → task/conv pin → active.
+// SetAgentLLMProfile binds an agent to one LLM profile or clears the link.
 func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	// DeleteProfile locks reference rows before the profile row. Keep the same
-	// order here so a concurrent rebind cannot form a child/profile deadlock.
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	var agentID int64
-	if err := tx.QueryRow(`SELECT id FROM agents WHERE key=$1 FOR UPDATE`, key).Scan(&agentID); err != nil {
-		if err == sql.ErrNoRows {
-			// Preserve the previous UPDATE semantics: an unknown key is a no-op.
+	if scanErr := txQueryRowBG(tx, `SELECT id FROM agents WHERE key=$1 FOR UPDATE`, key).Scan(&agentID); scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
 			return tx.Commit()
 		}
-		return err
+		return scanErr
 	}
-	if err := lockLLMProfileForReference(tx, id); err != nil {
-		return err
+	if lockErr := lockLLMProfileForReference(d.reqCtx, tx, id); lockErr != nil {
+		return lockErr
 	}
 	if id != nil {
 		var format string
-		if err := tx.QueryRow(`SELECT format FROM llm_profiles WHERE id=$1`, *id).Scan(&format); err != nil {
-			return err
+		if fmtErr := txQueryRowBG(tx, `SELECT format FROM llm_profiles WHERE id=$1`, *id).Scan(&format); fmtErr != nil {
+			return fmtErr
 		}
 		if format == "jev" {
 			return ErrJevProfileJudgeOnly
 		}
 	}
-	if _, err := tx.Exec(`UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); err != nil {
-		return err
+	if _, updErr := txExecBG(tx, `UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); updErr != nil {
+		return updErr
 	}
 	return tx.Commit()
 }
 
-// lockLLMProfileForReference makes the profile side of the shared lock-order
-// protocol explicit. Callers must already own the referencing child row.
-func lockLLMProfileForReference(tx *sql.Tx, profileID *int64) error {
+func lockLLMProfileForReference(ctx context.Context, tx *sql.Tx, profileID *int64) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	if profileID == nil {
 		return nil
 	}
 	var lockedID int64
-	if err := tx.QueryRow(`SELECT id FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, *profileID).Scan(&lockedID); err != nil {
-		if err == sql.ErrNoRows {
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, *profileID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrLLMProfileNotFound
 		}
 		return err
@@ -664,55 +712,61 @@ func lockLLMProfileForReference(tx *sql.Tx, profileID *int64) error {
 	return nil
 }
 
-// SetAgentWebSearch toggles whether an agent uses network search (still gated by
-// the global web-search master switch + backend/key config).
+// SetAgentWebSearch toggles web search for one agent.
 func (d *DB) SetAgentWebSearch(key string, on bool) error {
-	_, err := d.Exec(`UPDATE agents SET web_search=$1 WHERE key=$2`, on, key)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE agents SET web_search=$1 WHERE key=$2`, on, key)
 	return err
 }
 
-// SetAgentInteractiveShell toggles whether an agent gets the interactive shell
-// (persistent PTY session) tool family + the linked Bash prompt wording (see the interactive shell design doc §14.2).
+// SetAgentInteractiveShell toggles interactive PTY shell tools for one agent.
 func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
-	_, err := d.Exec(`UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
 	return err
 }
 
-// SetAgentWrapupPrompt stores an agent's wrap-up (settlement) prompt. Empty string
-// means "use the code built-in default" — resolved at runtime by resolveWrapup.
+// SetAgentWrapupPrompt updates the wrap-up prompt template for one agent.
 func (d *DB) SetAgentWrapupPrompt(key, prompt string) error {
-	_, err := d.Exec(`UPDATE agents SET wrapup_prompt=$1 WHERE key=$2`, prompt, key)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE agents SET wrapup_prompt=$1 WHERE key=$2`, prompt, key)
 	return err
 }
 
-// SetAgentWrapupMaxTurns stores the wrap-up phase's own turn budget. 0 means "use
-// the code built-in default" — resolved at runtime by resolveWrapupTurns.
+// SetAgentWrapupMaxTurns updates the wrap-up turn budget for one agent.
 func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
-	_, err := d.Exec(`UPDATE agents SET wrapup_max_turns=$1 WHERE key=$2`, n, key)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE agents SET wrapup_max_turns=$1 WHERE key=$2`, n, key)
 	return err
 }
 
-// SetAgentTaskTimeoutWrapup stores an agent's task-timeout wrap-up prompt (empty =
-// use code built-in default; only worker/planner have one) and its turn budget
-// (0 = default). Resolved at runtime by resolveTaskTimeoutWrapup / …Turns.
+// SetAgentTaskTimeoutWrapup updates the task-timeout wrap-up prompt and turn budget.
 func (d *DB) SetAgentTaskTimeoutWrapup(key, prompt string, maxTurns int) error {
-	_, err := d.Exec(`UPDATE agents SET task_timeout_wrapup_prompt=$1, task_timeout_wrapup_max_turns=$2 WHERE key=$3`, prompt, maxTurns, key)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE agents SET task_timeout_wrapup_prompt=$1, task_timeout_wrapup_max_turns=$2 WHERE key=$3`, prompt, maxTurns, key)
 	return err
 }
 
-// SetAgentRunSeconds updates an agent's run_seconds wall-clock budget (0 = unlimited).
+// SetAgentRunSeconds updates the per-run wall-clock budget in seconds for one agent.
 func (d *DB) SetAgentRunSeconds(key string, runSecs int) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if runSecs < 0 {
 		runSecs = 0
 	}
-	_, err := d.Exec(`UPDATE agents SET run_seconds=$1 WHERE key=$2`, runSecs, key)
+	_, err := d.execBG(`UPDATE agents SET run_seconds=$1 WHERE key=$2`, runSecs, key)
 	return err
 }
 
-// SetAgentTriggerBehavior stores an agent's P3 trigger post-processing policy:
-// runMode(serial|parallel) / mergeMode(by_task|all|none) / maxParallel (parallel only, 0 = unlimited).
-// Enums are validated against a whitelist and invalid values fall back to the default, so dirty data cannot derail the scheduling pump.
+// SetAgentTriggerBehavior updates the trigger run mode, merge mode, and concurrency cap.
 func (d *DB) SetAgentTriggerBehavior(key, runMode, mergeMode string, maxParallel int) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	switch runMode {
 	case "serial", "parallel":
 	default:
@@ -726,11 +780,12 @@ func (d *DB) SetAgentTriggerBehavior(key, runMode, mergeMode string, maxParallel
 	if maxParallel < 0 {
 		maxParallel = 0
 	}
-	_, err := d.Exec(`UPDATE agents SET trigger_run_mode=$1, trigger_merge_mode=$2, trigger_max_parallel=$3 WHERE key=$4`,
+	_, err := d.execBG(`UPDATE agents SET trigger_run_mode=$1, trigger_merge_mode=$2, trigger_max_parallel=$3 WHERE key=$4`,
 		runMode, mergeMode, maxParallel, key)
 	return err
 }
 
+// PromptVar describes one variable available to an agent prompt template.
 type PromptVar struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -738,77 +793,94 @@ type PromptVar struct {
 	Source      string `json:"source"`
 }
 
-func (d *DB) PromptVars(agentID int64) ([]PromptVar, error) {
-	rows, err := d.Query(`SELECT var_name,COALESCE(description,''),COALESCE(example,''),source FROM agent_prompt_vars WHERE agent_id=$1 ORDER BY var_name`, agentID)
+// PromptVars returns all prompt variables registered for an agent.
+func (d *DB) PromptVars(agentID int64) (out []PromptVar, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT var_name,COALESCE(description,''),COALESCE(example,''),source FROM agent_prompt_vars WHERE agent_id=$1 ORDER BY var_name`, agentID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []PromptVar{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []PromptVar{}
 	for rows.Next() {
 		var v PromptVar
-		if err := rows.Scan(&v.Name, &v.Description, &v.Example, &v.Source); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&v.Name, &v.Description, &v.Example, &v.Source); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
 }
 
-// CurrentPrompt returns the agent's active template text ("" if none set yet).
+// CurrentPrompt returns the active prompt template text for an agent, or empty if unset.
 func (d *DB) CurrentPrompt(agentID int64) (string, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var tmpl sql.NullString
-	err := d.QueryRow(`SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
-	if err == sql.ErrNoRows {
+	err := d.queryRowBG(`SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return tmpl.String, err
 }
 
-// SeedPromptIfEmpty writes the code-default template as the agent's first prompt
-// version ONLY when it has none yet (current_prompt_id IS NULL). Mirrors
-// SeedTool's first-insert-only philosophy: a user's edited prompt is never
-// clobbered on restart. Idempotent — a no-op once any version exists.
+// SeedPromptIfEmpty inserts the default prompt version when an agent has none.
 func (d *DB) SeedPromptIfEmpty(agentID int64, tmpl string) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var cur sql.NullInt64
-	if err := d.QueryRow(`SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&cur); err != nil {
+	if err := d.queryRowBG(`SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&cur); err != nil {
 		return err
 	}
 	if cur.Valid {
-		return nil // already seeded or user-edited → leave it
+		return nil
 	}
 	_, err := d.SavePrompt(agentID, tmpl, "Built-in default", "system")
 	return err
 }
 
-// ResetPromptToDefault appends the code-default template as a new version and
-// points current at it — the explicit "Restore built-in default" action.
+// ResetPromptToDefault appends the default prompt template as the new active version.
 func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
+	assert.That(d != nil, "DB must not be nil")
 	return d.SavePrompt(agentID, tmpl, "Restored to built-in default", "system")
 }
 
-// SavePrompt appends a new version and points current_prompt_id at it.
+// SavePrompt inserts a new prompt version and activates it for an agent.
 func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	var ver int
-	if err := tx.QueryRow(`SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); err != nil {
-		return 0, err
+	if scanErr := txQueryRowBG(tx, `SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); scanErr != nil {
+		return 0, scanErr
 	}
 	var pid int64
-	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
-		agentID, ver, template, note, by).Scan(&pid); err != nil {
-		return 0, err
+	if insErr := txQueryRowBG(tx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
+		agentID, ver, template, note, by).Scan(&pid); insErr != nil {
+		return 0, insErr
 	}
-	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
-		return 0, err
+	if _, updErr := txExecBG(tx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); updErr != nil {
+		return 0, updErr
 	}
 	return ver, tx.Commit()
 }
 
+// PromptVersion is one historical prompt version for an agent.
 type PromptVersion struct {
 	Version   int       `json:"version"`
 	Template  string    `json:"template_text"`
@@ -816,25 +888,36 @@ type PromptVersion struct {
 	CreatedAt time.Time `json:"ts"`
 }
 
-func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
-	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
+// ListPromptVersions returns prompt versions for an agent ordered newest first.
+func (d *DB) ListPromptVersions(agentID int64) (out []PromptVersion, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []PromptVersion{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []PromptVersion{}
 	for rows.Next() {
 		var v PromptVersion
-		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
 }
 
-// ---------- MCP servers ----------
-
+// MCPServer configures one external MCP server endpoint and its cached tool names.
 type MCPServer struct {
 	ID        int64           `json:"id"`
 	Name      string          `json:"name"`
@@ -844,100 +927,143 @@ type MCPServer struct {
 	Env       json.RawMessage `json:"env"`
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
-	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	Insecure  bool            `json:"insecure"`
+	Tools     []string        `json:"tools,omitempty"`
 }
 
+// ListMCP returns all configured MCP servers and their cached tool names.
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+	assert.That(d != nil, "DB must not be nil")
+	out, err := d.queryMCPServers()
 	if err != nil {
 		return nil, err
 	}
-	var out []*MCPServer
-	for rows.Next() {
-		var m MCPServer
-		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
-		out = append(out, &m)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close() // free the connection before the per-server tool-cache queries below
-	// Attach each server's cached tool names (best-effort; empty until discovered).
 	for _, m := range out {
-		m.Tools, _ = d.MCPToolNames(m.ID)
+		tools, toolErr := d.MCPToolNames(m.ID)
+		if toolErr != nil {
+			log.Printf("[config] load MCP tools for server %d failed: %v", m.ID, toolErr)
+			continue
+		}
+		m.Tools = tools
 	}
 	return out, nil
 }
 
-// MCPToolNames returns the cached tool names for a server (empty until discovered).
-func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT tool_name FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+func (d *DB) queryMCPServers() (out []*MCPServer, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []string
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		var m MCPServer
+		var args, env []byte
+		if scanErr := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); scanErr != nil {
+			return nil, scanErr
+		}
+		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+		out = append(out, &m)
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
+}
+
+// MCPToolNames returns cached tool names for one MCP server.
+func (d *DB) MCPToolNames(serverID int64) (out []string, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT tool_name FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var n string
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&n); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, n)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
 }
 
-// MCPTool is one cached tool of an MCP server (name + description).
+// MCPTool holds one cached tool name and description for an MCP server.
 type MCPTool struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 }
 
-// MCPToolsDetailed returns the cached tools (name + description) for a server.
-func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
-	rows, err := d.Query(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+// MCPToolsDetailed returns cached tool names and descriptions for one MCP server.
+func (d *DB) MCPToolsDetailed(serverID int64) (out []MCPTool, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []MCPTool
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var t MCPTool
-		if err := rows.Scan(&t.Name, &t.Description); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&t.Name, &t.Description); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
 }
 
-// SaveMCPTools replaces the cached tool list for a server (called after discovery).
+// SaveMCPTools replaces the cached tool list for one MCP server.
 func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
-		return err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if _, delErr := txExecBG(tx, `DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); delErr != nil {
+		return delErr
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
-			return err
+		if _, insErr := txExecBG(tx, `INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
+ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); insErr != nil {
+			return insErr
 		}
 	}
 	return tx.Commit()
 }
 
+// SaveMCP inserts or updates one MCP server configuration row.
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(m != nil, "m must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	args, env := string(m.Args), string(m.Env)
 	if args == "" {
 		args = "[]"
@@ -947,170 +1073,171 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	}
 	if m.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
+		err := d.queryRowBG(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
 			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
 		return id, err
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
+	_, err := d.execBG(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
 	return m.ID, err
 }
 
+// DeleteMCP deletes one MCP server and its agent visibility links.
 func (d *DB) DeleteMCP(id int64) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); err != nil {
-		return err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if _, delErr := txExecBG(tx, `DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); delErr != nil {
+		return delErr
 	}
-	if _, err := tx.Exec(`DELETE FROM mcp_servers WHERE id=$1`, id); err != nil {
-		return err
+	if _, delErr := txExecBG(tx, `DELETE FROM mcp_servers WHERE id=$1`, id); delErr != nil {
+		return delErr
 	}
 	return tx.Commit()
 }
 
-// ---------- Skill visibility (agent × skill_name) ----------
-
-// AgentSkillNames returns the skill directory names visible to an agent.
-func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
+// AgentSkillNames returns skill names visible to one agent.
+func (d *DB) AgentSkillNames(agentID int64) (out []string, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []string
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&name); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, name)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
 }
 
-// SkillAgents returns the agent IDs that can see a skill.
+// SkillAgents returns agent IDs that can access a skill.
 func (d *DB) SkillAgents(skillName string) ([]int64, error) {
-	rows, err := d.Query(`SELECT agent_id FROM agent_skill_visibility WHERE skill_name=$1 AND enabled`, skillName)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT agent_id FROM agent_skill_visibility WHERE skill_name=$1 AND enabled`, skillName)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	assert.That(rows != nil, "SQL rows must not be nil")
+	return scanInt64Column(rows)
 }
 
-// SetAgentSkillVisibility replaces all skill visibility for an agent.
+// SetAgentSkillVisibility replaces the visible skill list for one agent.
 func (d *DB) SetAgentSkillVisibility(agentID int64, names []string) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1`, agentID); err != nil {
-		return err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if _, delErr := txExecBG(tx, `DELETE FROM agent_skill_visibility WHERE agent_id=$1`, agentID); delErr != nil {
+		return delErr
 	}
 	for _, name := range names {
-		if _, err := tx.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
-ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); err != nil {
-			return err
+		if _, insErr := txExecBG(tx, `INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); insErr != nil {
+			return insErr
 		}
 	}
 	return tx.Commit()
 }
 
-// ToggleSkillVisibility sets one (agent, skill_name) visibility on/off.
+// ToggleSkillVisibility enables or disables one skill for one agent.
 func (d *DB) ToggleSkillVisibility(agentID int64, skillName string, on bool) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if on {
-		_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+		_, err := d.execBG(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, skillName)
 		return err
 	}
-	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
+	_, err := d.execBG(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
 	return err
 }
 
-// DeleteSkillVisibility removes all visibility rows for a skill (called on skill delete).
+// DeleteSkillVisibility deletes all visibility rows for one skill.
 func (d *DB) DeleteSkillVisibility(skillName string) error {
-	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
 	return err
 }
 
-// ---------- Visibility (agent × mcp) ----------
-
-// AgentVisible returns the resource ids of a kind visible to an agent.
+// AgentVisible returns resource IDs of kind visible to one agent.
 func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
-	rows, err := d.Query(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	assert.That(rows != nil, "SQL rows must not be nil")
+	return scanInt64Column(rows)
 }
 
-// ResourceAgents returns the agent ids that can see a resource.
+// ResourceAgents returns agent IDs that can access one resource.
 func (d *DB) ResourceAgents(kind string, resourceID int64) ([]int64, error) {
-	rows, err := d.Query(`SELECT agent_id FROM agent_visibility WHERE resource_kind=$1 AND resource_id=$2 AND enabled`, kind, resourceID)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT agent_id FROM agent_visibility WHERE resource_kind=$1 AND resource_id=$2 AND enabled`, kind, resourceID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	assert.That(rows != nil, "SQL rows must not be nil")
+	return scanInt64Column(rows)
 }
 
-// SetAgentVisibilityKind replaces the full set of visible resources of a kind for
-// an agent (agent-side bulk write). Bidirectional with the resource-side view —
-// both read/write the same agent_visibility rows.
+// SetAgentVisibilityKind replaces visible resource IDs of kind for one agent.
 func (d *DB) SetAgentVisibilityKind(agentID int64, kind string, resourceIDs []int64) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); err != nil {
-		return err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if _, delErr := txExecBG(tx, `DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); delErr != nil {
+		return delErr
 	}
 	for _, rid := range resourceIDs {
-		if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
-ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, rid); err != nil {
-			return err
+		if _, insErr := txExecBG(tx, `INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, rid); insErr != nil {
+			return insErr
 		}
 	}
 	return tx.Commit()
 }
 
-// ToggleVisibility sets one (agent, kind, resource) visibility on/off (idempotent).
+// ToggleVisibility enables or disables one agent resource link.
 func (d *DB) ToggleVisibility(agentID int64, kind string, resourceID int64, on bool) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if on {
-		_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+		_, err := d.execBG(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID)
 		return err
 	}
-	_, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
+	_, err := d.execBG(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
 	return err
 }

@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 // Patterns copied from the built-in rules seeded in db/db.go.
@@ -84,7 +84,7 @@ func TestMatchToolInputStringRuleSeesDecodedValues(t *testing.T) {
 	}
 }
 
-// Rules written against the raw JSON form must keep working.
+// Rules written against raw JSON must stay active.
 func TestMatchToolInputStillMatchesRawJSON(t *testing.T) {
 	ic := interceptorWith(testRule("tool_input", "regex", `"command":"rm `))
 	in := toolInput(t, map[string]string{"command": "rm notes.txt"})
@@ -118,7 +118,7 @@ func TestMatchToolInputNoFalsePositives(t *testing.T) {
 	}
 }
 
-// The match key ("command") must not be matched as a value.
+// Match ignores JSON object keys such as "command".
 func TestMatchToolInputIgnoresObjectKeys(t *testing.T) {
 	ic := interceptorWith(testRule("tool_input", "regex", `^mkfs$`))
 	in := toolInput(t, map[string]string{"mkfs": "ls"})

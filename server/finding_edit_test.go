@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/report"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/report"
 )
 
 func TestReportExportsIncludeFindingRemark(t *testing.T) {
 	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
-	f := &db.DBFinding{
+	f := &db.Finding{
 		ID:        42,
 		Name:      "Admin export IDOR",
 		VulnClass: "IDOR",
@@ -29,7 +29,7 @@ func TestReportExportsIncludeFindingRemark(t *testing.T) {
 		CreatedAt: now,
 	}
 
-	combined := report.FindingsMarkdown([]*db.DBFinding{f}, now)
+	combined := report.FindingsMarkdown([]*db.Finding{f}, now)
 	if !strings.Contains(combined, "**Notes:**\n\nConfirmed with the business team; fix due by Friday") {
 		t.Fatalf("combined markdown missing remark:\n%s", combined)
 	}
@@ -37,7 +37,7 @@ func TestReportExportsIncludeFindingRemark(t *testing.T) {
 	if !strings.Contains(single, "## Notes\n\nConfirmed with the business team; fix due by Friday") {
 		t.Fatalf("single markdown missing remark:\n%s", single)
 	}
-	csvOut := string(report.FindingsCSV([]*db.DBFinding{f}))
+	csvOut := string(report.FindingsCSV([]*db.Finding{f}))
 	if !strings.Contains(csvOut, "Notes") || !strings.Contains(csvOut, "Confirmed with the business team; fix due by Friday") {
 		t.Fatalf("csv missing remark:\n%s", csvOut)
 	}

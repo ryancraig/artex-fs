@@ -5,25 +5,34 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// ensureTmpDir builds and creates a per-task or per-session private temporary
-// directory (<root>/.tmp) so local-mode tools never share the host /tmp.
+const (
+	maxSymlinkHops = 40
+	maxPathSteps   = 256
+)
+
+// ensureTmpDir creates a private temporary directory under root so local tools do not use /tmp.
 func ensureTmpDir(root string) string {
+	assert.That(root != "", "workspace root must not be empty")
 	dir := filepath.Join(root, ".tmp")
-	_ = os.MkdirAll(dir, 0o755)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		log.Printf("[agent] create temp dir %s: %v", dir, err)
+	}
+	assert.That(dir != "", "temp dir path must not be empty")
 	return dir
 }
 
-// wrapLocalFileTools confines built-in filesystem tools to hostRoot in local
-// mode so Task A cannot read Task B's files, temp artifacts, or host /tmp via
-// path traversal or symlink escapes.
+// wrapLocalFileTools restricts built-in file tools to hostRoot in local mode.
 func wrapLocalFileTools(tools []actool.CoreTool, hostRoot, defaultSubdir string) []actool.CoreTool {
+	assert.That(hostRoot != "", "host root must not be empty")
 	cleanRoot := filepath.Clean(hostRoot)
 	out := make([]actool.CoreTool, len(tools))
 	for i, t := range tools {
@@ -38,6 +47,7 @@ func wrapLocalFileTools(tools []actool.CoreTool, hostRoot, defaultSubdir string)
 			out[i] = t
 		}
 	}
+	assert.That(len(out) == len(tools), "wrapped tool count must match input")
 	return out
 }
 
@@ -47,7 +57,14 @@ type confinedFileTool struct {
 	defaultSubdir string
 }
 
+type pathRewrite struct {
+	canon string
+	val   string
+}
+
 func (c *confinedFileTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	assert.That(c != nil && c.CoreTool != nil, "confined file tool must wrap a tool")
+	assert.That(ctx != nil, "tool call context must not be nil")
 	rewritten, err := c.checkAndRewriteInput(in)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
@@ -56,6 +73,7 @@ func (c *confinedFileTool) Call(ctx context.Context, in json.RawMessage, tc *act
 }
 
 func (c *confinedFileTool) checkAndRewriteInput(in json.RawMessage) (json.RawMessage, error) {
+	assert.That(c != nil, "confined file tool must not be nil")
 	if len(bytes.TrimSpace(in)) == 0 {
 		return in, nil
 	}
@@ -63,19 +81,31 @@ func (c *confinedFileTool) checkAndRewriteInput(in json.RawMessage) (json.RawMes
 	if err := json.Unmarshal(in, &m); err != nil {
 		return nil, fmt.Errorf("invalid tool arguments: %w", err)
 	}
+	rewrites, err := c.collectPathRewrites(m)
+	if err != nil || len(rewrites) == 0 {
+		return in, err
+	}
+	for origKey, rw := range rewrites {
+		if origKey != rw.canon {
+			delete(m, origKey)
+		}
+		m[rw.canon] = rw.val
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("encode tool arguments: %w", err)
+	}
+	assert.That(len(out) > 0, "rewritten tool arguments must not be empty")
+	return out, nil
+}
+
+func (c *confinedFileTool) collectPathRewrites(m map[string]any) (map[string]pathRewrite, error) {
+	assert.That(c != nil && m != nil, "confined tool and argument map required")
 	seenCanon := map[string]bool{}
-	rewrites := map[string]struct {
-		canon string
-		val   string
-	}{}
+	rewrites := map[string]pathRewrite{}
 	for k, raw := range m {
-		var canon string
-		switch {
-		case strings.EqualFold(k, "file_path"):
-			canon = "file_path"
-		case strings.EqualFold(k, "path"):
-			canon = "path"
-		default:
+		canon := canonicalPathParam(k)
+		if canon == "" {
 			continue
 		}
 		if seenCanon[canon] {
@@ -96,30 +126,26 @@ func (c *confinedFileTool) checkAndRewriteInput(in json.RawMessage) (json.RawMes
 		if !allowed {
 			return nil, fmt.Errorf("path %q is outside task workspace (%s)", strVal, c.hostRoot)
 		}
-		rewrites[k] = struct {
-			canon string
-			val   string
-		}{canon: canon, val: resolved}
+		rewrites[k] = pathRewrite{canon: canon, val: resolved}
 	}
-	if len(rewrites) == 0 {
-		return in, nil
-	}
-	for origKey, rw := range rewrites {
-		if origKey != rw.canon {
-			delete(m, origKey)
-		}
-		m[rw.canon] = rw.val
-	}
-	out, err := json.Marshal(m)
-	if err != nil {
-		return nil, fmt.Errorf("encode tool arguments: %w", err)
-	}
-	return out, nil
+	assert.That(len(rewrites) <= len(seenCanon), "rewrite count cannot exceed path params")
+	return rewrites, nil
 }
 
-// resolveConfinedPath resolves rawPath relative to hostRoot/defaultSubdir (if
-// relative) or directly (if absolute), follows symlinks along the deepest
-// existing ancestor, and verifies the resulting path stays within hostRoot.
+func canonicalPathParam(k string) string {
+	switch {
+	case strings.EqualFold(k, "file_path"):
+		return "file_path"
+	case strings.EqualFold(k, "path"):
+		return "path"
+	default:
+		assert.That(!strings.EqualFold(k, "path") && !strings.EqualFold(k, "file_path"), "path param must match cases above")
+		return ""
+	}
+}
+
+// resolveConfinedPath resolves rawPath relative to hostRoot and checks that the
+// resolved target stays inside hostRoot after symlink checks.
 func resolveConfinedPath(hostRoot, defaultSubdir, rawPath string) (string, bool) {
 	absRoot, err := filepath.Abs(hostRoot)
 	if err != nil {
@@ -153,49 +179,38 @@ func resolveConfinedPath(hostRoot, defaultSubdir, rawPath string) (string, bool)
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", false
 	}
+	assert.That(realCand != "", "allowed confined path must not be empty")
+	assert.That(!strings.HasPrefix(rel, ".."), "allowed relative path must stay inside root")
 	return realCand, true
 }
 
-const maxSymlinkHops = 40
-
-// evalPathWithTail resolves symlinks on the deepest existing ancestor of p and
-// re-attaches any non-existent trailing path components. Dangling symlinks are
-// inspected with os.Lstat and followed explicitly so a symlink pointing to a
-// non-existent target outside the workspace cannot bypass confinement on Write.
+// evalPathWithTail expands symlinks on the deepest ancestor of p that exists on
+// disk and appends absent end path segments.
 func evalPathWithTail(p string) (string, error) {
+	assert.That(p != "", "path to evaluate must not be empty")
 	cur := filepath.Clean(p)
 	var tail []string
 	hops := 0
-	for {
+	for step := 0; step < maxPathSteps; step++ {
 		resolved, err := filepath.EvalSymlinks(cur)
 		if err == nil {
 			for i := len(tail) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, tail[i])
 			}
-			return filepath.Clean(resolved), nil
+			out := filepath.Clean(resolved)
+			assert.That(out != "", "resolved path must not be empty")
+			return out, nil
 		}
 		if !os.IsNotExist(err) {
 			return "", err
 		}
-		// EvalSymlinks returns ENOENT for both non-existent entries and dangling
-		// symlinks. Inspect with Lstat to catch and resolve dangling symlinks.
-		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			hops++
-			if hops > maxSymlinkHops {
-				return "", fmt.Errorf("too many symlink hops resolving %q", p)
-			}
-			target, rerr := os.Readlink(cur)
-			if rerr != nil {
-				return "", rerr
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			for i := len(tail) - 1; i >= 0; i-- {
-				target = filepath.Join(target, tail[i])
-			}
+		nextCur, followed, hopErr := followDanglingSymlink(cur, tail, &hops, p)
+		if hopErr != nil {
+			return "", hopErr
+		}
+		if followed {
 			tail = nil
-			cur = filepath.Clean(target)
+			cur = nextCur
 			continue
 		}
 		parent := filepath.Dir(cur)
@@ -205,4 +220,34 @@ func evalPathWithTail(p string) (string, error) {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
+	return "", fmt.Errorf("path resolution exceeded %d steps for %q", maxPathSteps, p)
+}
+
+func isSymlinkPath(p string) bool {
+	info, err := os.Lstat(p)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+func followDanglingSymlink(cur string, tail []string, hops *int, orig string) (next string, followed bool, err error) {
+	assert.That(hops != nil, "symlink hop counter must not be nil")
+	if !isSymlinkPath(cur) {
+		return cur, false, nil
+	}
+	*hops++
+	if *hops > maxSymlinkHops {
+		return "", false, fmt.Errorf("too many symlink hops resolving %q", orig)
+	}
+	target, rerr := os.Readlink(cur)
+	if rerr != nil {
+		return "", false, rerr
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(cur), target)
+	}
+	for i := len(tail) - 1; i >= 0; i-- {
+		target = filepath.Join(target, tail[i])
+	}
+	clean := filepath.Clean(target)
+	assert.That(*hops <= maxSymlinkHops, "symlink hops must stay bounded")
+	return clean, true, nil
 }

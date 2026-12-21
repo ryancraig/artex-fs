@@ -1,40 +1,31 @@
 package agent
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
 
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
-	t.Cleanup(func() { PromptOverride = nil })
-
-	// no override → built-in default
-	PromptOverride = nil
-	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "g"}); got != "DEFAULT" {
-		t.Fatalf("no override should give default, got %q", got)
+	baseCtx := context.Background()
+	if got := renderSystem(baseCtx, "planner", "DEFAULT", PlannerVars{Goal: "g"}); !strings.HasPrefix(got, "DEFAULT") || !strings.Contains(got, "UNTRUSTED_OUTPUT") {
+		t.Fatalf("no override should give default plus untrusted boundary, got %q", got)
 	}
 
-	// override → rendered with vars
-	PromptOverride = func(k string) (string, bool) {
-		if k == "planner" {
-			return "goal:{{.Goal}} scope:{{.Scope}}", true
-		}
-		return "", false
-	}
-	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "take X", Scope: "*.x.com"}); got != "goal:take X scope:*.x.com" {
+	ctx := WithRuntimeHooks(baseCtx, &testRuntimeHooks{
+		prompts: map[string]string{"planner": "goal:{{.Goal}} scope:{{.Scope}}"},
+	})
+	if got := renderSystem(ctx, "planner", "DEFAULT", PlannerVars{Goal: "take X", Scope: "*.x.com"}); !strings.HasPrefix(got, "goal:take X scope:*.x.com") || !strings.Contains(got, "UNTRUSTED_OUTPUT") {
 		t.Fatalf("override render: %q", got)
 	}
 
-	// override referencing a non-catalog var → execution error → fallback to default
-	PromptOverride = func(k string) (string, bool) { return "{{.NotInCatalog}}", true }
-	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "x"}); got != "DEFAULT" {
+	badCtx := WithRuntimeHooks(baseCtx, &testRuntimeHooks{defaultPrompt: "{{.NotInCatalog}}"})
+	if got := renderSystem(badCtx, "planner", "DEFAULT", PlannerVars{Goal: "x"}); !strings.HasPrefix(got, "DEFAULT") || !strings.Contains(got, "UNTRUSTED_OUTPUT") {
 		t.Fatalf("bad var should fall back to default, got %q", got)
 	}
 
-	// full plannerSystem path: DB body [A] is honored, then the code-owned tail
-	// [C] (intermediate artifact output rules) is ALWAYS appended — editing the body can't drop it.
-	PromptOverride = func(k string) (string, bool) { return "PLANNER {{.Goal}}", true }
-	got := plannerSystem("take X", "/data", "/data")
+	planCtx := WithRuntimeHooks(baseCtx, &testRuntimeHooks{defaultPrompt: "PLANNER {{.Goal}}"})
+	got := plannerSystem(planCtx, "take X", "/data", "/data")
 	if !strings.HasPrefix(got, "PLANNER take X") {
 		t.Fatalf("plannerSystem body not honored: %q", got)
 	}
@@ -42,15 +33,10 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		t.Fatalf("plannerSystem missing code-owned artifact tail: %q", got)
 	}
 
-	// worker dual-text via {{if .ProxyAddr}} in a user template, plus the code tail:
-	// [B] trafficTool present only when RECORDING (caCert set — the MITM is on, so
-	// the traffic_* tools exist), [C] artifact spec always present. The trafficTool
-	// block is gated on the CA (arg 2), NOT on ProxyAddr — a global egress proxy
-	// with capture off routes traffic but records nothing.
-	PromptOverride = func(k string) (string, bool) {
-		return "{{if .ProxyAddr}}via proxy {{.ProxyAddr}}{{else}}manual{{end}}", true
-	}
-	recording := workerSystem("127.0.0.1:8080", "/ca.pem", "/data") + workerArtifactSpec("/data")
+	workerCtx := WithRuntimeHooks(baseCtx, &testRuntimeHooks{
+		defaultPrompt: "{{if .ProxyAddr}}via proxy {{.ProxyAddr}}{{else}}manual{{end}}",
+	})
+	recording := workerSystem(workerCtx, "127.0.0.1:8080", "/ca.pem", "/data") + workerArtifactSpec("/data")
 	if !strings.HasPrefix(recording, "via proxy 127.0.0.1:8080") {
 		t.Fatalf("worker proxy branch body: %q", recording)
 	}
@@ -63,16 +49,14 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	if !strings.Contains(recording, "Intermediate artifact output rules") {
 		t.Fatalf("worker missing artifact tail: %q", recording)
 	}
-	// Egress proxy set but capture OFF (no CA): the ProxyAddr template branch still
-	// renders, but the trafficTool block must NOT — those tools are not registered.
-	egressOnly := workerSystem("127.0.0.1:8080", "", "/data")
+	egressOnly := workerSystem(workerCtx, "127.0.0.1:8080", "", "/data")
 	if !strings.HasPrefix(egressOnly, "via proxy 127.0.0.1:8080") {
 		t.Fatalf("worker egress-only branch body: %q", egressOnly)
 	}
 	if strings.Contains(egressOnly, "traffic_search") {
 		t.Fatalf("worker without recording must NOT inject trafficTool: %q", egressOnly)
 	}
-	noProxy := workerSystem("", "", "/data")
+	noProxy := workerSystem(workerCtx, "", "", "/data")
 	if !strings.HasPrefix(noProxy, "manual") {
 		t.Fatalf("worker no-proxy branch body: %q", noProxy)
 	}

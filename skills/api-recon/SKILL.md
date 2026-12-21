@@ -427,4 +427,4 @@ For more fields and grep recipes see [reference.md](reference.md).
 
 ### Runtime dependency setup
 
-Copy `ensure-runtime.sh`, `package.json`, `package-lock.json`, and `.npmrc` with the runtime scripts. In the built image, `ensure-runtime.sh` verifies the absolute `ARTEX_PUPPETEER_PATH` and fails if it is unavailable; it does not fall back to a network install. Outside the image, the helper explicitly installs from the copied official lockfile with lifecycle scripts disabled.
+Copy `ensure-runtime.sh`, `package.json`, `package-lock.json`, and `.npmrc` with the runtime scripts. In the built image, `ensure-runtime.sh` verifies the absolute `LANTERN_PUPPETEER_PATH` and fails if it is unavailable; it does not fall back to a network install. Outside the image, the helper explicitly installs from the copied official lockfile with lifecycle scripts disabled.

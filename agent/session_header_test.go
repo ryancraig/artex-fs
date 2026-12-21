@@ -22,8 +22,12 @@ func (f *fakeRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func newReq(ctx context.Context) *http.Request {
-	req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.example.com/v1/messages", strings.NewReader("{}"))
+func newSessionHeaderReq(ctx context.Context, t *testing.T) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.example.com/v1/messages", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
 	return req
 }
 
@@ -31,9 +35,11 @@ func TestSessionHeaderInjectedFromContext(t *testing.T) {
 	base := &fakeRT{}
 	rt := quotaAwareTransport{base: base, sessionHeaderKey: "x-session-id"}
 	ctx := transcript.WithSessionID(context.Background(), "conv-42")
-	if _, err := rt.RoundTrip(newReq(ctx)); err != nil {
+	resp, err := rt.RoundTrip(newSessionHeaderReq(ctx, t))
+	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
+	closeRespBody(t, resp)
 	if got := base.seen.Header.Get("x-session-id"); got != "conv-42" {
 		t.Fatalf("x-session-id = %q, want conv-42", got)
 	}
@@ -41,13 +47,14 @@ func TestSessionHeaderInjectedFromContext(t *testing.T) {
 
 func TestSessionHeaderSkippedWhenKeyEmpty(t *testing.T) {
 	base := &fakeRT{}
-	rt := quotaAwareTransport{base: base} // no key configured
+	rt := quotaAwareTransport{base: base}
 	ctx := transcript.WithSessionID(context.Background(), "conv-42")
-	if _, err := rt.RoundTrip(newReq(ctx)); err != nil {
+	resp, err := rt.RoundTrip(newSessionHeaderReq(ctx, t))
+	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
-	// The header name is whatever the user would have set; with no key, nothing
-	// session-related is added. Assert the common key stays absent.
+	closeRespBody(t, resp)
+	// When no key exists, the transport adds no session header.
 	if got := base.seen.Header.Get("x-session-id"); got != "" {
 		t.Fatalf("unexpected session header %q with empty key", got)
 	}
@@ -56,10 +63,12 @@ func TestSessionHeaderSkippedWhenKeyEmpty(t *testing.T) {
 func TestSessionHeaderSkippedWhenNoSessionID(t *testing.T) {
 	base := &fakeRT{}
 	rt := quotaAwareTransport{base: base, sessionHeaderKey: "x-session-id"}
-	// Context carries no session id (transcript persistence off).
-	if _, err := rt.RoundTrip(newReq(context.Background())); err != nil {
+	// Context carries no session ID when transcript save is off.
+	resp, err := rt.RoundTrip(newSessionHeaderReq(context.Background(), t))
+	if err != nil {
 		t.Fatalf("RoundTrip: %v", err)
 	}
+	closeRespBody(t, resp)
 	if got := base.seen.Header.Get("x-session-id"); got != "" {
 		t.Fatalf("x-session-id = %q, want empty when no session id on context", got)
 	}

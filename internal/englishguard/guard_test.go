@@ -11,10 +11,10 @@ import (
 func writeFile(t *testing.T, root, rel, text string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -69,7 +69,7 @@ func TestCheckSkipsTestsGeneratedAndVendoredFiles(t *testing.T) {
 
 func TestLoadAllowlistIgnoresCommentsAndBlankLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "allowlist.txt")
-	if err := os.WriteFile(path, []byte("\n# comment\nserver/a.go  # reason\n  \nserver/b.ts\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("\n# comment\nserver/a.go  # reason\n  \nserver/b.ts\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -115,9 +115,8 @@ func TestFindRepoRoot(t *testing.T) {
 	}
 }
 
-// TestRepositorySourceIsEnglish is the guard that runs with the normal Go test
-// suite (including CI's isolated per-test runner). It fails when someone adds a
-// Chinese string to a shipped source file that is not on the functional allowlist.
+// TestRepositorySourceIsEnglish runs with the normal Go test suite and fails
+// when a shipped source file outside the allowlist contains CJK text.
 func TestRepositorySourceIsEnglish(t *testing.T) {
 	root, err := FindRepoRoot(".")
 	if err != nil {

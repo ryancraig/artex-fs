@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 // companyScopeInputs accepts both the new [{kind,value}] contract and the
@@ -120,7 +120,7 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
+	res, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNameConflict) {
 			writeErr(w, http.StatusConflict, "company name already exists")
@@ -135,14 +135,14 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{
-		"id":            id,
+		"id":            res.ID,
 		"created":       true,
-		"scope_added":   added,
-		"scope_skipped": skipped,
-		"scope_invalid": invalid,
+		"scope_added":   res.Added,
+		"scope_skipped": res.Skipped,
+		"scope_invalid": res.Invalid,
 	}
-	if len(scopeErrs) > 0 {
-		out["scope_errors"] = scopeErrs
+	if len(res.ValidationErrors) > 0 {
+		out["scope_errors"] = res.ValidationErrors
 	}
 	writeJSON(w, 201, out)
 }

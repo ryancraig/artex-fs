@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/traffic"
 )
 
 func TestTrafficHARHandlersImportAndExport(t *testing.T) {

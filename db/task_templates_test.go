@@ -14,7 +14,7 @@ func TestTaskTemplateCRUDAndNormalizedUniqueness(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	suffix := time.Now().UnixNano()
 	name := fmt.Sprintf("Template %d", suffix)
@@ -26,12 +26,12 @@ func TestTaskTemplateCRUDAndNormalizedUniqueness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.DeleteTaskTemplate(created.ID) })
+	t.Cleanup(func() { cleanupDeleteTaskTemplate(d, created.ID) })
 	if created.Name != name || created.Description != "initial description" || created.Goal != "initial goal" {
 		t.Fatalf("template was not normalized: %+v", created)
 	}
 
-	if _, err := d.CreateTaskTemplate(TaskTemplateInput{
+	if _, err = d.CreateTaskTemplate(TaskTemplateInput{
 		Name: strings.ToUpper(name), Description: "duplicate", Goal: "duplicate",
 	}); !errors.Is(err, ErrTaskTemplateNameConflict) {
 		t.Fatalf("duplicate create error = %v, want %v", err, ErrTaskTemplateNameConflict)
@@ -67,7 +67,7 @@ func TestTaskTemplateCRUDAndNormalizedUniqueness(t *testing.T) {
 		t.Fatalf("unexpected updated template: %+v", updated)
 	}
 
-	if _, err := d.CreateTaskTemplate(TaskTemplateInput{Name: "", Description: "x", Goal: "y"}); !errors.Is(err, ErrTaskTemplateInvalid) {
+	if _, err = d.CreateTaskTemplate(TaskTemplateInput{Name: "", Description: "x", Goal: "y"}); !errors.Is(err, ErrTaskTemplateInvalid) {
 		t.Fatalf("empty name error = %v, want %v", err, ErrTaskTemplateInvalid)
 	}
 	deleted, err := d.DeleteTaskTemplate(created.ID)
@@ -85,7 +85,7 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	created, err := d.CreateTaskTemplate(TaskTemplateInput{
 		Name:        fmt.Sprintf("Concurrent template %d", time.Now().UnixNano()),
@@ -95,7 +95,7 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.DeleteTaskTemplate(created.ID) })
+	t.Cleanup(func() { cleanupDeleteTaskTemplate(d, created.ID) })
 
 	description := "description from concurrent patch"
 	goal := "goal from concurrent patch"
@@ -108,8 +108,8 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, err := d.PatchTaskTemplate(created.ID, patch)
-			errs <- err
+			_, patchErr := d.PatchTaskTemplate(created.ID, patch)
+			errs <- patchErr
 		}()
 	}
 	close(start)

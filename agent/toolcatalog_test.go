@@ -8,8 +8,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// TestBuiltinToolSeeds ensures the catalog builds from a nil-store ToolSet without
-// panicking, has stable keys, unions agent bindings, and carries real descriptions.
+// TestBuiltinToolSeeds verifies catalog build safety, stable keys, and agent bindings.
 func TestBuiltinToolSeeds(t *testing.T) {
 	seeds := BuiltinToolSeeds()
 	if len(seeds) == 0 {
@@ -22,7 +21,7 @@ func TestBuiltinToolSeeds(t *testing.T) {
 		}
 		byKey[s.Key] = s
 	}
-	// record_fact is bound to worker (also mainagent, which can log confirmed facts).
+	// Worker and mainagent both bind record_fact.
 	rf, ok := byKey["record_fact"]
 	hasWorker := false
 	for _, a := range rf.Agents {
@@ -33,27 +32,27 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if !ok || !hasWorker {
 		t.Errorf("record_fact agents = %v, want to include worker", rf.Agents)
 	}
-	// add_task_scope is bound to the planner (deliberate scope widening).
-	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
+	// Planner binds add_task_scope for explicit scope growth.
+	if ts, exists := byKey["add_task_scope"]; !exists || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
-	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT
-	// seeded — every agent owns them; they flow through ToolResolve untouched.
+	// BuiltinToolSeeds omits SDK generic tools so they pass through ToolResolve unchanged.
 	for _, k := range []string{"Bash", "Read", "Write", "Edit", "Grep", "sleep"} {
-		if _, ok := byKey[k]; ok {
+		if _, exists := byKey[k]; exists {
 			t.Errorf("SDK tool %q should not be seeded", k)
 		}
 	}
 }
 
-// TestDecorateToolInjectsDefaults verifies a schema "default" fills a missing param
-// before the underlying handler runs, and an explicitly-provided value is kept.
+// TestDecorateToolInjectsDefaults verifies default parameter fill and explicit overrides.
 func TestDecorateToolInjectsDefaults(t *testing.T) {
 	var seen map[string]any
 	base := actool.Build(actool.Spec{
 		Name: "probe", Description: "orig",
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			_ = json.Unmarshal(in, &seen)
+			if err := json.Unmarshal(in, &seen); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			return actool.Text("ok"), nil
 		},
 	})
@@ -66,7 +65,6 @@ func TestDecorateToolInjectsDefaults(t *testing.T) {
 		t.Errorf("description = %q", dec.Description())
 	}
 
-	// limit omitted → default 3 injected; q kept.
 	if _, err := dec.Call(context.Background(), json.RawMessage(`{"q":"x"}`), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -74,11 +72,10 @@ func TestDecorateToolInjectsDefaults(t *testing.T) {
 		t.Errorf("injected = %v, want limit=3 q=x", seen)
 	}
 
-	// limit provided → default does NOT override.
 	if _, err := dec.Call(context.Background(), json.RawMessage(`{"limit":9}`), nil); err != nil {
 		t.Fatal(err)
 	}
 	if seen["limit"] != float64(9) {
-		t.Errorf("limit = %v, want 9 (no override)", seen["limit"])
+		t.Errorf("explicit value overridden: %v", seen)
 	}
 }

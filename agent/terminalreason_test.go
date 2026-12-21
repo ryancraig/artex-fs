@@ -20,7 +20,7 @@ func TestReasonHintCoversEveryTerminalReason(t *testing.T) {
 		harness.ReasonMaxTurns, harness.ReasonTimeout,
 	}
 	for _, reason := range all {
-		if strings.TrimSpace(reasonHint[reason]) == "" {
+		if strings.TrimSpace(terminalReasonHint(reason)) == "" {
 			t.Errorf("terminal reason %q has no explanation", reason)
 		}
 	}
@@ -138,7 +138,7 @@ func TestTerminalTextNonAbortReasons(t *testing.T) {
 }
 
 func TestAbortCausesAreWellFormed(t *testing.T) {
-	all := []*AbortCause{
+	all := []AbortCode{
 		AbortPausedByUser, AbortPausedByProxy, AbortPausedByOrchestrator, AbortTaskDeleted, AbortPausedOnReload,
 		AbortGoalMet, AbortSettleDrainTimeout, AbortNoResultStop, AbortKilledByPlanner, AbortWorkPausedByUser,
 		AbortWorkCancelledByUser, AbortWorkFinished, AbortPausedRaceGuard,
@@ -146,7 +146,8 @@ func TestAbortCausesAreWellFormed(t *testing.T) {
 		AbortShutdown, AbortRunHardTimeout,
 	}
 	seen := map[string]bool{}
-	for _, abort := range all {
+	for _, code := range all {
+		abort := code.Cause()
 		switch {
 		case abort.Code == "" || seen[abort.Code]:
 			t.Errorf("missing or duplicate code: %q", abort.Code)

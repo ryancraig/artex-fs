@@ -10,102 +10,124 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-type schemaExecFunc func(context.Context, string, ...any) (sql.Result, error)
+type deadlockExecer struct {
+	failCount int
+	attempts  int
+}
 
-func (f schemaExecFunc) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return f(ctx, query, args...)
+func (e *deadlockExecer) ExecContext(context.Context, string, ...any) (sql.Result, error) {
+	e.attempts++
+	if e.attempts <= e.failCount {
+		return nil, &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
+	}
+	return nil, nil
+}
+
+type fixedErrorExecer struct {
+	err      error
+	attempts int
+}
+
+func (e *fixedErrorExecer) ExecContext(context.Context, string, ...any) (sql.Result, error) {
+	e.attempts++
+	return nil, e.err
+}
+
+type recordingSleeper struct {
+	t      *testing.T
+	fail   bool
+	delays []time.Duration
+}
+
+func (s *recordingSleeper) Sleep(delay time.Duration) {
+	if s.fail {
+		s.t.Fatal("non-deadlock error must not be retried")
+	}
+	s.delays = append(s.delays, delay)
 }
 
 func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
-	deadlockAttempts := 0
-	delays := []time.Duration{}
-	err := applySchemaWithRetry(t.Context(), schemaExecFunc(func(context.Context, string, ...any) (sql.Result, error) {
-		deadlockAttempts++
-		if deadlockAttempts < 3 {
-			return nil, &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
-		}
-		return nil, nil
-	}), func(delay time.Duration) {
-		delays = append(delays, delay)
-	})
+	execer := &deadlockExecer{failCount: 2}
+	sleeper := &recordingSleeper{t: t}
+	err := applySchemaWithRetry(t.Context(), execer, sleeper)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if deadlockAttempts != 3 {
-		t.Fatalf("schema attempts=%d, want 3", deadlockAttempts)
+	if execer.attempts != 3 {
+		t.Fatalf("schema attempts=%d, want 3", execer.attempts)
 	}
-	if len(delays) != 2 || delays[0] != schemaDeadlockRetryDelays[0] || delays[1] != schemaDeadlockRetryDelays[1] {
-		t.Fatalf("schema retry delays=%v", delays)
+	wantDelays := schemaDeadlockRetryDelays()
+	if len(sleeper.delays) != 2 || sleeper.delays[0] != wantDelays[0] || sleeper.delays[1] != wantDelays[1] {
+		t.Fatalf("schema retry delays=%v", sleeper.delays)
 	}
 
 	nonRetryable := errors.New("permission denied")
-	nonRetryableAttempts := 0
-	err = applySchemaWithRetry(t.Context(), schemaExecFunc(func(context.Context, string, ...any) (sql.Result, error) {
-		nonRetryableAttempts++
-		return nil, nonRetryable
-	}), func(time.Duration) {
-		t.Fatal("non-deadlock error must not be retried")
-	})
-	if !errors.Is(err, nonRetryable) || nonRetryableAttempts != 1 {
-		t.Fatalf("non-retryable result: attempts=%d err=%v", nonRetryableAttempts, err)
+	errExecer := &fixedErrorExecer{err: nonRetryable}
+	err = applySchemaWithRetry(t.Context(), errExecer, &recordingSleeper{t: t, fail: true})
+	if !errors.Is(err, nonRetryable) || errExecer.attempts != 1 {
+		t.Fatalf("non-retryable result: attempts=%d err=%v", errExecer.attempts, err)
 	}
 }
 
-// testDSN returns the configured DSN, skipping the test when neither the env var
-// nor a config file supplies one (DSN no longer has a built-in default).
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := DSN()
 	if err != nil {
-		t.Skipf("no database config (%v) — skipping", err)
+		t.Skipf("no database config (%v)", err)
 	}
 	return dsn
 }
 
-// TestOpenSeed opens the live dev PG, applies schema, seeds, and verifies the
-// builtin agents + their variable catalog exist. Skips if PG is unreachable.
+// TestOpenSeed opens PostgreSQL, applies the schema, and verifies seeded agents.
 func TestOpenSeed(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer func() {
+		if closeErr := d.Close(); closeErr != nil {
+			t.Errorf("close db: %v", closeErr)
+		}
+	}()
 
-	wantAgents := len(builtinAgents)
+	defs := builtinAgentDefs()
+	wantAgents := len(defs)
 	var agents int
-	if err := d.QueryRow(`SELECT count(*) FROM agents WHERE builtin`).Scan(&agents); err != nil {
-		t.Fatal(err)
+	if scanErr := d.QueryRowContext(t.Context(), `SELECT count(*) FROM agents WHERE builtin`).Scan(&agents); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if agents != wantAgents {
 		t.Fatalf("want %d builtin agents, got %d", wantAgents, agents)
 	}
 
-	// planner should have at least its seeded catalog vars
 	wantPlannerVars := 0
-	for _, a := range builtinAgents {
+	for _, a := range defs {
 		if a.key == "planner" {
 			wantPlannerVars = len(a.vars)
 			break
 		}
 	}
 	var plannerVars int
-	if err := d.QueryRow(`
+	if scanErr := d.QueryRowContext(t.Context(), `
 SELECT count(*) FROM agent_prompt_vars v
 JOIN agents a ON a.id = v.agent_id
-WHERE a.key = 'planner'`).Scan(&plannerVars); err != nil {
-		t.Fatal(err)
+WHERE a.key = 'planner'`).Scan(&plannerVars); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if plannerVars < wantPlannerVars {
 		t.Fatalf("want at least %d planner vars, got %d", wantPlannerVars, plannerVars)
 	}
 
-	// re-open must be idempotent (no duplicate agents)
 	d2, err := Open(testDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d2.Close()
-	if err := d2.QueryRow(`SELECT count(*) FROM agents WHERE builtin`).Scan(&agents); err != nil {
+	defer func() {
+		if closeErr := d2.Close(); closeErr != nil {
+			t.Errorf("close db2: %v", closeErr)
+		}
+	}()
+	if err := d2.QueryRowContext(t.Context(), `SELECT count(*) FROM agents WHERE builtin`).Scan(&agents); err != nil {
 		t.Fatal(err)
 	}
 	if agents != wantAgents {

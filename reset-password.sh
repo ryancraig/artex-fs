@@ -9,7 +9,7 @@
 #
 # Deployments:
 #   local  (default) — psql on the host. Priority: command-line args >
-#                      --dsn/$ARTEX_PG_DSN > config.json database.*
+#                      --dsn/$LANTERN_PG_DSN > config.json database.*
 #   docker         — psql inside the postgres container via `docker compose
 #                    exec` (or `docker exec`); 5432 is not exposed on the host.
 #
@@ -112,7 +112,7 @@ apply_config_fields() {
 
 # ---- Auto-detect mode ------------------------------------------------------
 if [[ -z "$MODE" ]]; then
-  if [[ -n "$DSN$HOST$USER$DBNAME" || -n "${ARTEX_PG_DSN:-}" || -f "${CONFIG:-config.json}" ]]; then
+  if [[ -n "$DSN$HOST$USER$DBNAME" || -n "${LANTERN_PG_DSN:-}" || -f "${CONFIG:-config.json}" ]]; then
     MODE="local"
   elif command -v docker >/dev/null 2>&1 && [[ -f docker-compose.yml ]]; then
     MODE="docker"
@@ -132,13 +132,13 @@ fi
 [[ -n "$NEWPASS" ]] || die "password cannot be empty"
 
 # Pass the password to psql via an environment variable (\getenv reads it; it never enters argv/ps)
-export ARTEX_RESET_NEWPASS="$NEWPASS"
+export LANTERN_RESET_NEWPASS="$NEWPASS"
 
 # Generate bcrypt in-database and upsert; the password is auto-escaped with :'newpw'. CREATE EXTENSION is idempotent;
 # if the database role lacks extension-creation privileges this fails here (see the failure branch of run below).
 SQL=$(cat <<SQL
 \\set ON_ERROR_STOP on
-\\getenv newpw ARTEX_RESET_NEWPASS
+\\getenv newpw LANTERN_RESET_NEWPASS
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 INSERT INTO settings(key, value)
 VALUES ('$PASS_KEY', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)))
@@ -148,9 +148,9 @@ SQL
 
 # ---- Execute ---------------------------------------------------------------
 if [[ "$MODE" == "local" ]]; then
-  # Connection priority: command line > --dsn/$ARTEX_PG_DSN > config.json
+  # Connection priority: command line > --dsn/$LANTERN_PG_DSN > config.json
   if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
-    [[ -n "${ARTEX_PG_DSN:-}" ]] && DSN="$ARTEX_PG_DSN"
+    [[ -n "${LANTERN_PG_DSN:-}" ]] && DSN="$LANTERN_PG_DSN"
   fi
   if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
     cfg="${CONFIG:-config.json}"
@@ -219,10 +219,10 @@ else
   # -e passes only the name, not the value → inherited from the current environment, so the password never appears in the docker command argv.
   declare -a EXEC_CMD
   if [[ "$EXEC_KIND" == "compose" ]]; then
-    EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker compose exec -T -e LANTERN_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   else
-    EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker exec -i -e LANTERN_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   fi
 
@@ -231,5 +231,5 @@ else
   fi
 fi
 
-unset ARTEX_RESET_NEWPASS
+unset LANTERN_RESET_NEWPASS
 echo "✓ ARTEX administrator password reset. Log in with username ARTEX and the new password (no service restart required)."

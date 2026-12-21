@@ -18,7 +18,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--output', default='artifacts/go-tests')
 parser.add_argument('--package', action='append', dest='packages')
 args = parser.parse_args()
-admin = os.environ['ARTEX_TEST_ADMIN_DSN']
+admin = os.environ['LANTERN_TEST_ADMIN_DSN']
 output = Path(args.output).resolve()
 output.mkdir(parents=True, exist_ok=True)
 root = Path(__file__).resolve().parents[1]
@@ -45,14 +45,14 @@ with tempfile.TemporaryDirectory(prefix='artex-test-binaries-') as temporary:
         binary = Path(temporary) / f'package-{index}.test'
         subprocess.run(['go', 'test', '-c', '-o', str(binary), import_path], cwd=root, check=True)
         discovery_env = dict(os.environ)
-        discovery_env.pop('ARTEX_PG_DSN', None)
+        discovery_env.pop('LANTERN_PG_DSN', None)
         listing = subprocess.check_output([str(binary), '-test.list', '^Test'], cwd=directory,
                                           env=discovery_env, text=True)
         tests = [name for name in listing.splitlines() if re.fullmatch(r'Test\w+', name)]
         for name in tests:
             database = 'artex_test_' + uuid.uuid4().hex
             database_sql(f'CREATE DATABASE "{database}"')
-            env = dict(os.environ, ARTEX_PG_DSN=test_dsn(database), NORMA_RIPGREP_NO_INSTALL='1')
+            env = dict(os.environ, LANTERN_PG_DSN=test_dsn(database), NORMA_RIPGREP_NO_INSTALL='1')
             key = import_path.rsplit('/', 1)[-1] + '-' + name
             label = import_path + '/' + name
             try:

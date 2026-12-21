@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/internal/toolguard"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/mcp"
 	"github.com/Autumn-27/norma/permission"

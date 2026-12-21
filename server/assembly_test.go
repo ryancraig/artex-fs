@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -48,8 +48,8 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wireAgentAugment(pg, skillDir, "", nil)
-	t.Cleanup(func() { agent.ToolAugment = nil })
+	hooks := newServerRuntimeHooks(pg, skillDir, "", nil, nil, nil)
+	ctx := agent.WithRuntimeHooks(context.Background(), hooks)
 
 	ag, _ := pg.GetAgentByKey("planner")
 	if ag == nil {
@@ -65,8 +65,8 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
 
 	// before: skill not visible → no Skill meta-tool
-	extra, _, cleanup := agent.ToolAugment(context.Background(), "planner")
-	cleanup()
+	extra, _, cleanup := hooks.AugmentTools(ctx, "planner")
+	cleanup.Cleanup()
 	if hasSkillTool(extra) {
 		t.Fatalf("expected no Skill meta-tool before the skill is made visible")
 	}
@@ -78,15 +78,15 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
 
 	// after: the Skill meta-tool is packed in
-	extra, _, cleanup = agent.ToolAugment(context.Background(), "planner")
-	defer cleanup()
+	extra, _, cleanup = hooks.AugmentTools(ctx, "planner")
+	defer cleanup.Cleanup()
 	if !hasSkillTool(extra) {
 		t.Fatalf("expected the Skill meta-tool after making the skill visible")
 	}
 
 	// AugmentTools appends extra to base without filtering base
-	combined, _, c2 := agent.AugmentTools(context.Background(), "planner", nil)
-	defer c2()
+	combined, _, c2 := agent.AugmentTools(ctx, "planner", nil)
+	defer c2.Cleanup()
 	if !hasSkillTool(combined) {
 		t.Fatalf("AugmentTools should surface the Skill meta-tool")
 	}

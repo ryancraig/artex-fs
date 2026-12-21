@@ -8,26 +8,42 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 func watchdogAvailable() bool { return true }
 
-// readProcessTreeMemory samples the command's descendants and group, excluding
-// the guard helper itself for background commands.
-func readProcessTreeMemory(rootPID, groupID, excludePID int) (int64, []int, bool) {
+// readProcessTreeMemory samples the command's descendants and group.
+// For background commands, it omits the guard helper PID.
+func readProcessTreeMemory(rootPID, groupID, excludePID int) (total int64, pids []int, ok bool) {
 	if rootPID <= 0 {
 		return 0, nil, false
 	}
+	assert.That(rootPID > 0, "root PID must be positive")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,ppid=,pgid=,rss=").Output()
 	if err != nil {
 		return 0, nil, false
 	}
-	var entries []procEntry
-	byPID := make(map[int]int64, 64)
-	rootAlive := false
-	for _, line := range strings.Split(string(out), "\n") {
+	entries, byPID, rootAlive := parseBSDProcessList(string(out), rootPID, groupID, excludePID)
+	if !rootAlive {
+		return 0, nil, false
+	}
+	pids = collectTreePIDs(rootPID, groupID, excludePID, entries)
+	for _, pid := range pids {
+		total += byPID[pid]
+	}
+	assert.That(total >= 0, "sampled memory total must be non-negative")
+	return total, pids, true
+}
+
+func parseBSDProcessList(raw string, rootPID, groupID, excludePID int) (entries []procEntry, byPID map[int]int64, rootAlive bool) {
+	assert.That(rootPID > 0, "root PID must be positive")
+	assert.That(groupID >= 0, "group ID must be non-negative")
+	byPID = make(map[int]int64, 64)
+	for _, line := range strings.Split(raw, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 4 {
 			continue
@@ -42,17 +58,10 @@ func readProcessTreeMemory(rootPID, groupID, excludePID int) (int64, []int, bool
 		if pid == rootPID || (pgrp == groupID && pid != excludePID) {
 			rootAlive = true
 		}
-		rssBytes := rssKB * 1024
 		entries = append(entries, procEntry{pid: pid, ppid: ppid, pgrp: pgrp})
-		byPID[pid] = rssBytes
+		byPID[pid] = rssKB * 1024
 	}
-	if !rootAlive {
-		return 0, nil, false
-	}
-	pids := collectTreePIDs(rootPID, groupID, excludePID, entries)
-	var total int64
-	for _, pid := range pids {
-		total += byPID[pid]
-	}
-	return total, pids, true
+	assert.That(byPID != nil, "process memory map must not be nil")
+	assert.That(len(byPID) <= len(entries), "unique PID count must not exceed entries")
+	return entries, byPID, rootAlive
 }

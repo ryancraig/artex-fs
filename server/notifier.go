@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/notify"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/alerts"
 )
 
 // Global setting keys (stored in the settings key-value table; no dedicated table needed).
@@ -258,7 +258,7 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 // The only exception is **segmentation caused by the channel length limit**: the channel reports that only the first K actually fit,
 // so items from K+1 on must be left for the next batch instead of being marked successful along with the rest. Otherwise the findings
 // that were cut off are neither in the message nor in the failed list, and vanish completely.
-func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[string]any, msg notify.Message, deliveries []*db.NotificationDelivery) {
+func (n *Notifier) send(ctx context.Context, channel alerts.Channel, cfg map[string]any, msg alerts.Message, deliveries []*db.NotificationDelivery) {
 	// Cap a single delivery so that one stuck channel cannot hold up all the remaining channels in this round.
 	sendCtx, cancel := context.WithTimeout(ctx, notifySendTimeout)
 	defer cancel()
@@ -298,7 +298,7 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 	// do not share the same attempt count: an old delivery already retried twice (attempts=2) would drag the brand-new
 	// deliveries in the same batch (attempts=1) into failed with it - new findings were lost for good without using a single retry,
 	// the exact opposite of the original intent of "not letting old rows drag new rows down".
-	permanent := notify.IsPermanent(err)
+	permanent := alerts.IsPermanent(err)
 	var failIDs, exhaustedIDs []int64
 	byDelay := map[time.Duration][]int64{}
 	for _, dl := range deliveries {
@@ -355,8 +355,8 @@ func excludeDeliveries(all, keep []*db.NotificationDelivery) []*db.NotificationD
 
 // adapt fetches the channel implementation and parses its configuration.
 // ok=false means the type is not registered; the delivery should be failed outright rather than retried forever.
-func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string]any, bool) {
-	channel, ok := notify.Get(ch.Kind)
+func (n *Notifier) adapt(ch *db.NotificationChannel) (alerts.Channel, map[string]any, bool) {
+	channel, ok := alerts.Get(ch.Kind)
 	if !ok {
 		return nil, nil, false
 	}
@@ -373,16 +373,16 @@ func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string
 }
 
 // renderSingle renders a single-finding message.
-func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery, baseURL string) (notify.Message, error) {
+func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery, baseURL string) (alerts.Message, error) {
 	snap, err := parseSnapshot(dl)
 	if err != nil {
-		return notify.Message{}, err
+		return alerts.Message{}, err
 	}
 	item, err := n.itemFor(ctx, snap, baseURL)
 	if err != nil {
-		return notify.Message{}, err
+		return alerts.Message{}, err
 	}
-	return notify.Message{Items: []notify.Item{item}, HomeURL: baseURL}, nil
+	return alerts.Message{Items: []alerts.Item{item}, HomeURL: baseURL}, nil
 }
 
 // renderBatch renders a digest message. Snapshots are parsed one by one - a broken one only skips that single item
@@ -393,8 +393,8 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 // are marked as sent. If a broken snapshot were skipped here without removing the skipped delivery from included,
 // the indexes would shift - broken entries that should fail would be marked as sent, while good entries would be wrongly treated as not sent.
 // The broken ones are explicitly marked as failed by the caller, see stepDigest.
-func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int) (notify.Message, []*db.NotificationDelivery, error) {
-	items := make([]notify.Item, 0, len(deliveries))
+func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int) (alerts.Message, []*db.NotificationDelivery, error) {
+	items := make([]alerts.Item, 0, len(deliveries))
 	included := make([]*db.NotificationDelivery, 0, len(deliveries))
 	for _, dl := range deliveries {
 		snap, err := parseSnapshot(dl)
@@ -406,15 +406,15 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 		}
 		item, err := n.itemFor(ctx, snap, baseURL)
 		if err != nil {
-			return notify.Message{}, nil, err
+			return alerts.Message{}, nil, err
 		}
 		items = append(items, item)
 		included = append(included, dl)
 	}
 	if len(items) == 0 {
-		return notify.Message{}, nil, fmt.Errorf("none of the %d deliveries in the digest batch could be parsed", len(deliveries))
+		return alerts.Message{}, nil, fmt.Errorf("none of the %d deliveries in the digest batch could be parsed", len(deliveries))
 	}
-	return notify.Message{
+	return alerts.Message{
 		Items:         items,
 		Batch:         true,
 		WindowMinutes: windowMinutes,
@@ -423,14 +423,14 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 }
 
 // itemFor renders an event snapshot into an item to be sent, resolving asset names and the detail back-link along the way.
-func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+func (n *Notifier) itemFor(ctx context.Context, snap alerts.Snapshot, baseURL string) (alerts.Item, error) {
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// Failing to resolve asset names must not block the notification: missing a name is far less serious than missing
 		// the notification - the message just has one asset line fewer.
 		log.Printf("[notify] failed to resolve asset names finding=%d: %v", snap.FindingID, err)
 	}
-	item := notify.Item{
+	item := alerts.Item{
 		FindingID:  snap.FindingID,
 		Name:       snap.Name,
 		VulnClass:  snap.VulnClass,
@@ -517,8 +517,8 @@ func (n *Notifier) digestInterval() time.Duration {
 }
 
 // parseSnapshot parses the snapshot of the event behind a delivery.
-func parseSnapshot(dl *db.NotificationDelivery) (notify.Snapshot, error) {
-	var snap notify.Snapshot
+func parseSnapshot(dl *db.NotificationDelivery) (alerts.Snapshot, error) {
+	var snap alerts.Snapshot
 	if len(dl.Snapshot) == 0 {
 		return snap, fmt.Errorf("event snapshot of delivery %d is empty", dl.ID)
 	}

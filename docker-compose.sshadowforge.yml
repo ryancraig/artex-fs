@@ -1,0 +1,30 @@
+# Docker / Podman Compose overlay for running headless Lantern against a
+# local SSHadowForge + target ACP lab stack.
+#
+# Usage:
+#   docker compose --env-file .env.safe \
+#     -f docker-compose.safe.yml \
+#     -f docker-compose.sshadowforge.yml up -d --build
+#
+# Isolation rule (ADR-0010): never point LANTERN_AUTH_MODE=acp at the target
+# SSHadowForge stack's ACP instance. Use standalone mode or a dedicated
+# tooling ACP network.
+
+services:
+  lantern:
+    environment:
+      LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS: "0"
+      LANTERN_SCOPE_POLICY: /app/policy/sshadowforge-scope.json
+      LANTERN_RUN_BUDGET: /app/policy/sshadowforge-budget.json
+      LANTERN_REPORTER_MIN_SEVERITY: ${LANTERN_REPORTER_MIN_SEVERITY:-none}
+      LANTERN_WORKER_SCOPED_OVERVIEW: "1"
+    volumes:
+      - ./policy:/app/policy:ro
+    networks:
+      - default
+      - sshadowforge_lab
+
+networks:
+  sshadowforge_lab:
+    external: true
+    name: ${SSHADOWFORGE_NETWORK:-sshadowforge_default}

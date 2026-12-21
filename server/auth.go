@@ -14,12 +14,15 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/ryancraig/lantern/internal/authz"
 )
 
 const (
 	jwtKeyFilename = "jwt.key"
+	jwtIssuer      = "lantern"
 	authPassKey    = "auth.password_hash"
-	jwtTTL         = 7 * 24 * time.Hour
+	jwtTTL         = 12 * time.Hour
 	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// The lower bound matches the frontend validation on the setup page: validating only
@@ -87,44 +90,88 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
+// signJWT issues a short-lived HS256 token for user LANTERN.
 func signJWT(key []byte) (string, error) {
+	now := time.Now()
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
+		Issuer:    jwtIssuer,
+		Subject:   "LANTERN",
+		ExpiresAt: jwt.NewNumericDate(now.Add(configuredJWTTTL())),
+		IssuedAt:  jwt.NewNumericDate(now),
 	}).SignedString(key)
 }
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return key, nil
-	})
-	return err == nil && t.Valid
+	t, err := jwt.Parse(
+		tokenStr,
+		func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, fmt.Errorf("unexpected signing method")
+			}
+			return key, nil
+		},
+		jwt.WithValidMethods([]string{"HS256"}),
+		jwt.WithSubject("LANTERN"),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil || !t.Valid {
+		return false
+	}
+	if iss, ierr := t.Claims.GetIssuer(); ierr == nil && iss != "" && iss != jwtIssuer {
+		return false
+	}
+	return true
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the bearer token from the Authorization header only.
+// Cookies and query-string tokens are intentionally rejected in headless mode.
 func extractToken(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
+		return strings.TrimSpace(h[7:])
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
-	}
-	return r.URL.Query().Get("token")
+	return ""
 }
 
-// requireAuth wraps h with JWT validation.
-// /api/auth/*, /api/health and the Basic Auth gate check are exempt.
+// requireAuth wraps h with standalone Bearer JWT or opt-in ACP verification.
+// /api/auth/*, /api/health and the Basic Auth gate check are exempt in standalone mode.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/basic-auth/check" {
+		if p == "/api/health" || p == "/api/basic-auth/check" {
+			h.ServeHTTP(w, r)
+			return
+		}
+		if s.authMode == authz.ModeACP && s.acpAuth != nil {
+			if strings.HasPrefix(p, "/api/auth/") {
+				s.auditLog("local_auth_disabled_in_acp", r, http.StatusForbidden, "local auth disabled in acp mode")
+				writeProductError(w, http.StatusForbidden, "local_auth_disabled", "local password auth is disabled when LANTERN_AUTH_MODE=acp", nil)
+				return
+			}
+			tok := extractToken(r)
+			if tok == "" {
+				writeProductError(w, 401, "unauthorized", "unauthorized", nil)
+				return
+			}
+			principal, err := s.acpAuth.Authenticate(r.Context(), tok)
+			if err != nil {
+				s.auditLog("acp_auth_denied", r, http.StatusUnauthorized, err.Error())
+				writeProductError(w, 401, "token_expired", "token is invalid or expired", nil)
+				return
+			}
+			r = r.WithContext(authz.WithPrincipal(r.Context(), principal))
+			action := actionForAPIRequest(r.Method, p)
+			allowed, aerr := s.acpAuth.Allowed(r.Context(), principal, action, r.Header.Get("X-Lantern-Target"))
+			if aerr != nil || !allowed {
+				s.auditLog("acp_authz_denied", r, http.StatusForbidden, string(action))
+				writeProductError(w, http.StatusForbidden, "forbidden", "action denied by authorization policy", nil)
+				return
+			}
+			h.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(p, "/api/auth/") {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -137,6 +184,10 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeProductError(w, 401, "token_expired", "token is invalid or expired", nil)
 			return
 		}
+		r = r.WithContext(authz.WithPrincipal(r.Context(), authz.Principal{
+			Delegator: "LANTERN",
+			Mode:      authz.ModeStandalone,
+		}))
 		h.ServeHTTP(w, r)
 	})
 }
@@ -280,7 +331,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeProductError(w, 400, "invalid_request", "malformed request", nil)
 		return
 	}
-	if req.Username != "ARTEX" {
+	if req.Username != "LANTERN" {
 		writeProductError(w, 401, "invalid_credentials", "incorrect username or password", nil)
 		return
 	}

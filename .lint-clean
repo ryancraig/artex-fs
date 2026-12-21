@@ -1,0 +1,33 @@
+# Clean paths enforced with zero findings by semscope, lexiscope and golangci-lint.
+# Add each package here as it reaches zero findings (ADR-0006).
+NOTICE.md
+schema
+internal/assert
+internal/schema
+internal/authz
+internal/fingerprint
+internal/untrusted
+internal/httpidentity
+internal/webfetch
+cmd/lantern-gate
+guard
+skills/sshadowforge-posture
+llmhttp
+config
+internal/englishguard
+cmd/lantern
+mcphttp
+oast
+report
+replay
+internal/toolguard
+alerts
+enrich
+llmpool
+llmrec
+evidence
+sidequestion
+intercept
+traffic
+agent
+db

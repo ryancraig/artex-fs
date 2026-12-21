@@ -1,7 +1,7 @@
-"""End-to-end check of the embedded UI served by a real ARTEX binary.
+"""End-to-end check of the headless API served by a real Lantern binary.
 
 Boots the binary against a throwaway data directory and the PostgreSQL database
-in ARTEX_PG_DSN, then exercises the paths that a remote operator actually hits:
+in LANTERN_PG_DSN, then exercises the paths that a remote operator actually hits:
 the static export, compression, ETag revalidation, authentication, task
 creation, and graceful shutdown.
 
@@ -10,8 +10,8 @@ The compression/caching assertions are the regression guard for the direct
 multi-megabyte uncompressed bundle with no validator, so every navigation
 re-downloads it and the UI appears to time out on a slow link.
 
-Usage: python3 ci/e2e_binary.py /path/to/artex
-Requires: ARTEX_PG_DSN pointing at an empty database.
+Usage: python3 ci/e2e_binary.py /path/to/lantern
+Requires: LANTERN_PG_DSN pointing at an empty database.
 """
 import gzip
 import http.client
@@ -70,7 +70,7 @@ def wait_healthy(base, process):
     deadline = time.time() + 60
     while time.time() < deadline:
         if process.poll() is not None:
-            raise RuntimeError(f'ARTEX exited during startup ({process.returncode})')
+            raise RuntimeError(f'Lantern exited during startup ({process.returncode})')
         try:
             status, _, _ = request(base, '/api/health')
             if status == 200:
@@ -78,20 +78,20 @@ def wait_healthy(base, process):
         except (urllib.error.URLError, ConnectionError, TimeoutError):
             pass
         time.sleep(0.5)
-    raise RuntimeError('ARTEX did not become healthy')
+    raise RuntimeError('Lantern did not become healthy')
 
 
 def main():
     if len(sys.argv) != 2:
-        raise SystemExit('usage: e2e_binary.py /path/to/artex')
+        raise SystemExit('usage: e2e_binary.py /path/to/lantern')
     binary = os.path.abspath(sys.argv[1])
-    dsn = os.environ.get('ARTEX_PG_DSN')
+    dsn = os.environ.get('LANTERN_PG_DSN')
     if not dsn:
-        raise SystemExit('ARTEX_PG_DSN is required')
+        raise SystemExit('LANTERN_PG_DSN is required')
     port = free_port()
     base = f'http://127.0.0.1:{port}'
-    with tempfile.TemporaryDirectory(prefix='artex-e2e-') as data:
-        env = dict(os.environ, ARTEX_PG_DSN=dsn, NORMA_RIPGREP_NO_INSTALL='1')
+    with tempfile.TemporaryDirectory(prefix='lantern-e2e-') as data:
+        env = dict(os.environ, LANTERN_PG_DSN=dsn, NORMA_RIPGREP_NO_INSTALL='1')
         process = subprocess.Popen(
             [binary, '-addr', f'127.0.0.1:{port}', '-proxy', '', '-data', data],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -99,50 +99,20 @@ def main():
         try:
             wait_healthy(base, process)
 
-            # The static export and its SPA fallback must be served.
-            status, headers, html = request(base, '/function/tasks/')
-            assert status == 200, f'UI route: {status}'
-            assert 'text/html' in header(headers, 'Content-Type') or '', headers
-            assert b'<html' in html.lower(), 'UI route did not return HTML'
+            # Headless mode: non-API paths must return JSON 404 (no Web UI served).
+            status, headers, raw_root = request(base, '/')
+            assert status == 404, f'root path: expected 404, got {status}'
+            assert 'application/json' in (header(headers, 'Content-Type') or ''), headers
+            assert json.loads(raw_root.decode('utf-8')).get('error') == 'not found'
 
-            status, headers, _ = request(base, '/')
-            assert status == 200 and 'text/html' in header(headers, 'Content-Type') or ''
-
-            # A missing static asset must not silently turn into index.html.
-            status, _, _ = request(base, '/_next/static/chunks/does-not-exist.js')
-            assert status == 404, f'missing chunk: expected 404, got {status}'
-
-            text = html.decode('utf-8', 'replace')
-            assets = sorted(set(re.findall(r'/_next/static/[^"\' ]+?\.js', text)))
-            assert assets, 'could not find a JavaScript chunk in the exported HTML'
-
-            raw_asset = assets[0]
-            _, raw_headers, raw_body = request(base, raw_asset)
-            assert header(raw_headers, 'Cache-Control') == 'public, max-age=31536000, immutable', raw_headers
-            etag = header(raw_headers, 'ETag')
-            assert etag, 'hashed asset has no ETag'
-
-            # Conditional revalidation: the browser keeps the cached bundle.
-            status, _, body = request(base, raw_asset, headers={'If-None-Match': etag})
-            assert status == 304 and not body, f'ETag revalidation returned {status}'
-
-            # Brotli (preferred) and gzip both shrink the text bundle.
-            for encoding in ('br', 'gzip'):
-                _, headers, body = request(base, raw_asset, headers={'Accept-Encoding': encoding})
-                assert header(headers, 'Content-Encoding') == encoding, (encoding, headers)
-                assert len(body) < len(raw_body), f'{encoding} did not reduce the asset'
-                if encoding == 'gzip':
-                    assert len(gzip.decompress(body)) == len(raw_body), 'gzip body mismatch'
-
-            # HTML must revalidate rather than be cached forever.
-            _, html_headers, _ = request(base, '/function/tasks/')
-            assert header(html_headers, 'Cache-Control') == 'no-cache', html_headers
+            status, _, _ = request(base, '/function/tasks/')
+            assert status == 404, f'old UI route: expected 404, got {status}'
 
             # Authentication, task creation and listing over the same server.
             status, _, _ = request(base, '/api/tasks')
             assert status == 401, f'anonymous /api/tasks: expected 401, got {status}'
-            token = api(base, '/auth/init', 'POST', {'password': 'ARTEX-e2e-fixture-2026!'})['token']
-            login = api(base, '/auth/login', 'POST', {'username': 'ARTEX', 'password': 'ARTEX-e2e-fixture-2026!'})
+            token = api(base, '/auth/init', 'POST', {'password': 'LANTERN-e2e-fixture-2026!'})['token']
+            login = api(base, '/auth/login', 'POST', {'username': 'LANTERN', 'password': 'LANTERN-e2e-fixture-2026!'})
             assert login.get('token'), 'login returned no token'
             task = api(base, '/tasks', 'POST', {
                 'name': 'e2e task',

@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -11,10 +10,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/oast"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/oast"
+	"github.com/ryancraig/lantern/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -26,11 +25,10 @@ import (
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir, defaultWorkDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
-	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+func augmentAgentTools(ctx context.Context, pg *db.DB, skillDir, defaultWorkDir string, hostTools func() ([]actool.CoreTool, map[string][]string), agentKey string) ([]actool.CoreTool, agent.DeferredInfo, agent.ToolCleanup) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
-			return nil, agent.DeferredInfo{}, nil
+			return nil, agent.DeferredInfo{}, agent.NoopCleanup{}
 		}
 		var extra []actool.CoreTool
 
@@ -126,22 +124,13 @@ func wireAgentAugment(pg *db.DB, skillDir, defaultWorkDir string, hostTools func
 		// Shared call-gate: global MCP tools are unlocked from the start; skill-gated
 		// ones are unlocked when their skill loads (or replayed from history — C2).
 		unlock := actool.NewUnlockSet(globalNames...)
-		unlockSkill := func(skillName string) {
-			if reg == nil {
-				return
-			}
-			if s, ok := reg.Get(skillName); ok {
-				for _, srv := range s.MCPs {
-					unlock.Add(serverTools[srv]...)
-				}
-			}
-		}
+		unlocker := registrySkillUnlocker{reg: reg, unlock: unlock, serverTools: serverTools}
 
 		// Skill meta-tool: on load, unlock the skill's MCPs and reveal their names
 		// (the ones not already in the global block).
 		if reg != nil {
 			reg.OnInvoke = func(s skill.Skill) string {
-				unlockSkill(s.Name)
+				unlocker.UnlockSkill(s.Name)
 				var reveal []string
 				for _, srv := range s.MCPs {
 					for _, n := range serverTools[srv] {
@@ -179,19 +168,13 @@ func wireAgentAugment(pg *db.DB, skillDir, defaultWorkDir string, hostTools func
 			}
 		}
 
-		cleanup := func() {
-			for _, c := range closers {
-				_ = c.Close()
-			}
-		}
 		def := agent.DeferredInfo{
 			Deferred:    allNames,
 			GlobalNames: globalNames,
 			Unlock:      unlock,
-			UnlockSkill: unlockSkill,
+			UnlockSkill: unlocker,
 		}
-		return extra, def, cleanup
-	}
+		return extra, def, closerCleanup{closers: closers}
 }
 
 func isBrowserScreenshotTool(name string) bool {
@@ -224,34 +207,8 @@ func seedPrompts(pg *db.DB) {
 	}
 }
 
-// wireTools seeds the built-in tool catalog (idempotent, first-insert only so page
-// edits survive restart) and wires the DB tools table into the agent runtime: at
-// tool-assembly time each built-in tool is filtered by its agent binding / enabled
-// flag and, if kept, wrapped so the model sees the DB-overridden description/schema
-// and default arguments get injected. MCP/skill/host tools have no row and pass through.
-func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding) }
-	agent.IntelligenceEnabled = func() bool { return pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) }
-	agent.IntelligenceRecord = func(ctx context.Context, taskID, nodeID int64, worker string, input db.IntelligenceInput) (int64, error) {
-		if !pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence) {
-			return 0, fmt.Errorf("automatic task intelligence recording is disabled")
-		}
-		item, err := pg.RecordIntelligence(ctx, taskID, nodeID, worker, input)
-		if err != nil {
-			return 0, err
-		}
-		if item.Kind == "credential" {
-			// The durable database row is the source of truth; this wake-up only
-			// reduces latency. The recovery ticker handles missed notifications.
-			if agent.CredentialRecorded != nil {
-				agent.CredentialRecorded()
-			}
-		}
-		return item.ID, nil
-	}
-	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
-	// No startup prune: rows we didn't seed are left alone so future user-defined
-	// custom tools (system=false, added via the UI) survive restarts.
+// seedTools seeds the built-in, traffic, and OAST tool catalogs (first-insert only).
+func seedTools(pg *db.DB) {
 	for _, s := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(s.Schema)
 		agents, _ := json.Marshal(s.Agents)
@@ -259,10 +216,6 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s failed: %v", s.Key, err)
 		}
 	}
-	// Seed the traffic host tools so they're bindable per-agent like built-ins.
-	// Default binding = worker (preserves prior behavior). Their runtime availability
-	// is still gated by the global capture switch (hostTools() returns them only when
-	// capture is on), so an off-capture binding simply never surfaces the tool.
 	trafficAgents, _ := json.Marshal([]string{"worker"})
 	for _, t := range traffic.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
@@ -270,8 +223,6 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
 		}
 	}
-	// Seed the OAST host tools with the same default worker binding. Runtime
-	// availability is gated by whether the listener started (ARTEX_OAST=1).
 	oastAgents, _ := json.Marshal([]string{"worker"})
 	for _, t := range oast.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
@@ -279,11 +230,10 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
 		}
 	}
-	// bashInteractiveShellNote is appended to Bash's description ONLY for agents whose
-	// interactive_shell is on, so Bash points at shell_open for interactive programs
-	// without ever referencing a tool that isn't injected (§14.1/§14.2).
+}
+
+func resolveAgentTools(ctx context.Context, pg *db.DB, domainReg map[string]actool.CoreTool, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
 	const bashInteractiveShellNote = "\n\nFor programs that need [interactive input] (msfconsole / interactive ssh login / REPLs such as mysql, psql, python / password or yes/no prompts / nc reverse shells), do not use Bash (it has no stdin and will hang); use shell_open to start an interactive session instead (shell_close when done). One-off, non-interactive commands still use Bash."
-	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] failed to read the tools table, allowing code defaults: %v", err)
@@ -368,7 +318,6 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			}
 		}
 		return out
-	}
 }
 
 func contains(ss []string, v string) bool {

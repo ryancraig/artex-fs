@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -76,7 +76,7 @@ func TestCredentialProcessingFlowBindingAndScopes(t *testing.T) {
 	}
 	mock := &credentialServerProvider{}
 	s.llmOn = true
-	s.llmProv = llmrec.Wrap(mock, s.m.pg, "fixture", "fixture", "", "", func() bool { return false })
+	s.llmProv = llmrec.Wrap(mock, s.m.pg, "fixture", "fixture", "", "", llmrec.StaticToggle(false))
 	s.llmCfg.Model = "fixture"
 	first, err := s.m.pg.ClaimCredentialJob(t.Context(), false, taskID)
 	if err != nil || first == nil {

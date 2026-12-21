@@ -92,7 +92,7 @@ func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
 					Header:     make(http.Header),
 				}, nil
 			})}
-			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.invalid", nil)
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.invalid", http.NoBody)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,7 +100,7 @@ func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer resp.Body.Close()
+			defer closeRespBody(t, resp)
 			if resp.StatusCode != tt.wantStatus {
 				t.Fatalf("status=%d, want %d", resp.StatusCode, tt.wantStatus)
 			}
@@ -122,7 +122,9 @@ func TestProviderDoesNotRetryExplicitQuota429(t *testing.T) {
 		requests.Add(1)
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`)
+		if _, writeErr := io.WriteString(w, `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}`); writeErr != nil {
+			t.Errorf("write 429 body: %v", writeErr)
+		}
 	}))
 	defer upstream.Close()
 
@@ -153,7 +155,9 @@ func TestProviderCompleteDoesNotRetryOpenCodeGoUsageLimit429(t *testing.T) {
 		requests.Add(1)
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (5-hour, resets in 2h 9m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KZNXXXXXXXXXXXXXXXDJFJH/go."},"metadata":{"workspace":"wrk_01KZNXXXXXXXXXXXXXXXXTEDJFJH","limitName":"5 hour"}}`)
+		if _, writeErr := io.WriteString(w, `{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (5-hour, resets in 2h 9m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KZNXXXXXXXXXXXXXXXDJFJH/go."},"metadata":{"workspace":"wrk_01KZNXXXXXXXXXXXXXXXXTEDJFJH","limitName":"5 hour"}}`); writeErr != nil {
+			t.Errorf("write usage limit body: %v", writeErr)
+		}
 	}))
 	defer upstream.Close()
 

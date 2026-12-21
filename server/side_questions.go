@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/llmrec"
+	"github.com/ryancraig/lantern/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -52,7 +52,7 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 
 func (s *Server) initSideQuestions() {
 	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
-	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
+	if n, err := strconv.Atoi(os.Getenv("LANTERN_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
 	if s.m.pg == nil {
@@ -62,24 +62,7 @@ func (s *Server) initSideQuestions() {
 	if err := s.m.pg.InterruptSideRequests(s.ctx); err != nil {
 		log.Printf("[btw] recover: %v", err)
 	}
-	s.ctx = sidequestion.WithPublisher(s.ctx, func(snap sidequestion.Snapshot) {
-		// RunID=0 is reserved for the task-context fallback. It is rebuilt on
-		// every request and must never enter the checkpoint publisher's memory
-		// or flush queue, where it could mask a real main-agent checkpoint.
-		if snap.RunID == 0 {
-			return
-		}
-		s.side.mu.Lock()
-		defer s.side.mu.Unlock()
-		key := snap.Parent.Key()
-		old, ok := s.side.seen[key]
-		if ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
-			return
-		}
-		s.side.latest[key] = snap
-		s.side.seen[key] = [2]int64{snap.RunID, snap.Version}
-		s.side.pending[key] = snap
-	})
+	s.ctx = sidequestion.WithPublisher(s.ctx, sideSnapshotPublisher{server: s})
 	go func() {
 		defer close(s.side.done)
 		tick := time.NewTicker(250 * time.Millisecond)
@@ -881,23 +864,14 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	memory, runErr := s.m.pg.SideMemory(ctx, e)
 	var answer sidequestion.Answer
 	if runErr == nil {
-		answer, e.Context, runErr = (sidequestion.SideQuestionService{Provider: provider}).Respond(ctx, snapshot, agentQuestion, sidequestion.Replay{
+		answer, e.Context, runErr = (sidequestion.Service{Provider: provider}).Respond(ctx, snapshot, agentQuestion, sidequestion.Replay{
 			Memory: memory,
-			Load: func(ctx context.Context, after int64) ([]sidequestion.Exchange, error) {
-				return s.m.pg.SideReplayPage(ctx, e, after)
-			},
-			Save: func(ctx context.Context, memory sidequestion.Memory) error {
-				return s.m.pg.SaveSideMemory(ctx, e, memory)
-			},
-		}, sidequestion.ContextOptions{OutputTokens: s.side.outputTokens}, func(a sidequestion.Answer, info sidequestion.ContextInfo) {
-			phaseChanged := e.Context.Phase != info.Phase
-			e.Answer, e.Usage, e.Context = a.Text, a.Usage, info
-			if phaseChanged || time.Since(lastSave) >= 250*time.Millisecond {
-				lastSave = time.Now()
-				if ok, _ := persist(); !ok {
-					cancel()
-				}
-			}
+			Store:  pgSideReplayStore{pg: s.m.pg, exchange: e},
+		}, sidequestion.ContextOptions{OutputTokens: s.side.outputTokens}, &sideRespondObserver{
+			exchange: &e,
+			lastSave: &lastSave,
+			persist:  persist,
+			cancel:   cancel,
 		})
 	}
 	e.Answer, e.Usage = answer.Text, answer.Usage
@@ -997,6 +971,60 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		case <-heartbeat.C:
 			fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
+		}
+	}
+}
+
+type sideSnapshotPublisher struct {
+	server *Server
+}
+
+func (p sideSnapshotPublisher) Publish(snap sidequestion.Snapshot) {
+	// RunID=0 is reserved for the task-context fallback. It is rebuilt on
+	// every request and must never enter the checkpoint publisher's memory
+	// or flush queue, where it could mask a real main-agent checkpoint.
+	if snap.RunID == 0 || p.server == nil {
+		return
+	}
+	p.server.side.mu.Lock()
+	defer p.server.side.mu.Unlock()
+	key := snap.Parent.Key()
+	old, ok := p.server.side.seen[key]
+	if ok && (old[0] > snap.RunID || old[0] == snap.RunID && old[1] >= snap.Version) {
+		return
+	}
+	p.server.side.latest[key] = snap
+	p.server.side.seen[key] = [2]int64{snap.RunID, snap.Version}
+	p.server.side.pending[key] = snap
+}
+
+type pgSideReplayStore struct {
+	pg       *db.DB
+	exchange sidequestion.Exchange
+}
+
+func (st pgSideReplayStore) Load(ctx context.Context, after int64) ([]sidequestion.Exchange, error) {
+	return st.pg.SideReplayPage(ctx, st.exchange, after)
+}
+
+func (st pgSideReplayStore) Save(ctx context.Context, memory sidequestion.Memory) error {
+	return st.pg.SaveSideMemory(ctx, st.exchange, memory)
+}
+
+type sideRespondObserver struct {
+	exchange *sidequestion.Exchange
+	lastSave *time.Time
+	persist  func() (bool, error)
+	cancel   context.CancelFunc
+}
+
+func (o *sideRespondObserver) OnUpdate(a sidequestion.Answer, info sidequestion.ContextInfo) {
+	phaseChanged := o.exchange.Context.Phase != info.Phase
+	o.exchange.Answer, o.exchange.Usage, o.exchange.Context = a.Text, a.Usage, info
+	if phaseChanged || time.Since(*o.lastSave) >= 250*time.Millisecond {
+		*o.lastSave = time.Now()
+		if ok, _ := o.persist(); !ok {
+			o.cancel()
 		}
 	}
 }

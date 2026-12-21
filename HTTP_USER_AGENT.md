@@ -43,7 +43,7 @@ Format and version references:
 
 - Go draws once per logical HTTP request; WebFetch draws again for every tool call, and redirects, proxied requests, and the direct retry after a failure reuse the same value.
 - A Python script draws once per run, and the entry request, concurrent resource downloads, and retries reuse the same value; a standalone call to `fetch()` chooses separately on every call.
-- A non-empty, valid `ARTEX_HTTP_USER_AGENT` overrides the random value; an empty, whitespace-only, or invalid value falls back to the random pool. Go uses the system cryptographic random source; if the random source fails, the first non-empty valid sample in the pool is kept.
+- A non-empty, valid `LANTERN_HTTP_USER_AGENT` overrides the random value; an empty, whitespace-only, or invalid value falls back to the random pool. Go uses the system cryptographic random source; if the random source fails, the first non-empty valid sample in the pool is kept.
 - Python's `--user-agent VALUE` takes precedence over the environment variable, and `--user-agent ''` still omits the header explicitly; a UA provided explicitly by an HTTP custom tool / the repeater (including an empty value) takes precedence in the same way, keeping the original request's control.
 - A fixed value accepts printable ASCII only, with leading and trailing spaces removed; control characters and non-ASCII values fall back to the random pool, which prevents header injection.
 
@@ -63,7 +63,7 @@ UA randomization does not change TLS, cookies, or other browser characteristics 
 | Install scripts | No ARTEX UA was found; the curl that fetches the Docker install script still uses its native identity. External commands and user-built scripts are not covered by this policy. |
 | phpfinger | Its source is not in the repository, so the default cannot be verified; it has to be configured through `--user-agent` in the standalone tool. |
 
-`X-Artex-Auth` in server responses is still used by the frontend to detect the unauthenticated Basic Auth state. It is part of the site's own response protocol towards its visitors, not a request header sent to target sites. This change does not alter that protocol and does not promise to remove server-side page, API, TLS, or other traffic characteristics.
+`X-Lantern-Auth` in server responses is still used by the frontend to detect the unauthenticated Basic Auth state. It is part of the site's own response protocol towards its visitors, not a request header sent to target sites. This change does not alter that protocol and does not promise to remove server-side page, API, TLS, or other traffic characteristics.
 
 ## Regression validation
 

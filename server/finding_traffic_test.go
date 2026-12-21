@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/traffic"
 )
 
 func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
@@ -293,14 +293,12 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err = s.evidenceStore().Collect(ctx, time.Now().Add(48*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.evidenceStore().WithBinding(ctx, shared.FindingID, shared.Traffic.Bindings[0].ID, func(b db.FindingTrafficBinding) error {
-		r, _, err := s.evidenceStore().OpenBody(b.Snapshot, "response")
-		if r != nil {
-			r.Close()
-		}
-		return err
-	}); err != nil {
-		t.Fatal("shared body deleted", err)
+	if sb, err := s.evidenceStore().Binding(ctx, shared.FindingID, shared.Traffic.Bindings[0].ID); err != nil {
+		t.Fatal("shared binding deleted", err)
+	} else if r, _, oerr := s.evidenceStore().OpenBody(sb.Snapshot, "response"); oerr != nil {
+		t.Fatal("shared body deleted", oerr)
+	} else if r != nil {
+		_ = r.Close()
 	}
 	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
 		t.Fatal(err)
@@ -336,19 +334,21 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if restored.Version != list.Version || b.ID != list.Bindings[0].ID || b.Note != "keep note" || b.Role != "proof" || b.Position != 0 {
 		t.Fatalf("restored: %+v", restored)
 	}
-	if err = s.evidenceStore().WithBinding(ctx, f.FindingID, b.ID, func(b db.FindingTrafficBinding) error {
-		r, _, err := s.evidenceStore().OpenBody(b.Snapshot, "response")
-		if err != nil {
-			return err
-		}
-		defer r.Close()
-		got, err := io.ReadAll(r)
-		if !bytes.Equal(got, body) {
-			t.Fatal("restore changed body")
-		}
-		return err
-	}); err != nil {
+	rb, err := s.evidenceStore().Binding(ctx, f.FindingID, b.ID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	r, _, err := s.evidenceStore().OpenBody(rb.Snapshot, "response")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, body) {
+		t.Fatal("restore changed body")
 	}
 	// The read tool enforces task visibility too.
 	result, err := s.toolGetFindingTraffic().Call(agent.WithRunInfo(ctx, agent.RunInfo{TaskID: sid}), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
@@ -398,12 +398,11 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	var joined strings.Builder
 	offset := int64(0)
 	for {
-		var preview evidencePreview
-		err = s.evidenceStore().WithBinding(ctx, f.FindingID, list.Bindings[0].ID, func(b db.FindingTrafficBinding) error {
-			var e error
-			preview, e = readEvidencePreview(s.evidenceStore(), b.Snapshot, "response", offset, 8192)
-			return e
-		})
+		tb, err := s.evidenceStore().Binding(ctx, f.FindingID, list.Bindings[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preview, err := readEvidencePreview(s.evidenceStore(), tb.Snapshot, "response", offset, 8192)
 		if err != nil {
 			t.Fatal(err)
 		}

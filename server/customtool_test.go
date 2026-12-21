@@ -206,7 +206,7 @@ func TestExecPythonMemoryLimit(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 unavailable")
 	}
-	t.Setenv("ARTEX_TOOL_MEMORY_LIMIT_MB", "16")
+	t.Setenv("LANTERN_TOOL_MEMORY_LIMIT_MB", "16")
 	_, err = execPython(context.Background(), interp, "test", `import time
 b = bytearray(b'x') * (48 * 1024 * 1024)
 time.sleep(10)

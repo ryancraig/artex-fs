@@ -36,7 +36,7 @@ func TestDeferredSystem_WithGlobal(t *testing.T) {
 }
 
 func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
-	// A skill-gated server's tools are deferred but NOT in the global block.
+	// Skill-gated server tools stay out of the global deferred block.
 	def := DeferredInfo{
 		Deferred:    []string{"mcp__browser__navigate", "mcp__secret__do"},
 		GlobalNames: []string{"mcp__browser__navigate"}, // secret gated → excluded
@@ -61,10 +61,10 @@ func TestSeedUnlockFromHistory(t *testing.T) {
 			skillCall("recon"),
 		}},
 	}
-	var got []string
-	seedUnlockFromHistory(msgs, func(name string) { got = append(got, name) })
-	if strings.Join(got, ",") != "browsing,recon" {
-		t.Fatalf("unlocked=%v want [browsing recon]", got)
+	got := &skillUnlockCollector{}
+	seedUnlockFromHistory(msgs, got)
+	if strings.Join(got.names, ",") != "browsing,recon" {
+		t.Fatalf("unlocked=%v want [browsing recon]", got.names)
 	}
 	seedUnlockFromHistory(msgs, nil) // nil → no-op, no panic
 }

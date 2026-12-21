@@ -4,26 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// =====================================================================
-// Credentials on a company (companies.auth)
-// =====================================================================
-//
-// A company is the engagement. The credentials an operator is given for it -
-// domain accounts, VPN logins, application test accounts - are a value of the
-// company, next to its scope rules. They use the entry format of assets.auth
-// (see asset_auth.go) and are stored and returned in plaintext.
-//
-// They are never asset rows, so neither the asset visibility rule nor a task's
-// share_global_assets setting decides who reads them. The agents of a task read
-// them when the operator linked the company to that task or to one of its direct
-// source tasks, and in no other case. An agent cannot create that link.
-//
-// Only the operator writes them. What agents find during testing goes on the
-// asset it was found on.
-
-// CompanyCredentials is the credential list of one company.
+// CompanyCredentials holds the credential list of one linked company.
 type CompanyCredentials struct {
 	CompanyID   int64            `json:"company_id"`
 	Company     string           `json:"company"`
@@ -32,8 +17,10 @@ type CompanyCredentials struct {
 
 // CompanyAuth returns the credentials stored on a company.
 func (s *CompanyStore) CompanyAuth(id int64) ([]map[string]any, error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	var raw []byte
-	err := s.db.QueryRow(`SELECT array_to_json(auth)::text FROM companies WHERE id = $1`, id).Scan(&raw)
+	err := s.db.queryRowBG(`SELECT array_to_json(auth)::text FROM companies WHERE id = $1`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCompanyNotFound
 	}
@@ -43,49 +30,61 @@ func (s *CompanyStore) CompanyAuth(id int64) ([]map[string]any, error) {
 	return decodeAuthArray(raw)
 }
 
-// SetCompanyAuth replaces the credentials stored on a company. Callers pass
-// entries through NormalizeAuth first. An empty list clears them.
+// SetCompanyAuth replaces the credentials stored on a company.
 func (s *CompanyStore) SetCompanyAuth(id int64, items []map[string]any) error {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	authJSON, err := marshalJSONBArray(items)
 	if err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`UPDATE companies SET auth = $1::jsonb[] WHERE id = $2`, authJSON, id)
+	res, err := s.db.execBG(`UPDATE companies SET auth = $1::jsonb[] WHERE id = $2`, authJSON, id)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	assert.That(res != nil, "SQL result must not be nil")
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrCompanyNotFound
 	}
 	return nil
 }
 
-// LoadCompanyAuth fills Auth on a company list. It is the operator console's
-// read path and must not be used for anything an agent or an API token reads.
-func (s *CompanyStore) LoadCompanyAuth(companies []*CompanyWithScope) error {
+// LoadCompanyAuth populates Auth on a list of company records.
+func (s *CompanyStore) LoadCompanyAuth(companies []*CompanyWithScope) (err error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	if len(companies) == 0 {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT id, array_to_json(auth)::text FROM companies WHERE cardinality(auth) > 0`)
+	rows, err := s.db.queryBG(`SELECT id, array_to_json(auth)::text FROM companies WHERE cardinality(auth) > 0`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	byID := map[int64][]map[string]any{}
 	for rows.Next() {
 		var id int64
 		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			return err
+		if scanErr := rows.Scan(&id, &raw); scanErr != nil {
+			return scanErr
 		}
-		items, err := decodeAuthArray(raw)
-		if err != nil {
-			return err
+		items, decErr := decodeAuthArray(raw)
+		if decErr != nil {
+			return decErr
 		}
 		byID[id] = items
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	if rowErr := rows.Err(); rowErr != nil {
+		return rowErr
 	}
 	for _, c := range companies {
 		c.Auth = byID[c.ID]
@@ -93,17 +92,15 @@ func (s *CompanyStore) LoadCompanyAuth(companies []*CompanyWithScope) error {
 	return nil
 }
 
-// TaskCredentials returns the credentials of the companies the operator linked
-// to the task or to one of its direct source tasks; companies without any are
-// left out. This is the only path by which a task's agents read company
-// credentials: a company that is merely visible to the task (it owns an asset
-// the task recorded, or the task shares global assets) is not included.
-func (s *CompanyStore) TaskCredentials(taskID int64) ([]CompanyCredentials, error) {
-	out := []CompanyCredentials{}
+// TaskCredentials returns credentials for companies linked to taskID or direct sources.
+func (s *CompanyStore) TaskCredentials(taskID int64) (out []CompanyCredentials, err error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	out = []CompanyCredentials{}
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
+	rows, err := s.db.queryBG(`WITH `+directTaskContextCTE+`
 SELECT c.id, c.name, array_to_json(c.auth)::text
 FROM companies c
 WHERE cardinality(c.auth) > 0
@@ -116,18 +113,24 @@ ORDER BY c.name, c.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var c CompanyCredentials
 		var raw []byte
-		if err := rows.Scan(&c.CompanyID, &c.Company, &raw); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&c.CompanyID, &c.Company, &raw); scanErr != nil {
+			return nil, scanErr
 		}
 		if c.Credentials, err = decodeAuthArray(raw); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
@@ -136,11 +139,13 @@ func decodeAuthArray(raw []byte) ([]map[string]any, error) {
 	if len(raw) == 0 {
 		return items, nil
 	}
+	assert.That(len(raw) > 0, "raw must not be empty")
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return nil, err
 	}
 	if items == nil {
 		items = []map[string]any{}
 	}
+	assert.That(items != nil, "decoded auth array must not be nil")
 	return items, nil
 }

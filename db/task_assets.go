@@ -7,8 +7,11 @@ import (
 	"net"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
+// Task asset update limits and default source labels.
 const (
 	MaxTaskAssetMutationCount = 100
 	MaxTaskAssetSummaryRunes  = 500
@@ -16,23 +19,21 @@ const (
 	manualTaskScopeSummary    = "Added manually by the user on the Test assets page"
 )
 
-var (
-	ErrTaskAssetInvalid       = errors.New("invalid task asset association")
-	ErrTaskAssetTaskNotFound  = errors.New("task not found")
-	ErrTaskAssetAssetNotFound = errors.New("asset not found")
+// Sentinel errors returned by task asset link operations.
+const (
+	ErrTaskAssetInvalid       = sentinelError("invalid task asset association")
+	ErrTaskAssetTaskNotFound  = sentinelError("task not found")
+	ErrTaskAssetAssetNotFound = sentinelError("asset not found")
 )
 
-// TaskAssetMutation summarizes one attach request. Attached counts newly added
-// associations; Existing counts requested assets that were already on the task.
+// TaskAssetMutation summarizes one attach request.
 type TaskAssetMutation struct {
 	Requested int `json:"requested"`
 	Attached  int `json:"attached"`
 	Existing  int `json:"existing"`
 }
 
-// TaskAssetScopeMutation summarizes one free-form scope registration. Domain
-// and IP entries create or reuse global assets; every entry also becomes an
-// idempotent task_scope row.
+// TaskAssetScopeMutation summarizes one free-form scope add request.
 type TaskAssetScopeMutation struct {
 	Requested      int `json:"requested"`
 	AssetsLinked   int `json:"assets_linked"`
@@ -58,6 +59,7 @@ func normalizeTaskAssetIDs(ids []int64) ([]int64, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("%w: asset_ids is required", ErrTaskAssetInvalid)
 	}
+	assert.That(len(ids) > 0, "ids must not be empty")
 	seen := make(map[int64]struct{}, len(ids))
 	normalized := make([]int64, 0, len(ids))
 	for _, id := range ids {
@@ -73,10 +75,12 @@ func normalizeTaskAssetIDs(ids []int64) ([]int64, error) {
 			return nil, fmt.Errorf("%w: at most %d assets per request", ErrTaskAssetInvalid, MaxTaskAssetMutationCount)
 		}
 	}
+	assert.That(len(normalized) > 0, "length invariant failed: len(normalized) > 0")
+	assert.That(len(normalized) <= MaxTaskAssetMutationCount, "length invariant failed: len(normalized) <= MaxTaskAssetMutationCount")
 	return normalized, nil
 }
 
-func normalizeTaskAssetSource(source, summary string) (string, string, error) {
+func normalizeTaskAssetSource(source, summary string) (normSource, normSummary string, err error) {
 	source = strings.TrimSpace(strings.ToLower(source))
 	if source == "" {
 		source = defaultTaskAssetSource
@@ -85,12 +89,14 @@ func normalizeTaskAssetSource(source, summary string) (string, string, error) {
 	if utf8.RuneCountInString(summary) > MaxTaskAssetSummaryRunes {
 		return "", "", fmt.Errorf("%w: source summary exceeds %d characters", ErrTaskAssetInvalid, MaxTaskAssetSummaryRunes)
 	}
+	assert.That(source != "", "normalized task asset source must not be empty")
 	return source, summary, nil
 }
 
-// SetTaskAssetSource improves the generic trigger-created provenance for one
-// existing task association. It never creates or deletes an asset.
+// SetTaskAssetSource updates source metadata for an active task-asset link.
 func (s *AssetStore) SetTaskAssetSource(taskID, assetID int64, source, summary string, sourceNodeID *int64) error {
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	assert.That(s != nil, "asset store must not be nil")
 	if taskID <= 0 || assetID <= 0 {
 		return fmt.Errorf("%w: task and asset ids must be positive", ErrTaskAssetInvalid)
 	}
@@ -110,9 +116,9 @@ SET source=EXCLUDED.source,
     source_node_id=COALESCE(EXCLUDED.source_node_id, task_asset_links.source_node_id)`
 	var result sql.Result
 	if s.tx != nil {
-		result, err = s.tx.Exec(query, taskID, assetID, source, summary, sourceNodeID)
+		result, err = s.db.txExec(s.tx, query, taskID, assetID, source, summary, sourceNodeID)
 	} else {
-		result, err = s.db.Exec(query, taskID, assetID, source, summary, sourceNodeID)
+		result, err = s.db.execBG(query, taskID, assetID, source, summary, sourceNodeID)
 	}
 	if err != nil {
 		return err
@@ -124,124 +130,66 @@ SET source=EXCLUDED.source,
 	if rows == 0 {
 		return fmt.Errorf("%w: task or asset association does not exist", ErrTaskAssetInvalid)
 	}
+	assert.That(rows > 0, "updated task asset source must affect a row")
 	return nil
 }
 
-// RegisterTaskAssetScopes accepts the same structured scope rules as enterprise
-// assets. The entire request is atomic: invalid input or any storage failure
-// leaves both global assets and task scope unchanged.
-func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) (TaskAssetScopeMutation, error) {
-	mutation := TaskAssetScopeMutation{Requested: len(inputs)}
+func parseTaskAssetScopeInputs(taskID int64, inputs []ScopeInput) ([]ParsedScope, error) {
 	if taskID <= 0 {
-		return mutation, fmt.Errorf("%w: task id must be positive", ErrTaskAssetInvalid)
+		return nil, fmt.Errorf("%w: task id must be positive", ErrTaskAssetInvalid)
 	}
 	if len(inputs) == 0 {
-		return mutation, fmt.Errorf("%w: scope is required", ErrTaskAssetInvalid)
+		return nil, fmt.Errorf("%w: scope is required", ErrTaskAssetInvalid)
 	}
+	assert.That(len(inputs) > 0, "inputs must not be empty")
 	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
-		return mutation, fmt.Errorf("%w: %v", ErrTaskAssetInvalid, err)
+		return nil, fmt.Errorf("%w: %w", ErrTaskAssetInvalid, err)
 	}
 	parsed := make([]ParsedScope, 0, len(inputs))
 	for index, input := range inputs {
 		rule, err := ParseScopeInput(input)
 		if err != nil {
-			return mutation, fmt.Errorf("%w: scope rule %d is invalid: %v", ErrTaskAssetInvalid, index+1, err)
+			return nil, fmt.Errorf("%w: scope rule %d is invalid: %w", ErrTaskAssetInvalid, index+1, err)
 		}
 		parsed = append(parsed, rule)
 	}
 	if err := validateParsedScopeBounds(parsed); err != nil {
-		return mutation, fmt.Errorf("%w: %v", ErrTaskAssetInvalid, err)
+		return nil, fmt.Errorf("%w: %w", ErrTaskAssetInvalid, err)
 	}
+	assert.That(len(parsed) == len(inputs), "parsed scope count must match inputs")
+	return parsed, nil
+}
 
-	tx, err := s.db.Begin()
+// RegisterTaskAssetScopes atomically creates or links assets and adds task scope rows.
+func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) (TaskAssetScopeMutation, error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	mutation := TaskAssetScopeMutation{Requested: len(inputs)}
+	parsed, err := parseTaskAssetScopeInputs(taskID, inputs)
 	if err != nil {
 		return mutation, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	tx, err := s.db.beginBG()
+	if err != nil {
+		return mutation, err
+	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if err := lockCompanyScopeMutation(s.db.reqCtx, tx); err != nil {
 		return mutation, err
 	}
 	var taskExists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
+	if err := s.db.txQueryRow(tx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
 		return mutation, err
 	}
 	if !taskExists {
 		return mutation, ErrTaskAssetTaskNotFound
 	}
-
 	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
 	for _, rule := range parsed {
-		taskScope := TaskScope{
-			TaskID: taskID,
-			Source: "manual",
-			Reason: manualTaskScopeSummary,
-		}
-		var assetID int64
-		switch rule.Kind {
-		case "domain":
-			taskScope.Kind = "root_domain"
-			taskScope.Domain = rule.Domain
-			var alreadyLinked bool
-			err := tx.QueryRow(`SELECT id, $2=ANY(task_ids) FROM assets WHERE type='root_domain' AND domain=$1`, rule.Domain, taskID).
-				Scan(&assetID, &alreadyLinked)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return mutation, err
-			}
-			assetID, err = scoped.UpsertRootDomain(UpsertRootDomainReq{Domain: rule.Domain, TaskID: taskID})
-			if err != nil {
-				return mutation, err
-			}
-			if alreadyLinked {
-				mutation.AssetsExisting++
-			} else {
-				mutation.AssetsLinked++
-			}
-		case "ip":
-			taskScope.Kind = "ip"
-			taskScope.Net = rule.Net
-			ip, _, parseErr := net.ParseCIDR(rule.Net)
-			if parseErr != nil {
-				return mutation, fmt.Errorf("%w: invalid IP: %s", ErrTaskAssetInvalid, rule.Raw)
-			}
-			ipValue := ip.String()
-			var alreadyLinked bool
-			err := tx.QueryRow(`SELECT id, $2=ANY(task_ids) FROM assets WHERE type='ip' AND ip=$1`, ipValue, taskID).
-				Scan(&assetID, &alreadyLinked)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return mutation, err
-			}
-			assetID, err = scoped.UpsertIP(UpsertIPReq{IP: ipValue, TaskID: taskID})
-			if err != nil {
-				return mutation, err
-			}
-			if alreadyLinked {
-				mutation.AssetsExisting++
-			} else {
-				mutation.AssetsLinked++
-			}
-		case "cidr":
-			taskScope.Kind = "cidr"
-			taskScope.Net = rule.Net
-		case "icp", "keyword":
-			taskScope.Kind = rule.Kind
-			taskScope.Value = rule.Value
-		default:
-			return mutation, fmt.Errorf("%w: unsupported scope kind %q", ErrTaskAssetInvalid, rule.Kind)
-		}
-
-		if assetID > 0 {
-			if err := scoped.SetTaskAssetSource(taskID, assetID, "manual", manualTaskScopeSummary, nil); err != nil {
-				return mutation, err
-			}
-		}
-		inserted, err := scoped.upsertTaskScopeResult(taskScope)
-		if err != nil {
-			return mutation, err
-		}
-		if inserted {
-			mutation.ScopesAdded++
-		} else {
-			mutation.ScopesExisting++
+		if applyErr := applyTaskAssetScopeRule(tx, scoped, taskID, rule, &mutation); applyErr != nil {
+			return mutation, applyErr
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -250,9 +198,116 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 	return mutation, nil
 }
 
-// AttachAssetsToTask associates existing global assets with one live task and
-// records an operator-authored source summary. Global asset rows are retained.
+func applyTaskAssetScopeRule(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, mutation *TaskAssetScopeMutation) error {
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(scoped != nil, "scoped must not be nil")
+	assert.That(mutation != nil, "mutation summary must not be nil")
+	taskScope := TaskScope{TaskID: taskID, Source: "manual", Reason: manualTaskScopeSummary}
+	assetID, err := upsertScopeRuleAsset(tx, scoped, taskID, rule, &taskScope, mutation)
+	if err != nil {
+		return err
+	}
+	if assetID > 0 {
+		if setErr := scoped.SetTaskAssetSource(taskID, assetID, "manual", manualTaskScopeSummary, nil); setErr != nil {
+			return setErr
+		}
+	}
+	inserted, err := scoped.upsertTaskScopeResult(taskScope)
+	if err != nil {
+		return err
+	}
+	if inserted {
+		mutation.ScopesAdded++
+	} else {
+		mutation.ScopesExisting++
+	}
+	return nil
+}
+
+func upsertScopeRuleAsset(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, taskScope *TaskScope, mutation *TaskAssetScopeMutation) (int64, error) {
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(scoped != nil, "scoped must not be nil")
+	assert.That(taskScope != nil, "taskScope must not be nil")
+	assert.That(mutation != nil, "mutation must not be nil")
+	switch rule.Kind {
+	case "domain":
+		taskScope.Kind = "root_domain"
+		taskScope.Domain = rule.Domain
+		return upsertScopedRootDomain(tx, scoped, taskID, rule.Domain, mutation)
+	case "ip":
+		taskScope.Kind = "ip"
+		taskScope.Net = rule.Net
+		return upsertScopedIP(tx, scoped, taskID, rule, mutation)
+	case "cidr":
+		taskScope.Kind = "cidr"
+		taskScope.Net = rule.Net
+		return 0, nil
+	case "icp", "keyword":
+		taskScope.Kind = rule.Kind
+		taskScope.Value = rule.Value
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported scope kind %q", ErrTaskAssetInvalid, rule.Kind)
+	}
+}
+
+func upsertScopedRootDomain(tx *sql.Tx, scoped *AssetStore, taskID int64, domain string, mutation *TaskAssetScopeMutation) (int64, error) {
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(scoped != nil, "scoped must not be nil")
+	assert.That(mutation != nil, "mutation must not be nil")
+	var assetID int64
+	var alreadyLinked bool
+	err := txQueryRowBG(tx, `SELECT id, $2=ANY(task_ids) FROM assets WHERE type='root_domain' AND domain=$1`, domain, taskID).
+		Scan(&assetID, &alreadyLinked)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	assetID, err = scoped.UpsertRootDomain(UpsertRootDomainReq{Domain: domain, TaskID: taskID})
+	if err != nil {
+		return 0, err
+	}
+	if alreadyLinked {
+		mutation.AssetsExisting++
+	} else {
+		mutation.AssetsLinked++
+	}
+	assert.That(assetID > 0, "upserted root domain ID must be positive")
+	return assetID, nil
+}
+
+func upsertScopedIP(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, mutation *TaskAssetScopeMutation) (int64, error) {
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(scoped != nil, "scoped must not be nil")
+	assert.That(mutation != nil, "mutation must not be nil")
+	ip, _, parseErr := net.ParseCIDR(rule.Net)
+	if parseErr != nil {
+		return 0, fmt.Errorf("%w: invalid IP: %s", ErrTaskAssetInvalid, rule.Raw)
+	}
+	ipValue := ip.String()
+	var assetID int64
+	var alreadyLinked bool
+	err := txQueryRowBG(tx, `SELECT id, $2=ANY(task_ids) FROM assets WHERE type='ip' AND ip=$1`, ipValue, taskID).
+		Scan(&assetID, &alreadyLinked)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	assetID, err = scoped.UpsertIP(UpsertIPReq{IP: ipValue, TaskID: taskID})
+	if err != nil {
+		return 0, err
+	}
+	if alreadyLinked {
+		mutation.AssetsExisting++
+	} else {
+		mutation.AssetsLinked++
+	}
+	assert.That(assetID > 0, "upserted IP asset ID must be positive")
+	return assetID, nil
+}
+
+// AttachAssetsToTask links global assets to one active task with a manual summary.
 func (s *AssetStore) AttachAssetsToTask(taskID int64, assetIDs []int64, sourceSummary string) (TaskAssetMutation, error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	var mutation TaskAssetMutation
 	assetIDs, err := normalizeTaskAssetIDs(assetIDs)
 	if err != nil {
@@ -266,44 +321,18 @@ func (s *AssetStore) AttachAssetsToTask(taskID int64, assetIDs []int64, sourceSu
 		return mutation, fmt.Errorf("%w: source_summary is required", ErrTaskAssetInvalid)
 	}
 	mutation.Requested = len(assetIDs)
-	tx, err := s.db.Begin()
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	tx, err := s.db.beginBG()
 	if err != nil {
 		return mutation, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-
-	var taskExists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	existing, err := verifyAttachTargets(tx, taskID, assetIDs)
+	if err != nil {
 		return mutation, err
 	}
-	if !taskExists {
-		return mutation, ErrTaskAssetTaskNotFound
-	}
-	var found, existing int
-	if err := tx.QueryRow(`
-SELECT count(*), count(*) FILTER (WHERE $1=ANY(task_ids))
-FROM assets WHERE id=ANY($2::bigint[])`, taskID, assetIDs).Scan(&found, &existing); err != nil {
-		return mutation, err
-	}
-	if found != len(assetIDs) {
-		return mutation, ErrTaskAssetAssetNotFound
-	}
-	// Order matters: this UPDATE fires trg_assets_task_links, which creates the
-	// link rows with the generic source='system'. The INSERT below must stay
-	// after it so the operator-authored 'manual' provenance wins; swapping the
-	// two statements silently degrades every manual attach back to 'system'.
-	if _, err := tx.Exec(`
-UPDATE assets
-SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END
-WHERE id=ANY($2::bigint[])`, taskID, assetIDs); err != nil {
-		return mutation, err
-	}
-	if _, err := tx.Exec(`
-INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
-SELECT $1, id, 'manual', $3 FROM assets WHERE id=ANY($2::bigint[])
-ON CONFLICT (task_id, asset_id) DO UPDATE
-SET source='manual', source_summary=EXCLUDED.source_summary, source_node_id=NULL`,
-		taskID, assetIDs, sourceSummary); err != nil {
+	if err := linkAssetsInTx(tx, taskID, assetIDs, sourceSummary); err != nil {
 		return mutation, err
 	}
 	mutation.Existing = existing
@@ -311,18 +340,60 @@ SET source='manual', source_summary=EXCLUDED.source_summary, source_node_id=NULL
 	return mutation, tx.Commit()
 }
 
-// DetachAssetFromTask removes only the task association. The global asset and
-// exploration anchors remain available for historical blackboard auditing.
+func verifyAttachTargets(tx *sql.Tx, taskID int64, assetIDs []int64) (int, error) {
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(len(assetIDs) > 0, "asset IDs must not be empty")
+	var taskExists bool
+	if err := txQueryRowBG(tx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
+		return 0, err
+	}
+	if !taskExists {
+		return 0, ErrTaskAssetTaskNotFound
+	}
+	var found, existing int
+	if err := txQueryRowBG(tx, `
+SELECT count(*), count(*) FILTER (WHERE $1=ANY(task_ids))
+FROM assets WHERE id=ANY($2::bigint[])`, taskID, assetIDs).Scan(&found, &existing); err != nil {
+		return 0, err
+	}
+	if found != len(assetIDs) {
+		return 0, ErrTaskAssetAssetNotFound
+	}
+	return existing, nil
+}
+
+func linkAssetsInTx(tx *sql.Tx, taskID int64, assetIDs []int64, sourceSummary string) error {
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(sourceSummary != "", "source summary must not be empty")
+	if _, err := txExecBG(tx, `
+UPDATE assets
+SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END
+WHERE id=ANY($2::bigint[])`, taskID, assetIDs); err != nil {
+		return err
+	}
+	_, err := txExecBG(tx, `
+INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
+SELECT $1, id, 'manual', $3 FROM assets WHERE id=ANY($2::bigint[])
+ON CONFLICT (task_id, asset_id) DO UPDATE
+SET source='manual', source_summary=EXCLUDED.source_summary, source_node_id=NULL`,
+		taskID, assetIDs, sourceSummary)
+	return err
+}
+
+// DetachAssetFromTask removes the link between a task and an asset.
 func (s *AssetStore) DetachAssetFromTask(taskID, assetID int64) (bool, error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	if taskID <= 0 || assetID <= 0 {
 		return false, fmt.Errorf("%w: task and asset ids must be positive", ErrTaskAssetInvalid)
 	}
 	var detachedID int64
-	err := s.db.QueryRow(`
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	err := s.db.queryRowBG(`
 UPDATE assets SET task_ids=array_remove(task_ids,$1)
 WHERE id=$2 AND $1=ANY(task_ids)
 RETURNING id`, taskID, assetID).Scan(&detachedID)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
@@ -331,30 +402,38 @@ RETURNING id`, taskID, assetID).Scan(&detachedID)
 	return detachedID == assetID, nil
 }
 
-func (s *AssetStore) hydrateTaskAssetSources(taskID int64, assets []*Asset) error {
+func (s *AssetStore) hydrateTaskAssetSources(taskID int64, assets []*Asset) (err error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	if len(assets) == 0 {
 		return nil
 	}
+	assert.That(len(assets) > 0, "assets must not be empty")
 	ids := make([]int64, 0, len(assets))
 	byID := make(map[int64]*Asset, len(assets))
 	for _, asset := range assets {
 		ids = append(ids, asset.ID)
 		byID[asset.ID] = asset
 	}
-	rows, err := s.db.Query(`
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	rows, err := s.db.queryBG(`
 SELECT asset_id, source, source_summary, source_node_id
 FROM task_asset_links
 WHERE task_id=$1 AND asset_id=ANY($2::bigint[])`, taskID, ids)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var assetID int64
 		var source, summary string
 		var sourceNodeID sql.NullInt64
-		if err := rows.Scan(&assetID, &source, &summary, &sourceNodeID); err != nil {
-			return err
+		if scanErr := rows.Scan(&assetID, &source, &summary, &sourceNodeID); scanErr != nil {
+			return scanErr
 		}
 		if asset := byID[assetID]; asset != nil {
 			asset.TaskSource = source
@@ -365,14 +444,15 @@ WHERE task_id=$1 AND asset_id=ANY($2::bigint[])`, taskID, ids)
 			}
 		}
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
 	return rows.Err()
 }
 
-// IntentAssets returns all local worker targets plus immutable targets from the
-// task's direct sources. Inherited non-terminal intents remain hidden, matching
-// the existing source-aware session contract.
-func (s *AssetStore) IntentAssets(taskID int64) ([]IntentAsset, error) {
-	rows, err := s.db.Query(`
+// IntentAssets returns assets anchored to intents in taskID and its direct sources.
+func (s *AssetStore) IntentAssets(taskID int64) (out []IntentAsset, err error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	rows, err := s.db.queryBG(`
 WITH context AS (
     SELECT task.id AS task_id, task.exploration_id, false AS inherited
     FROM tasks task
@@ -406,14 +486,18 @@ ORDER BY context.inherited, intent.id DESC, asset.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []IntentAsset{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []IntentAsset{}
 	for rows.Next() {
 		var asset IntentAsset
 		var sourceNodeID sql.NullInt64
-		if err := rows.Scan(&asset.IntentID, &asset.AssetID, &asset.Type, &asset.Label,
-			&asset.Source, &asset.SourceSummary, &sourceNodeID, &asset.SourceTaskID, &asset.Inherited); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&asset.IntentID, &asset.AssetID, &asset.Type, &asset.Label,
+			&asset.Source, &asset.SourceSummary, &sourceNodeID, &asset.SourceTaskID, &asset.Inherited); scanErr != nil {
+			return nil, scanErr
 		}
 		if sourceNodeID.Valid {
 			id := sourceNodeID.Int64

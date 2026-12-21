@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 // helper: intent/fact node
@@ -76,12 +76,8 @@ func TestDebounce_RecentlyCooledNotEligible(t *testing.T) {
 	}
 }
 
-// §3.1: a SETTLED hub kept hot only by ancestry to a live descendant (the real
-// grap.log shape — exhausted/done intents with one live branch), whose OTHER
-// children are flat dead leaves. Those leaves share the hot hub as parent, have
-// no cold↔cold edges, yet must group (not stay singletons). Note: were the hub
-// itself live (running), rule 1 would force its facts hot — that is a different
-// case; here the hub is exhausted and hot only via the 50→77 live branch.
+// A settled hub stays hot through one live child branch, and its dead leaf
+// children share that parent without cold edges. Rule 2 groups those leaves.
 func TestGrouping_SharedParentRescuesFlatFanout(t *testing.T) {
 	// hub(50) exhausted, hot via live descendant 77; dead cold facts 51..54.
 	nodes := []cgNode{intent(50, "exhausted"), intent(77, "running")}
@@ -102,7 +98,7 @@ func TestGrouping_SharedParentRescuesFlatFanout(t *testing.T) {
 	}
 	elig := g.eligibleCold(structCold, stamps, 100, defaultColdParams())
 	blocks := g.group(elig, defaultColdParams())
-	// rule① alone would leave 51..54 as 4 singletons; rule② groups them into 1.
+	// Rule 1 leaves 51..54 as singletons; rule 2 groups them into one block.
 	if len(blocks) != 1 {
 		t.Fatalf("expected 1 shared-parent block, got %d: %+v", len(blocks), blocks)
 	}
@@ -133,8 +129,7 @@ func TestGrouping_LoneColdChildStaysSingleton(t *testing.T) {
 	}
 }
 
-// §5.3: signature is stable under reordering and changes when a member's
-// content_version bumps.
+// Signature stays stable across member order changes and updates on content version bumps.
 func TestSignature_StableAndVersionSensitive(t *testing.T) {
 	b := block{Members: []int64{12, 28, 41}, Anchors: []int64{50}}
 	cv := map[int64]int{12: 0, 28: 0, 41: 0, 50: 0}

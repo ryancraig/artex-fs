@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	pgdb "github.com/Autumn-27/artex/db"
+	pgdb "github.com/ryancraig/lantern/db"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -128,7 +128,7 @@ func (s *Server) backupExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !backupMu.TryLock() {
-		w.Header().Set("X-Artex-Error-Code", "backup_busy")
+		w.Header().Set("X-Lantern-Error-Code", "backup_busy")
 		writeProductError(w, 409, "backup_busy", "a backup or restore is already in progress", nil)
 		return
 	}
@@ -140,11 +140,11 @@ func (s *Server) backupExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if active > 0 {
-		w.Header().Set("X-Artex-Error-Code", "backup_active_tasks")
+		w.Header().Set("X-Lantern-Error-Code", "backup_active_tasks")
 		writeProductError(w, 409, "backup_active_tasks", "there are running or queued tasks that are not paused; pause them or wait for them to finish before downloading a backup", map[string]any{"count": active})
 		return
 	}
-	name := "artex-backup-" + time.Now().Format("20060102-150405") + ".tar.zst"
+	name := "lantern-backup-" + time.Now().Format("20060102-150405") + ".tar.zst"
 	w.Header().Set("Content-Type", "application/zstd")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
@@ -175,34 +175,14 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 	if chunkMax <= 0 {
 		chunkMax = 8 << 20
 	}
-	var copyBuf []byte
-	err = s.m.pg.DumpTables(ctx, func(table pgdb.BackupTable, copyTo func(io.Writer) (int64, error)) error {
-		cw := copyChunkWriter{
-			tw:       tw,
-			encoder:  encoder,
-			flusher:  flusher,
-			table:    table.Name,
-			modTime:  manifest.CreatedAt,
-			buf:      copyBuf[:0],
-			chunkMax: chunkMax,
-		}
-		rows, copyErr := copyTo(&cw)
-		if copyErr != nil {
-			return copyErr
-		}
-		parts, err := cw.finish()
-		if err != nil {
-			return err
-		}
-		copyBuf = cw.buf[:0]
-		table.Rows = rows
-		entry := backupTableEntry{BackupTable: table}
-		if parts > 1 {
-			entry.Parts = parts
-		}
-		manifest.Tables = append(manifest.Tables, entry)
-		return nil
-	})
+	emitter := &backupStreamEmitter{
+		tw:       tw,
+		encoder:  encoder,
+		flusher:  flusher,
+		manifest: &manifest,
+		chunkMax: chunkMax,
+	}
+	err = s.m.pg.DumpTables(ctx, emitter)
 	if err != nil {
 		return err
 	}
@@ -227,6 +207,11 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 			flusher.Flush()
 		}
 	}
+	dataRoot, err := os.OpenRoot(s.m.dir)
+	if err != nil {
+		return err
+	}
+	defer dataRoot.Close()
 	err = walkBackupTree(s.m.dir, func(relative string, info fs.FileInfo) (bool, error) {
 		if !strings.Contains(relative, "/") {
 			if strings.HasPrefix(relative, ".") {
@@ -237,26 +222,32 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 		if backupSkipped[relative] || (snapshot != "" && relative == backupTrafficIndex) {
 			return false, nil
 		}
-		return true, addBackupEntry(tw, filepath.Join(s.m.dir, filepath.FromSlash(relative)), "files/"+relative, info)
+		return true, addBackupEntryFromRoot(tw, dataRoot, relative, "files/"+relative, info)
 	})
 	if err != nil {
 		return err
 	}
 	if s.skillDir != "" {
-		err = walkBackupTree(s.skillDir, func(relative string, info fs.FileInfo) (bool, error) {
-			if strings.HasPrefix(relative, ".") {
-				return false, nil
-			}
-			if !strings.Contains(relative, "/") {
-				if !info.IsDir() {
+		skillRoot, serr := os.OpenRoot(s.skillDir)
+		if serr == nil {
+			defer skillRoot.Close()
+			err = walkBackupTree(s.skillDir, func(relative string, info fs.FileInfo) (bool, error) {
+				if strings.HasPrefix(relative, ".") {
 					return false, nil
 				}
-				manifest.Skills = append(manifest.Skills, relative)
+				if !strings.Contains(relative, "/") {
+					if !info.IsDir() {
+						return false, nil
+					}
+					manifest.Skills = append(manifest.Skills, relative)
+				}
+				return true, addBackupEntryFromRoot(tw, skillRoot, relative, "skills/"+relative, info)
+			})
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
 			}
-			return true, addBackupEntry(tw, filepath.Join(s.skillDir, filepath.FromSlash(relative)), "skills/"+relative, info)
-		})
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return serr
 		}
 	}
 	raw, err := json.MarshalIndent(manifest, "", "  ")
@@ -401,6 +392,41 @@ func addBackupFile(tw *tar.Writer, path, name string) error {
 	return addBackupEntry(tw, path, name, info)
 }
 
+func addBackupEntryFromRoot(tw *tar.Writer, root *os.Root, rel, name string, info fs.FileInfo) error {
+	header, err := tar.FileInfoHeader(info, "")
+	if err != nil {
+		return err
+	}
+	header.Name = name
+	header.Uname, header.Gname = "", ""
+	if info.IsDir() {
+		header.Name += "/"
+		return tw.WriteHeader(header)
+	}
+	// Open through os.Root to prevent symlink-swap TOCTOU escapes (GHSA-mq67-2pqw-xhc6).
+	input, err := root.Open(filepath.FromSlash(rel))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // removed between listing and opening
+	}
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	openedInfo, err := input.Stat()
+	if err != nil {
+		return err
+	}
+	if !openedInfo.Mode().IsRegular() {
+		return nil
+	}
+	header.Size = openedInfo.Size()
+	if err := tw.WriteHeader(header); err != nil {
+		return err
+	}
+	_, err = io.CopyN(tw, input, header.Size)
+	return err
+}
+
 func addBackupEntry(tw *tar.Writer, path, name string, info fs.FileInfo) error {
 	header, err := tar.FileInfoHeader(info, "")
 	if err != nil {
@@ -436,10 +462,6 @@ func (s *Server) backupRestore(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
-	if _, running := updHub.snapshot(); running {
-		writeProductError(w, 409, "backup_update_running", "an update is in progress; the backup cannot be restored now", nil)
-		return
-	}
 	if !backupMu.TryLock() {
 		writeProductError(w, 409, "backup_busy", "a backup or restore is already in progress", nil)
 		return
@@ -455,7 +477,7 @@ func (s *Server) backupRestore(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"ok": true, "restore_id": restoreID, "version": manifest.Version, "created_at": manifest.CreatedAt})
 	go func() {
 		time.Sleep(500 * time.Millisecond)
-		requestRestart()
+		s.requestRestart()
 	}()
 }
 
@@ -491,6 +513,15 @@ func (s *Server) stageBackupUpload(ctx context.Context, body io.Reader) (*backup
 	restoreID := newBackupRestoreID()
 	if err := os.WriteFile(filepath.Join(upload, backupRestoreIDFile), []byte(restoreID), archiveFileMode); err != nil {
 		return nil, "", err
+	}
+	if s.keyDir != "" && len(s.jwtKey) > 0 {
+		rawManifest, rerr := os.ReadFile(filepath.Join(upload, backupManifestName))
+		if rerr != nil {
+			return nil, "", fmt.Errorf("read staged manifest for HMAC: %w", rerr)
+		}
+		if herr := WriteRestoreHMAC(s.keyDir, s.jwtKey, rawManifest); herr != nil {
+			return nil, "", fmt.Errorf("write restore HMAC: %w", herr)
+		}
 	}
 	pending := filepath.Join(s.m.dir, backupPendingDir)
 	oldPending := upload + "-old"
@@ -568,16 +599,15 @@ func singleElement(name string) bool {
 	return name != "" && filepath.IsLocal(name) && !strings.ContainsAny(name, `/\`)
 }
 
-// ApplyPendingRestore installs a backup staged by the restore endpoint. main
-// calls it before anything opens the data directory or the database. It returns
-// nil when nothing was pending.
-//
-// Steps are resumable: the database transaction is marked done inside the
-// pending directory, and each top-level entry is moved aside and replaced one
-// rename at a time, so a crash at any point is finished by the next boot. A
-// database failure leaves current data untouched and parks the package in
-// .restore-failed for inspection.
+// ApplyPendingRestore installs a backup staged by the restore endpoint without
+// HMAC verification (retained for unit tests without a key directory).
 func ApplyPendingRestore(dataDir, skillDir string) (*BackupRestoreResult, error) {
+	return ApplyPendingRestoreSigned(dataDir, skillDir, "")
+}
+
+// ApplyPendingRestoreSigned verifies the staged restore manifest against the
+// HMAC stored in keyDir (when non-empty) before applying the backup.
+func ApplyPendingRestoreSigned(dataDir, skillDir, keyDir string) (*BackupRestoreResult, error) {
 	if abs, err := filepath.Abs(dataDir); err == nil {
 		dataDir = abs
 	}
@@ -595,7 +625,14 @@ func ApplyPendingRestore(dataDir, skillDir string) (*BackupRestoreResult, error)
 	if rawID, err := os.ReadFile(filepath.Join(pending, backupRestoreIDFile)); err == nil {
 		result.ID = strings.TrimSpace(string(rawID))
 	}
-	manifest, err := readBackupManifest(pending)
+	var manifest *backupManifest
+	var err error
+	if strings.TrimSpace(keyDir) != "" {
+		err = verifyPendingRestoreHMAC(pending, keyDir)
+	}
+	if err == nil {
+		manifest, err = readBackupManifest(pending)
+	}
 	if err == nil {
 		result.Source, result.Created = manifest.Version, manifest.CreatedAt
 		log.Printf("[backup] starting backup restore (version %s, created at %s)", manifest.Version, manifest.CreatedAt.Format(time.RFC3339))
@@ -627,9 +664,25 @@ func ApplyPendingRestore(dataDir, skillDir string) (*BackupRestoreResult, error)
 		log.Printf("[backup] %s", result.Error)
 		return result, err
 	}
+	if strings.TrimSpace(keyDir) != "" {
+		_ = os.Remove(filepath.Join(keyDir, restoreHMACFileName))
+	}
 	result.Applied = true
 	log.Printf("[backup] backup restore complete")
 	return result, nil
+}
+
+func verifyPendingRestoreHMAC(pending, keyDir string) error {
+	keyRaw, err := os.ReadFile(filepath.Join(keyDir, jwtKeyFilename))
+	if err != nil {
+		return fmt.Errorf("read signing key for restore verification: %w", err)
+	}
+	key := []byte(strings.TrimSpace(string(keyRaw)))
+	rawManifest, err := os.ReadFile(filepath.Join(pending, backupManifestName))
+	if err != nil {
+		return fmt.Errorf("read pending restore manifest: %w", err)
+	}
+	return VerifyRestoreHMAC(keyDir, key, rawManifest)
 }
 
 func cleanBackupUploads(dataDir string) {
@@ -667,7 +720,7 @@ func restoreBackupDatabase(pending, dataDir string, manifest *backupManifest) er
 		name, parts := table.Name, max(table.Parts, 1)
 		tables[i] = pgdb.RestoreTable{
 			BackupTable: table.BackupTable,
-			Open:        func() (io.ReadCloser, error) { return openBackupTableParts(pending, name, parts) },
+			Opener:      backupTablePartsOpener{pending: pending, name: name, parts: parts},
 		}
 	}
 	move := pgdb.PathPrefixMove{From: manifest.DataDir, FromSeparator: manifest.Separator, To: dataDir, ToSeparator: string(filepath.Separator)}
@@ -854,4 +907,51 @@ func copyBackupTree(source, destination string) error {
 		return err
 	}
 	return os.Rename(temporary, destination)
+}
+
+type backupStreamEmitter struct {
+	tw       *tar.Writer
+	encoder  *zstd.Encoder
+	flusher  http.Flusher
+	manifest *backupManifest
+	chunkMax int
+	copyBuf  []byte
+}
+
+func (e *backupStreamEmitter) EmitTable(table pgdb.BackupTable, copier pgdb.TableCopier) error {
+	cw := copyChunkWriter{
+		tw:       e.tw,
+		encoder:  e.encoder,
+		flusher:  e.flusher,
+		table:    table.Name,
+		modTime:  e.manifest.CreatedAt,
+		buf:      e.copyBuf[:0],
+		chunkMax: e.chunkMax,
+	}
+	rows, copyErr := copier.CopyTo(&cw)
+	if copyErr != nil {
+		return copyErr
+	}
+	parts, err := cw.finish()
+	if err != nil {
+		return err
+	}
+	e.copyBuf = cw.buf[:0]
+	table.Rows = rows
+	entry := backupTableEntry{BackupTable: table}
+	if parts > 1 {
+		entry.Parts = parts
+	}
+	e.manifest.Tables = append(e.manifest.Tables, entry)
+	return nil
+}
+
+type backupTablePartsOpener struct {
+	pending string
+	name    string
+	parts   int
+}
+
+func (o backupTablePartsOpener) Open() (io.ReadCloser, error) {
+	return openBackupTableParts(o.pending, o.name, o.parts)
 }

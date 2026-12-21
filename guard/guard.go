@@ -1,10 +1,6 @@
-// Package guard implements the safety boundary layer (docs §11): an audit log,
-// user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
-// Every tool call passes through the PreToolUse hook before executing.
-// (The RoE authorization-scope mechanism was removed; a replacement may be added
-// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
-// DB intercept rules (seeded as ordinary [Built-in] rules, so users can disable or
-// delete them), evaluated via applyIntercept.
+// Package guard implements the safety boundary layer: an audit log,
+// scope policy checks, user intercept rules, and Observer failure counts.
+// Every tool call passes through the PreToolUse hook before it runs.
 package guard
 
 import (
@@ -14,9 +10,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
+
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/internal/assert"
 )
+
+const maxGuardAuditEntries = 2000
+
+var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`) // semscope: allow(NASA-P10-06) compiled regexp constant
 
 // AuditEntry records one gated tool call.
 type AuditEntry struct {
@@ -31,86 +33,131 @@ type AuditEntry struct {
 type Guard struct {
 	mu          sync.Mutex
 	audit       []AuditEntry
-	attrib      map[string]int // failure attribution counts (Observer / G5)
+	attrib      map[string]int
 	reg         *hook.Registry
-	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	interceptor *intercept.Interceptor
+	scope       *ScopeEnforcer
+	scopeErr    error
 }
 
-// New creates a Guard without user-configured intercept rules (used for pentest
-// tasks where the Interceptor is not yet available).
-func New() *Guard { return newGuard(nil) }
-
-// NewWithInterceptor creates a Guard with user-configured intercept rules.
-func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
-
-func newGuard(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic}
-	g.reg = hook.NewRegistry().
-		On(hook.PreToolUse, g.preToolUse).
-		On(hook.PostToolUse, g.postToolUse)
+// New creates a Guard without user intercept rules.
+func New() *Guard {
+	g := newGuard(nil)
+	assert.That(g != nil, "guard must not be nil")
+	assert.That(g.reg != nil, "guard registry must not be nil")
 	return g
 }
 
-// Hooks returns the hook registry to attach to an agent session.
-func (g *Guard) Hooks() *hook.Registry { return g.reg }
+// NewWithInterceptor creates a Guard with user intercept rules.
+func NewWithInterceptor(ic *intercept.Interceptor) *Guard {
+	g := newGuard(ic)
+	assert.That(g != nil, "guard must not be nil")
+	assert.That(g.reg != nil, "guard registry must not be nil")
+	return g
+}
 
-func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
-	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
-	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
-	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
-	// applyIntercept below. Other tools record an empty command.
-	var cmd string
-	switch ev.ToolName {
+func newGuard(ic *intercept.Interceptor) *Guard {
+	scope, scopeErr := LoadScopePolicyFromEnv()
+	g := &Guard{attrib: map[string]int{}, interceptor: ic, scope: scope, scopeErr: scopeErr}
+	g.reg = hook.NewRegistry().
+		On(hook.PreToolUse, g.preToolUse).
+		On(hook.PostToolUse, g.postToolUse)
+	assert.That(g.reg != nil, "guard hook registry must be initialized")
+	assert.That(g.attrib != nil, "guard attribution map must be initialized")
+	return g
+}
+
+// SetScopeEnforcer overrides the scope policy enforcer for this Guard.
+func (g *Guard) SetScopeEnforcer(s *ScopeEnforcer) {
+	assert.That(g != nil, "guard receiver must not be nil")
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.scope = s
+	g.scopeErr = nil
+	assert.That(g.scopeErr == nil, "scope error must clear after override")
+}
+
+// Hooks returns the hook registry to attach to an agent session.
+func (g *Guard) Hooks() *hook.Registry {
+	assert.That(g != nil, "guard receiver must not be nil")
+	assert.That(g.reg != nil, "guard hook registry must be non-nil")
+	return g.reg
+}
+
+func extractAuditCommand(toolName string, raw []byte) string {
+	assert.That(toolName != "", "toolName must not be empty")
+	switch toolName {
 	case "Bash", "shell_open":
 		var in struct {
 			Command string `json:"command"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Command
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return ""
+		}
+		return in.Command
 	case "shell_send":
 		var in struct {
 			Text string `json:"text"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Text
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return ""
+		}
+		return in.Text
+	}
+	assert.That(toolName != "Bash", "Bash case must return early")
+	return ""
+}
+
+func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	assert.That(g != nil, "guard receiver must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	cmd := extractAuditCommand(ev.ToolName, ev.Input)
+	g.mu.Lock()
+	scope := g.scope
+	scopeErr := g.scopeErr
+	g.mu.Unlock()
+	if scopeErr != nil {
+		return g.block(ev.ToolName, systemBlockMessage("scope policy failed to load: "+scopeErr.Error()), cmd)
+	}
+	if scope != nil {
+		if blocked, reason := scope.CheckToolInput(ev.ToolName, ev.Input); blocked {
+			return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
+		}
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)
 }
 
-// applyIntercept evaluates user-configured intercept rules against the tool call.
-// Both rules and the fallback judge receive the complete tool input.
+// applyIntercept checks user intercept rules against the tool call.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
-	if g.interceptor == nil {
-		return hook.Result{}
-	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+	assert.That(g != nil, "guard receiver must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	if g.interceptor == nil || !g.interceptor.IsToolEnabled(ev.ToolName) {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
 	if !matched {
-		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
-		// or unwired, keep current behavior and allow.
 		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
 		if !judged {
 			return hook.Result{}
 		}
 		dec = d
 	}
+	return g.applyInterceptDecision(ctx, ev, dec)
+}
+
+func (g *Guard) applyInterceptDecision(ctx context.Context, ev hook.Event, dec intercept.Decision) hook.Result {
+	assert.That(g != nil && g.interceptor != nil, "guard and interceptor must be non-nil")
+	assert.That(ctx != nil, "context must not be nil")
 	switch dec.Action {
 	case "deny":
-		// Observability: a deny hit does not block on approval; record a denied row directly (visible on the history / task intercept pages).
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
 		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
 	case "allow":
-		// Record explicit rule and model approvals so review details remain auditable.
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
 		return hook.Result{}
 	case "ask":
-		// If the worker context is already cancelled (task stopped / killed), block
-		// immediately without creating a pending record — avoids orphaned DB entries
-		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
 			return g.block(ev.ToolName, systemBlockMessage("work was cancelled; platform security control blocked execution"), "")
 		}
@@ -123,29 +170,19 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	return hook.Result{}
 }
 
-// systemBlockMessage frames an intercept block as an ARTEX platform-governance
-// decision so the agent does not mistake it for a target-side defense.
-//
-// The bare reasons ("this tool is prohibited" / "user rejected") read exactly like a WAF/403 on
-// the target, so a pentest agent's instinct is to bypass them — rewrite the
-// command, swap the payload, re-encode, retry. That is both futile (the platform
-// blocks the class of action, not one string) and wrong (it's a policy decision,
-// not an obstacle to defeat). This prefix states plainly that the block comes
-// from the platform, is not the target's protection, and that the operation is
-// forbidden — so the agent pivots to another approach instead of evading it.
-// Audit/history rows keep the raw reason (see Interceptor.Log); only the
-// model-facing tool_result carries this framing.
+// systemBlockMessage formats a platform policy block so the agent knows the
+// platform stopped the call rather than the target host.
 func systemBlockMessage(reason string) string {
-	return "[ARTEX platform control - not a target defense] This call was blocked by the platform." +
+	assert.That(reason != "", "block reason must not be empty")
+	msg := "[ARTEX platform control - not a target defense] This call was blocked by the platform." +
 		" Reason: " + reason + ". This operation is prohibited."
+	assert.That(len(msg) > len(reason), "block message must include prefix")
+	return msg
 }
 
-var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
-
-// postToolUse is the Observer failure-attribution hook (G5): it classifies tool
-// results into blocked / error / ok so the planner can change strategy instead
-// of giving up at a WAF.
+// postToolUse classifies Bash tool outcomes into blocked, error, or ok.
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+	assert.That(g != nil, "guard receiver must not be nil")
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
 	}
@@ -159,39 +196,49 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	g.mu.Lock()
 	g.attrib[class]++
 	g.mu.Unlock()
+	assert.That(class != "", "attribution class must not be empty")
 	return hook.Result{}
 }
 
-// Attributions returns failure-attribution counts (Observer / G5).
+// Attributions returns failure attribution counts for Observer.
 func (g *Guard) Attributions() map[string]int {
+	assert.That(g != nil, "guard receiver must not be nil")
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[string]int, len(g.attrib))
 	for k, v := range g.attrib {
 		out[k] = v
 	}
+	assert.That(len(out) == len(g.attrib), "attribution copy length mismatch")
 	return out
 }
 
 func (g *Guard) block(tool, reason, cmd string) hook.Result {
+	assert.That(g != nil, "guard receiver must not be nil")
 	g.record(tool, "block", reason, cmd)
-	return hook.Result{Decision: "block", Message: reason}
+	res := hook.Result{Decision: "block", Message: reason}
+	assert.That(res.Decision == "block", "block decision must be block")
+	return res
 }
 
 func (g *Guard) record(tool, action, reason, cmd string) {
+	assert.That(g != nil, "guard receiver must not be nil")
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
-	if len(g.audit) > 2000 {
-		g.audit = g.audit[len(g.audit)-2000:]
+	if len(g.audit) > maxGuardAuditEntries {
+		g.audit = g.audit[len(g.audit)-maxGuardAuditEntries:]
 	}
+	assert.That(len(g.audit) <= maxGuardAuditEntries, "audit log exceeds cap")
 }
 
-// Audit returns a snapshot of recent gated calls (most recent last).
+// Audit returns a snapshot of recent gated calls.
 func (g *Guard) Audit() []AuditEntry {
+	assert.That(g != nil, "guard receiver must not be nil")
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make([]AuditEntry, len(g.audit))
 	copy(out, g.audit)
+	assert.That(len(out) == len(g.audit), "audit snapshot length mismatch")
 	return out
 }

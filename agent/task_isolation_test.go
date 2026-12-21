@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,79 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func verifyBlockedReadsAndCaseKeys(
+	t *testing.T,
+	readTool, lsTool actool.CoreTool,
+	tc *actool.ToolContext,
+	taskBRoot, taskBSecret, outsideTmp, escapeLink string,
+) {
+	t.Helper()
+	for _, blocked := range []string{taskBSecret, outsideTmp, "../../2/.tmp/b_secret.txt", escapeLink} {
+		inBlocked := mustMarshalJSON(t, map[string]any{"file_path": blocked})
+		res, err := readTool.Call(context.Background(), inBlocked, tc)
+		if err != nil {
+			t.Fatalf("unexpected error for %q: %v", blocked, err)
+		}
+		if !res.IsError || strings.Contains(res.Flatten(), "task-B-secret") || strings.Contains(res.Flatten(), "global-secret") {
+			t.Fatalf("task A unexpectedly accessed %q: %s", blocked, res.Flatten())
+		}
+	}
+
+	inLSB := mustMarshalJSON(t, map[string]any{"path": taskBRoot})
+	res, err := lsTool.Call(context.Background(), inLSB, tc)
+	if err != nil || !res.IsError {
+		t.Fatalf("task A unexpectedly listed task B dir: %s %v", res.Flatten(), err)
+	}
+
+	// Case-variant JSON keys cannot escape the task workspace.
+	for _, rawIn := range []string{
+		`{"File_Path":` + jsonQuote(t, taskBSecret) + `}`,
+		`{"FILE_PATH":` + jsonQuote(t, outsideTmp) + `}`,
+		`{"file_path":"a.txt","File_Path":` + jsonQuote(t, taskBSecret) + `}`,
+	} {
+		res, err = readTool.Call(context.Background(), []byte(rawIn), tc)
+		if err != nil || !res.IsError || strings.Contains(res.Flatten(), "task-B-secret") || strings.Contains(res.Flatten(), "global-secret") {
+			t.Fatalf("case-variant Read unexpectedly succeeded for %s: %s %v", rawIn, res.Flatten(), err)
+		}
+	}
+	res, err = lsTool.Call(context.Background(), []byte(`{"PATH":`+jsonQuote(t, taskBRoot)+`}`), tc)
+	if err != nil || !res.IsError {
+		t.Fatalf("case-variant LS unexpectedly succeeded: %s %v", res.Flatten(), err)
+	}
+}
+
+func verifyDanglingSymlinkWritesBlocked(t *testing.T, writeTool actool.CoreTool, tc *actool.ToolContext, taskARun string) {
+	t.Helper()
+	// Write rejects broken file and directory symlinks that target outside the workspace.
+	outsideTarget := filepath.Join(t.TempDir(), "pwned.txt")
+	danglingFile := filepath.Join(taskARun, "dangling_out.txt")
+	if err := os.Symlink(outsideTarget, danglingFile); err != nil {
+		t.Fatal(err)
+	}
+	inDanglingFile := mustMarshalJSON(t, map[string]any{"file_path": "dangling_out.txt", "content": "escape"})
+	res, err := writeTool.Call(context.Background(), inDanglingFile, tc)
+	if err != nil || !res.IsError {
+		t.Fatalf("Write through dangling file symlink should fail, got %s %v", res.Flatten(), err)
+	}
+	if _, statErr := os.Stat(outsideTarget); !os.IsNotExist(statErr) {
+		t.Fatalf("outside target %s was created through dangling symlink", outsideTarget)
+	}
+
+	outsideDir := filepath.Join(t.TempDir(), "newdir")
+	danglingDir := filepath.Join(taskARun, "dangling_dir")
+	if linkErr := os.Symlink(outsideDir, danglingDir); linkErr != nil {
+		t.Fatal(linkErr)
+	}
+	inDanglingDir := mustMarshalJSON(t, map[string]any{"file_path": "dangling_dir/pwned.txt", "content": "escape"})
+	res, err = writeTool.Call(context.Background(), inDanglingDir, tc)
+	if err != nil || !res.IsError {
+		t.Fatalf("Write through dangling dir symlink should fail, got %s %v", res.Flatten(), err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("outside file was created through dangling directory symlink")
+	}
+}
 
 func TestLocalFileToolsIsolateTaskAFromTaskBAndHostTmp(t *testing.T) {
 	base := t.TempDir()
@@ -44,103 +116,34 @@ func TestLocalFileToolsIsolateTaskAFromTaskBAndHostTmp(t *testing.T) {
 	for _, tl := range wrapped {
 		byName[tl.Name()] = tl
 	}
-	readTool := byName["Read"]
-	writeTool := byName["Write"]
-	lsTool := byName["LS"]
+	readTool, writeTool, lsTool := byName["Read"], byName["Write"], byName["LS"]
 	if readTool == nil || writeTool == nil || lsTool == nil {
 		t.Fatal("expected Read, Write, and LS tools")
 	}
 
 	tc := &actool.ToolContext{WorkingDir: taskARun}
 
-	// Task A can read its own intent file, read its own .tmp file, and write a new file inside its workspace.
-	inOwn, _ := json.Marshal(map[string]any{"file_path": "a.txt"})
+	inOwn := mustMarshalJSON(t, map[string]any{"file_path": "a.txt"})
 	res, err := readTool.Call(context.Background(), inOwn, tc)
 	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "task-A-ok") {
 		t.Fatalf("task A failed reading own file: %s %v", res.Flatten(), err)
 	}
-	inOwnTmp, _ := json.Marshal(map[string]any{"file_path": filepath.Join(taskATmp, "a_tmp.txt")})
+	inOwnTmp := mustMarshalJSON(t, map[string]any{"file_path": filepath.Join(taskATmp, "a_tmp.txt")})
 	res, err = readTool.Call(context.Background(), inOwnTmp, tc)
 	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "task-A-tmp") {
 		t.Fatalf("task A failed reading own tmp file: %s %v", res.Flatten(), err)
 	}
-	inNewWrite, _ := json.Marshal(map[string]any{"file_path": "sub/new.txt", "content": "created-inside"})
+	inNewWrite := mustMarshalJSON(t, map[string]any{"file_path": "sub/new.txt", "content": "created-inside"})
 	res, err = writeTool.Call(context.Background(), inNewWrite, tc)
 	if err != nil || res.IsError {
 		t.Fatalf("task A failed writing inside own dir: %s %v", res.Flatten(), err)
 	}
 
-	// Task A must not read Task B's temp file, host /tmp, traversal, or symlink escape.
-	for _, blocked := range []string{
-		taskBSecret,
-		outsideTmp,
-		"../../2/.tmp/b_secret.txt",
-		escapeLink,
-	} {
-		inBlocked, _ := json.Marshal(map[string]any{"file_path": blocked})
-		res, err = readTool.Call(context.Background(), inBlocked, tc)
-		if err != nil {
-			t.Fatalf("unexpected error for %q: %v", blocked, err)
-		}
-		if !res.IsError || strings.Contains(res.Flatten(), "task-B-secret") || strings.Contains(res.Flatten(), "global-secret") {
-			t.Fatalf("task A unexpectedly accessed %q: %s", blocked, res.Flatten())
-		}
-	}
-
-	// Task A must not list Task B's directory.
-	inLSB, _ := json.Marshal(map[string]any{"path": taskBRoot})
-	res, err = lsTool.Call(context.Background(), inLSB, tc)
-	if err != nil || !res.IsError {
-		t.Fatalf("task A unexpectedly listed task B dir: %s %v", res.Flatten(), err)
-	}
-
-	// Alert 1 regression: case-variant JSON keys (File_Path / PATH) must not bypass confinement.
-	for _, rawIn := range []string{
-		`{"File_Path":` + jsonQuote(taskBSecret) + `}`,
-		`{"FILE_PATH":` + jsonQuote(outsideTmp) + `}`,
-		`{"file_path":"a.txt","File_Path":` + jsonQuote(taskBSecret) + `}`,
-	} {
-		res, err = readTool.Call(context.Background(), []byte(rawIn), tc)
-		if err != nil || !res.IsError || strings.Contains(res.Flatten(), "task-B-secret") || strings.Contains(res.Flatten(), "global-secret") {
-			t.Fatalf("case-variant Read unexpectedly succeeded for %s: %s %v", rawIn, res.Flatten(), err)
-		}
-	}
-	res, err = lsTool.Call(context.Background(), []byte(`{"PATH":`+jsonQuote(taskBRoot)+`}`), tc)
-	if err != nil || !res.IsError {
-		t.Fatalf("case-variant LS unexpectedly succeeded: %s %v", res.Flatten(), err)
-	}
-
-	// Alert 2 regression: dangling file and directory symlinks pointing outside workspace must be rejected on Write.
-	outsideTarget := filepath.Join(t.TempDir(), "pwned.txt")
-	danglingFile := filepath.Join(taskARun, "dangling_out.txt")
-	if err := os.Symlink(outsideTarget, danglingFile); err != nil {
-		t.Fatal(err)
-	}
-	inDanglingFile, _ := json.Marshal(map[string]any{"file_path": "dangling_out.txt", "content": "escape"})
-	res, err = writeTool.Call(context.Background(), inDanglingFile, tc)
-	if err != nil || !res.IsError {
-		t.Fatalf("Write through dangling file symlink should fail, got %s %v", res.Flatten(), err)
-	}
-	if _, statErr := os.Stat(outsideTarget); !os.IsNotExist(statErr) {
-		t.Fatalf("outside target %s was created through dangling symlink", outsideTarget)
-	}
-
-	outsideDir := filepath.Join(t.TempDir(), "newdir")
-	danglingDir := filepath.Join(taskARun, "dangling_dir")
-	if err := os.Symlink(outsideDir, danglingDir); err != nil {
-		t.Fatal(err)
-	}
-	inDanglingDir, _ := json.Marshal(map[string]any{"file_path": "dangling_dir/pwned.txt", "content": "escape"})
-	res, err = writeTool.Call(context.Background(), inDanglingDir, tc)
-	if err != nil || !res.IsError {
-		t.Fatalf("Write through dangling dir symlink should fail, got %s %v", res.Flatten(), err)
-	}
-	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwned.txt")); !os.IsNotExist(statErr) {
-		t.Fatalf("outside file was created through dangling directory symlink")
-	}
+	verifyBlockedReadsAndCaseKeys(t, readTool, lsTool, tc, taskBRoot, taskBSecret, outsideTmp, escapeLink)
+	verifyDanglingSymlinkWritesBlocked(t, writeTool, tc, taskARun)
 }
 
-func jsonQuote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
+func jsonQuote(t *testing.T, s string) string {
+	t.Helper()
+	return string(mustMarshalJSON(t, s))
 }

@@ -5,6 +5,8 @@ import (
 
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 type shellConstant struct {
@@ -12,11 +14,31 @@ type shellConstant struct {
 	end   syntax.Pos
 }
 
-// Infer only single, literal assignments in the same straight-line shell scope.
-// Values cannot be borrowed before assignment or across possible mutation.
+type wordPartFrame struct {
+	parts  []syntax.WordPart
+	quoted bool
+}
+
+// shellConstants collects single literal assignments in straight-line shell scope.
 func shellConstants(tree *syntax.File, straight map[*syntax.Stmt]bool) map[string]shellConstant {
-	constants := map[string]shellConstant{}
-	writes := map[string]int{}
+	assert.That(tree != nil, "syntax tree must not be nil")
+	constants, writes := collectShellConstantCandidates(tree, straight)
+	for name := range constants {
+		if writes[name] != 1 {
+			delete(constants, name)
+		}
+	}
+	if hasUnsafeShellConstantSideEffect(tree, constants) {
+		return map[string]shellConstant{}
+	}
+	assert.That(constants != nil, "constants map must not be nil")
+	return constants
+}
+
+func collectShellConstantCandidates(tree *syntax.File, straight map[*syntax.Stmt]bool) (constants map[string]shellConstant, writes map[string]int) {
+	assert.That(tree != nil, "syntax tree must not be nil")
+	constants = map[string]shellConstant{}
+	writes = map[string]int{}
 	syntax.Walk(tree, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.Assign:
@@ -32,120 +54,149 @@ func shellConstants(tree *syntax.File, straight map[*syntax.Stmt]bool) map[strin
 				writes[n.Param.Value]++
 			}
 		case *syntax.Stmt:
-			call, ok := n.Cmd.(*syntax.CallExpr)
-			if !ok || !straight[n] || len(call.Args) != 0 {
-				break
-			}
-			for _, assign := range call.Assigns {
-				if assign.Name == nil || assign.Append || assign.Index != nil || assign.Array != nil {
-					continue
-				}
-				value, known := staticWord(assign.Value)
-				if assign.Value == nil {
-					value, known = "", true
-				}
-				if known {
-					constants[assign.Name.Value] = shellConstant{value: value, end: assign.End()}
-				}
-			}
+			recordStraightLineAssigns(n, straight, constants)
 		}
 		return true
 	})
-	for name := range constants {
-		if writes[name] != 1 {
-			delete(constants, name)
+	assert.That(constants != nil && writes != nil, "constant and write maps must not be nil")
+	return constants, writes
+}
+
+func recordStraightLineAssigns(stmt *syntax.Stmt, straight map[*syntax.Stmt]bool, constants map[string]shellConstant) {
+	assert.That(stmt != nil && constants != nil, "statement and constants map required")
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || !straight[stmt] || len(call.Args) != 0 {
+		return
+	}
+	for _, assign := range call.Assigns {
+		if assign.Name == nil || assign.Append || assign.Index != nil || assign.Array != nil {
+			continue
+		}
+		value, known := staticWord(assign.Value)
+		if assign.Value == nil {
+			value, known = "", true
+		}
+		if known {
+			constants[assign.Name.Value] = shellConstant{value: value, end: assign.End()}
 		}
 	}
+	assert.That(straight[stmt], "recorded statement must be straight-line")
+}
+
+func hasUnsafeShellConstantSideEffect(tree *syntax.File, constants map[string]shellConstant) bool {
+	assert.That(tree != nil && constants != nil, "tree and constants map required")
 	unknown := false
 	syntax.Walk(tree, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.FuncDecl, *syntax.ArithmExp, *syntax.ArithmCmd, *syntax.CStyleLoop:
 			unknown = true
 		case *syntax.CallExpr:
-			if len(n.Args) == 0 {
-				break
-			}
-			args, known := constantCallArgs(n.Args, constants)
-			if !known {
+			if callMutatesConstants(n, constants) {
 				unknown = true
-				break
-			}
-			args, name, known := unwrapScriptCall(args)
-			if !known {
-				unknown = true
-				break
-			}
-			switch name {
-			case "eval", "source", ".", "read", "readarray", "mapfile", "unset", "declare", "typeset", "local", "export", "let", "getopts", "trap", "alias":
-				unknown = true
-			case "printf":
-				if len(args) > 1 {
-					value, known := staticWord(args[1])
-					if !known || strings.HasPrefix(value, "-v") {
-						unknown = true
-					}
-				}
 			}
 		}
-		return true
+		return !unknown
 	})
-	if unknown {
-		return map[string]shellConstant{}
+	assert.That(constants != nil, "constants map must stay non-nil")
+	return unknown
+}
+
+func callMutatesConstants(call *syntax.CallExpr, constants map[string]shellConstant) bool {
+	assert.That(call != nil, "call expression must not be nil")
+	if len(call.Args) == 0 {
+		return false
 	}
-	return constants
+	args, known := constantCallArgs(call.Args, constants)
+	if !known {
+		return true
+	}
+	args, name, known := unwrapScriptCall(args)
+	if !known {
+		return true
+	}
+	switch name {
+	case "eval", "source", ".", "read", "readarray", "mapfile", "unset", "declare", "typeset", "local", "export", "let", "getopts", "trap", "alias":
+		return true
+	case "printf":
+		if len(args) > 1 {
+			value, ok := staticWord(args[1])
+			return !ok || strings.HasPrefix(value, "-v")
+		}
+	}
+	assert.That(name != "", "resolved command name must not be empty")
+	return false
+}
+
+func collectConstantWordPairs(word *syntax.Word, constants map[string]shellConstant) (pairs []string, seen map[string]bool, ok bool) {
+	assert.That(word != nil, "word must not be nil")
+	pairs = []string{}
+	seen = map[string]bool{}
+	stack := []wordPartFrame{{parts: word.Parts, quoted: false}}
+	for len(stack) > 0 {
+		frame := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for _, part := range frame.parts {
+			switch p := part.(type) {
+			case *syntax.Lit:
+				if !frame.quoted && unquotedExpansion(p.Value) {
+					return nil, nil, false
+				}
+			case *syntax.SglQuoted:
+			case *syntax.DblQuoted:
+				stack = append(stack, wordPartFrame{parts: p.Parts, quoted: true})
+			case *syntax.ParamExp:
+				if !appendConstantParamPair(p, word.Pos(), frame.quoted, constants, seen, &pairs) {
+					return nil, nil, false
+				}
+			default:
+				return nil, nil, false
+			}
+		}
+	}
+	assert.That(len(stack) == 0, "word part stack must drain")
+	return pairs, seen, true
+}
+
+func appendConstantParamPair(p *syntax.ParamExp, wordPos syntax.Pos, quoted bool, constants map[string]shellConstant, seen map[string]bool, pairs *[]string) bool {
+	assert.That(p != nil && pairs != nil, "parameter expression and pairs target required")
+	value, ok := constants[p.Param.Value]
+	if !ok || value.end.After(wordPos) || p.Excl || p.Length || p.Width || p.Index != nil || p.Slice != nil || p.Repl != nil || p.Names != 0 || p.Exp != nil {
+		return false
+	}
+	if !quoted && strings.ContainsAny(value.value, "*?[]") {
+		return false
+	}
+	if !seen[p.Param.Value] {
+		*pairs = append(*pairs, p.Param.Value+"="+value.value)
+		seen[p.Param.Value] = true
+	}
+	assert.That(seen[p.Param.Value], "constant parameter must be marked seen")
+	return true
 }
 
 func constantWordFields(word *syntax.Word, constants map[string]shellConstant) ([]string, bool) {
 	if word == nil {
 		return nil, false
 	}
-	pairs := []string{}
-	seen := map[string]bool{}
-	var known func([]syntax.WordPart, bool) bool
-	known = func(parts []syntax.WordPart, quoted bool) bool {
-		for _, part := range parts {
-			switch p := part.(type) {
-			case *syntax.Lit:
-				if !quoted && unquotedExpansion(p.Value) {
-					return false
-				}
-			case *syntax.SglQuoted:
-			case *syntax.DblQuoted:
-				if !known(p.Parts, true) {
-					return false
-				}
-			case *syntax.ParamExp:
-				value, ok := constants[p.Param.Value]
-				if !ok || value.end.After(word.Pos()) || p.Excl || p.Length || p.Width || p.Index != nil || p.Slice != nil || p.Repl != nil || p.Names != 0 || p.Exp != nil {
-					return false
-				}
-				// Field splitting is modeled, pathname expansion is deliberately not.
-				if !quoted && strings.ContainsAny(value.value, "*?[]") {
-					return false
-				}
-				if !seen[p.Param.Value] {
-					pairs = append(pairs, p.Param.Value+"="+value.value)
-					seen[p.Param.Value] = true
-				}
-			default:
-				return false
-			}
-		}
-		return true
-	}
-	if !known(word.Parts, false) {
+	pairs, seen, ok := collectConstantWordPairs(word, constants)
+	if !ok {
 		return nil, false
 	}
-	if value, ok := constants["IFS"]; ok && !value.end.After(word.Pos()) && !seen["IFS"] {
+	if value, hasIFS := constants["IFS"]; hasIFS && !value.end.After(word.Pos()) && !seen["IFS"] {
 		pairs = append(pairs, "IFS="+value.value)
 	}
 	fields, err := expand.Fields(&expand.Config{Env: expand.ListEnviron(pairs...), NoUnset: true}, word)
+	assert.That(err != nil || fields != nil || len(fields) == 0, "expand.Fields completed")
+	assert.That(word != nil, "word must stay non-nil")
 	return fields, err == nil
 }
 
 func exactShellWord(value string, pos syntax.Pos) *syntax.Word {
-	// Expanded fields must not be reparsed as shell syntax or unescaped again.
-	return &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Left: pos, Value: value}}}
+	// Keep expanded text as one literal word so later steps do not reparse it.
+	w := &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Left: pos, Value: value}}}
+	assert.That(len(w.Parts) == 1, "exact shell word must hold one part")
+	assert.That(w != nil, "exact shell word must not be nil")
+	return w
 }
 
 func constantCallArgs(args []*syntax.Word, constants map[string]shellConstant) ([]*syntax.Word, bool) {
@@ -164,10 +215,13 @@ func constantCallArgs(args []*syntax.Word, constants map[string]shellConstant) (
 		expanded = append(expanded, exactShellWord(field, args[0].Pos()))
 	}
 	expanded = append(expanded, args[1:]...)
+	assert.That(len(expanded) >= len(args)-1, "expanded args must keep trailing arguments")
+	assert.That(len(args) > 0, "input args must be non-empty")
 	return expanded, len(expanded) > 0
 }
 
 func inlineBindingsAt(word *syntax.Word, loops map[string][]string, constants map[string]shellConstant) map[string][]string {
+	assert.That(word != nil, "word must not be nil")
 	bindings := make(map[string][]string, len(loops)+len(constants))
 	for name, value := range constants {
 		if !value.end.After(word.Pos()) {
@@ -177,5 +231,6 @@ func inlineBindingsAt(word *syntax.Word, loops map[string][]string, constants ma
 	for name, values := range loops {
 		bindings[name] = values
 	}
+	assert.That(bindings != nil, "bindings map must not be nil")
 	return bindings
 }

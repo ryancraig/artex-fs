@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 func TestCompanyScopeInputsAcceptStructuredAndLegacyRules(t *testing.T) {
@@ -42,12 +42,13 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 
 	stamp := time.Now().UnixNano()
 	name := fmt.Sprintf("HTTP Strict Company %d", stamp)
-	companyID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(name, "", []db.ScopeInput{
+	created, err := m.pg.Companies().CreateCompanyWithScope(name, "", []db.ScopeInput{
 		{Kind: "domain", Value: fmt.Sprintf("existing-%d.example", stamp)},
 	}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	companyID := created.ID
 	defer func() { _ = m.pg.Companies().DeleteCompany(companyID) }()
 
 	s := &Server{m: m}

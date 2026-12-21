@@ -10,19 +10,15 @@ import (
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// maxLedgerSkillName caps the skill name stored for a MISS — that string comes
-// straight from the model and is otherwise unbounded.
+// maxLedgerSkillName limits the skill name length stored for a miss.
 const maxLedgerSkillName = 128
 
-// meteredSkill wraps the Skill meta-tool to append one skill_usage row per call.
-// The metering lives here rather than in Registry.OnInvoke because OnInvoke only
-// receives the resolved Skill: it never fires for an unknown skill name (norma
-// returns a tool error before the hook) and it cannot see the caller's args. Both
-// matter — a miss tells you which procedure the agents wished existed.
+// meteredSkill wraps the Skill meta-tool to record one skill_usage row per call.
 type meteredSkill struct {
 	actool.CoreTool
 	pg       *db.DB
@@ -31,35 +27,39 @@ type meteredSkill struct {
 	ri       agent.RunInfo
 }
 
-// meterSkillTool returns t unchanged when there is no DB to meter into.
+// meterSkillTool returns t without changes when there is no DB to record into.
 func meterSkillTool(t actool.CoreTool, pg *db.DB, reg *skill.Registry, agentKey string, ri agent.RunInfo) actool.CoreTool {
+	assert.That(t != nil, "core tool must not be nil")
 	if pg == nil {
 		return t
 	}
-	return &meteredSkill{CoreTool: t, pg: pg, reg: reg, agentKey: agentKey, ri: ri}
+	wrapped := &meteredSkill{CoreTool: t, pg: pg, reg: reg, agentKey: agentKey, ri: ri}
+	assert.That(wrapped.pg != nil, "metered skill db must not be nil")
+	return wrapped
 }
 
 func (m *meteredSkill) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	assert.That(m != nil && m.CoreTool != nil, "metered skill must be initialized")
+	assert.That(ctx != nil, "context must not be nil")
 	m.record(input)
 	return m.CoreTool.Call(ctx, input, tc)
 }
 
-// record appends the ledger row. Best-effort by design: a metering failure must
-// never turn into a failed skill invocation, so every error path just logs.
+// record adds the usage row and logs errors without an error return.
 func (m *meteredSkill) record(input json.RawMessage) {
+	assert.That(m != nil && m.pg != nil, "metered skill and db must not be nil")
 	var in struct {
 		Name string `json:"name"`
 		Args string `json:"args"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
-		return // malformed call; norma will reject it too
+		return
 	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return
 	}
-	// Resolve to the directory name so the ledger keys match agent_skill_visibility
-	// and the skills page (a skill's display Name can differ from its directory).
+	// Resolve to the directory name so the keys match agent_skill_visibility.
 	found := false
 	if m.reg != nil {
 		if s, ok := m.reg.Get(name); ok {
@@ -72,6 +72,7 @@ func (m *meteredSkill) record(input json.RawMessage) {
 	if len(name) > maxLedgerSkillName {
 		name = name[:maxLedgerSkillName]
 	}
+	assert.That(len(name) <= maxLedgerSkillName, "skill name exceeds max length")
 	err := m.pg.InsertSkillUsage(&db.SkillUsage{
 		Skill:         name,
 		AgentKey:      m.agentKey,

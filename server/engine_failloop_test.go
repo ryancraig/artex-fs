@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/ryancraig/lantern/agent"
 )
 
 func TestSteerHooksBlocksRepeatedFailingToolCall(t *testing.T) {

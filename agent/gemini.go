@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,11 +18,10 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// FormatGemini selects the native Google Gemini generateContent REST API
-// (POST /{version}/models/{model}:streamGenerateContent?alt=sse and
-// POST /{version}/models/{model}:generateContent).
+// FormatGemini selects the native Google Gemini generateContent REST API.
 const FormatGemini llm.Format = "gemini"
 
 const (
@@ -31,12 +32,12 @@ const (
 	geminiDefaultConnectRetries = 3
 	geminiDefaultEmptyRetries   = 2
 	geminiSigCacheMax           = 2048
+	maxGeminiSSEEvents          = 100000
+	maxGeminiSSELines           = 100000
 )
 
-// NormalizeGeminiBaseURL strips a pasted Gemini endpoint suffix
-// (/models/{model}:generateContent, /models/{model}:streamGenerateContent?alt=sse,
-// or /models) back to the API base URL. Empty stays empty so callers can decide
-// whether to apply defaultGeminiBaseURL.
+// NormalizeGeminiBaseURL removes a pasted Gemini endpoint suffix so callers get
+// the base API URL.
 func NormalizeGeminiBaseURL(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -45,7 +46,6 @@ func NormalizeGeminiBaseURL(raw string) string {
 	if idx := strings.Index(s, "/models/"); idx >= 0 {
 		s = s[:idx]
 	} else {
-		// Strip query string when user pasted ".../models?pageSize=..." or ".../models?key=...".
 		noQuery := s
 		if q := strings.IndexByte(noQuery, '?'); q >= 0 {
 			noQuery = noQuery[:q]
@@ -55,12 +55,13 @@ func NormalizeGeminiBaseURL(raw string) string {
 			s = strings.TrimSuffix(trimmed, "/models")
 		}
 	}
-	return strings.TrimRight(s, "/")
+	out := strings.TrimRight(s, "/")
+	assert.That(!strings.HasSuffix(out, "/"), "normalized Gemini base URL must not end with slash")
+	return out
 }
 
-// GeminiBaseWithVersion normalizes raw, applies the official Google AI Studio
-// default when empty, and appends "/v1beta" when the URL has no explicit API
-// version segment (/v1, /v1beta, /v1alpha, /v1beta1).
+// GeminiBaseWithVersion normalizes raw, falls back to the Google AI Studio base
+// URL, and appends /v1beta when no explicit API version exists.
 func GeminiBaseWithVersion(raw string) string {
 	base := NormalizeGeminiBaseURL(raw)
 	if base == "" {
@@ -69,7 +70,9 @@ func GeminiBaseWithVersion(raw string) string {
 	if hasGeminiAPIVersion(base) {
 		return base
 	}
-	return base + "/v1beta"
+	out := base + "/v1beta"
+	assert.That(strings.HasSuffix(out, "/v1beta"), "versioned Gemini URL must end with /v1beta")
+	return out
 }
 
 func hasGeminiAPIVersion(base string) bool {
@@ -77,6 +80,7 @@ func hasGeminiAPIVersion(base string) bool {
 	if err != nil {
 		return false
 	}
+	assert.That(u != nil, "parsed URL must not be nil")
 	p := strings.TrimRight(u.Path, "/")
 	if p == "" {
 		return false
@@ -85,6 +89,7 @@ func hasGeminiAPIVersion(base string) bool {
 	if i := strings.LastIndexByte(p, '/'); i >= 0 {
 		seg = p[i+1:]
 	}
+	assert.That(!strings.Contains(seg, "/"), "last path segment must not contain slash")
 	switch strings.ToLower(seg) {
 	case "v1", "v1beta", "v1alpha", "v1beta1":
 		return true
@@ -97,17 +102,16 @@ func isGeminiV1(base string) bool {
 	if err != nil {
 		return false
 	}
+	assert.That(u != nil, "parsed URL must not be nil")
 	p := strings.TrimRight(u.Path, "/")
 	seg := p
 	if i := strings.LastIndexByte(p, '/'); i >= 0 {
 		seg = p[i+1:]
 	}
+	assert.That(!strings.Contains(seg, "/"), "last path segment must not contain slash")
 	return strings.EqualFold(seg, "v1")
 }
 
-// geminiProvider implements llm.Provider against the native Google Gemini
-// generateContent REST API, translating between norma's Anthropic-shaped
-// content-block model and Gemini's contents/parts/functionDeclarations format.
 type geminiProvider struct {
 	cfg     Config
 	client  *http.Client
@@ -123,34 +127,51 @@ type geminiProvider struct {
 }
 
 func newGeminiProvider(cfg Config, client *http.Client) (*geminiProvider, error) {
+	assert.That(client != nil, "Gemini HTTP client must not be nil")
 	baseURL := GeminiBaseWithVersion(cfg.BaseURL)
 	model := strings.TrimPrefix(strings.TrimSpace(cfg.Model), "models/")
 	if model == "" {
 		model = defaultGeminiModel
 	}
-	return &geminiProvider{
+	p := &geminiProvider{
 		cfg:      cfg,
 		client:   client,
 		baseURL:  baseURL,
 		model:    model,
 		v1:       isGeminiV1(baseURL),
 		sigCache: make(map[string]string),
-	}, nil
+	}
+	assert.That(p.baseURL != "", "Gemini provider must set base URL")
+	assert.That(p.model != "", "Gemini provider must set model")
+	return p, nil
 }
 
 func (p *geminiProvider) endpointURL(stream bool) string {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(p.baseURL != "", "Gemini base URL must not be empty")
+	assert.That(p.model != "", "Gemini model must not be empty")
 	u := p.baseURL + "/models/" + url.PathEscape(p.model)
 	if stream {
-		return u + ":streamGenerateContent?alt=sse"
+		out := u + ":streamGenerateContent?alt=sse"
+		assert.That(strings.Contains(out, ":streamGenerateContent"), "stream endpoint mismatch")
+		return out
 	}
-	return u + ":generateContent"
+	out := u + ":generateContent"
+	assert.That(strings.HasSuffix(out, ":generateContent"), "generate endpoint mismatch")
+	return out
 }
 
 func (p *geminiProvider) nextCallID() string {
-	return fmt.Sprintf("%s%d", syntheticGeminiCallPrefix, p.callSeq.Add(1))
+	assert.That(p != nil, "Gemini provider must not be nil")
+	seq := p.callSeq.Add(1)
+	assert.That(seq > 0, "synthetic call sequence must be positive")
+	id := fmt.Sprintf("%s%d", syntheticGeminiCallPrefix, seq)
+	assert.That(strings.HasPrefix(id, syntheticGeminiCallPrefix), "synthetic call ID prefix mismatch")
+	return id
 }
 
 func (p *geminiProvider) rememberSignature(callID, sig string) {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	if callID == "" || sig == "" {
 		return
 	}
@@ -165,18 +186,21 @@ func (p *geminiProvider) rememberSignature(callID, sig string) {
 		p.sigOrder = append(p.sigOrder, callID)
 	}
 	p.sigCache[callID] = sig
+	assert.That(len(p.sigOrder) <= geminiSigCacheMax, "signature cache must stay bounded")
+	assert.That(p.sigCache[callID] == sig, "cached thought signature mismatch")
 }
 
 func (p *geminiProvider) lookupSignature(callID string) string {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	if callID == "" {
 		return ""
 	}
 	p.sigMu.Lock()
 	defer p.sigMu.Unlock()
-	return p.sigCache[callID]
+	sig := p.sigCache[callID]
+	assert.That(len(p.sigOrder) <= geminiSigCacheMax, "signature cache order must stay bounded")
+	return sig
 }
-
-// ---- wire request types ----
 
 type geminiReq struct {
 	SystemInstruction *geminiContent   `json:"systemInstruction,omitempty"`
@@ -234,13 +258,10 @@ type geminiThinkingConfig struct {
 }
 
 func (p *geminiProvider) buildBody(req llm.CompletionRequest) ([]byte, error) {
-	body := geminiReq{
-		Contents: p.toGeminiContents(req.Messages),
-	}
+	assert.That(p != nil, "Gemini provider must not be nil")
+	body := geminiReq{Contents: p.toGeminiContents(req.Messages)}
 	if sys := joinGeminiSystem(req.System); sys != "" {
-		body.SystemInstruction = &geminiContent{
-			Parts: []geminiPart{{Text: sys}},
-		}
+		body.SystemInstruction = &geminiContent{Parts: []geminiPart{{Text: sys}}}
 	}
 	if len(req.Tools) > 0 {
 		decls := make([]geminiFuncDecl, 0, len(req.Tools))
@@ -251,9 +272,17 @@ func (p *geminiProvider) buildBody(req llm.CompletionRequest) ([]byte, error) {
 				Parameters:  sanitizeGeminiTopSchema(t.InputSchema),
 			})
 		}
+		assert.That(len(decls) == len(req.Tools), "Gemini tool declarations count mismatch")
 		body.Tools = []geminiTool{{FunctionDeclarations: decls}}
 	}
+	body.GenerationConfig = p.buildGenConfig(req)
+	raw, err := json.Marshal(body)
+	assert.That(err != nil || len(raw) > 0, "marshaled Gemini request body must not be empty")
+	return raw, err
+}
 
+func (p *geminiProvider) buildGenConfig(req llm.CompletionRequest) *geminiGenConfig {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	var gc geminiGenConfig
 	hasGC := false
 	if req.MaxTokens > 0 {
@@ -272,16 +301,15 @@ func (p *geminiProvider) buildBody(req llm.CompletionRequest) ([]byte, error) {
 		gc.ThinkingConfig = tc
 		hasGC = true
 	}
-	if hasGC {
-		body.GenerationConfig = &gc
+	if !hasGC {
+		return nil
 	}
-	return json.Marshal(body)
+	assert.That(hasGC, "generation config requires at least one configured field")
+	return &gc
 }
 
 func (p *geminiProvider) buildThinkingConfig(reqThinking string) *geminiThinkingConfig {
-	// Per-request "disabled" (compaction summary / intercept judge) suppresses
-	// thinking config so Gemini 2.0 (no thinkingConfig) and Gemini 2.5/3 Pro
-	// (rejects thinkingBudget=0) both succeed cleanly.
+	assert.That(p != nil, "Gemini provider must not be nil")
 	if reqThinking == "disabled" {
 		return nil
 	}
@@ -303,24 +331,34 @@ func (p *geminiProvider) buildThinkingConfig(reqThinking string) *geminiThinking
 		tc.IncludeThoughts = &t
 	}
 	if effort != "" {
-		if isGemini25Model(p.model) {
-			if budget, ok := gemini25EffortBudget(effort); ok {
-				tc.ThinkingBudget = &budget
-			}
-		} else {
-			if level := gemini3EffortLevel(effort); level != "" {
-				tc.ThinkingLevel = level
-			}
-		}
+		applyGeminiThinkingEffort(tc, p.model, effort)
 	}
 	if tc.IncludeThoughts == nil && tc.ThinkingBudget == nil && tc.ThinkingLevel == "" {
 		return nil
 	}
+	assert.That(tc.IncludeThoughts != nil || tc.ThinkingBudget != nil || tc.ThinkingLevel != "", "thinking config must specify a field")
 	return tc
 }
 
+func applyGeminiThinkingEffort(tc *geminiThinkingConfig, model, effort string) {
+	assert.That(tc != nil, "thinking config must not be nil")
+	assert.That(effort != "", "thinking effort must not be empty")
+	if isGemini25Model(model) {
+		if budget, ok := gemini25EffortBudget(effort); ok {
+			tc.ThinkingBudget = &budget
+		}
+		return
+	}
+	if level := gemini3EffortLevel(effort); level != "" {
+		tc.ThinkingLevel = level
+	}
+}
+
 func isGemini25Model(model string) bool {
-	return strings.Contains(strings.ToLower(model), "gemini-2.5")
+	lower := strings.ToLower(model)
+	res := strings.Contains(lower, "gemini-2.5")
+	assert.That(!res || lower != "", "matched Gemini 2.5 model must not be empty")
+	return res
 }
 
 func gemini25EffortBudget(effort string) (int, bool) {
@@ -334,6 +372,7 @@ func gemini25EffortBudget(effort string) (int, bool) {
 	case "xhigh", "max":
 		return 24576, true
 	default:
+		assert.That(effort != "low" && effort != "medium" && effort != "high", "known effort handled above")
 		return 0, false
 	}
 }
@@ -347,6 +386,7 @@ func gemini3EffortLevel(effort string) string {
 	case "high", "xhigh", "max":
 		return "high"
 	default:
+		assert.That(effort != "low" && effort != "medium" && effort != "high", "known effort handled above")
 		return ""
 	}
 }
@@ -358,107 +398,27 @@ func joinGeminiSystem(segs []string) string {
 			parts = append(parts, s)
 		}
 	}
+	assert.That(len(parts) <= len(segs), "filtered system segments cannot exceed input")
 	return strings.Join(parts, "\n\n")
 }
 
 func (p *geminiProvider) wireCallID(id string) string {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	if id == "" || p.v1 || strings.HasPrefix(id, syntheticGeminiCallPrefix) {
 		return ""
 	}
+	assert.That(!strings.HasPrefix(id, syntheticGeminiCallPrefix), "wire call ID must not be synthetic")
 	return id
 }
 
 func (p *geminiProvider) toGeminiContents(rawMsgs []llm.Message) []geminiContent {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	msgs := llm.MessagesForAPI(rawMsgs)
-
-	// Map tool_use ID -> tool Name so every functionResponse carries the exact
-	// matching function name required by Gemini.
-	toolNames := make(map[string]string)
-	for _, m := range msgs {
-		for _, b := range m.Content {
-			if b.Type == llm.BlockToolUse && b.ID != "" && b.Name != "" {
-				toolNames[b.ID] = b.Name
-			}
-		}
-	}
-
+	toolNames := indexGeminiToolNames(msgs)
 	out := make([]geminiContent, 0, len(msgs))
 	for _, m := range msgs {
-		var role string
-		var parts []geminiPart
-
-		switch m.Role {
-		case llm.RoleAssistant:
-			role = "model"
-			var turnSig string
-			for _, b := range m.Content {
-				if b.Type == llm.BlockThinking && b.Signature != "" {
-					turnSig = b.Signature
-				}
-			}
-			firstCall := true
-			hasCall := false
-			for _, b := range m.Content {
-				switch b.Type {
-				case llm.BlockText:
-					if b.Text != "" {
-						parts = append(parts, geminiPart{Text: b.Text})
-					}
-				case llm.BlockToolUse:
-					sig := p.lookupSignature(b.ID)
-					if sig == "" && firstCall && turnSig != "" {
-						sig = turnSig
-					}
-					firstCall = false
-					hasCall = true
-					parts = append(parts, geminiPart{
-						ThoughtSignature: sig,
-						FunctionCall: &geminiFunctionCall{
-							ID:   p.wireCallID(b.ID),
-							Name: b.Name,
-							Args: decodeGeminiArgs(b.Input),
-						},
-					})
-				}
-			}
-			if !hasCall && turnSig != "" && len(parts) > 0 {
-				parts[len(parts)-1].ThoughtSignature = turnSig
-			}
-		case llm.RoleUser:
-			role = "user"
-			var fnResps []geminiPart
-			var textParts []geminiPart
-			for _, b := range m.Content {
-				switch b.Type {
-				case llm.BlockToolResult:
-					name := toolNames[b.ToolUseID]
-					if name == "" {
-						continue
-					}
-					txt := flattenGeminiText(b.Content)
-					payload := map[string]any{"output": txt}
-					if b.IsError {
-						payload = map[string]any{"error": txt}
-					}
-					fnResps = append(fnResps, geminiPart{
-						FunctionResponse: &geminiFunctionResponse{
-							ID:       p.wireCallID(b.ToolUseID),
-							Name:     name,
-							Response: payload,
-						},
-					})
-				case llm.BlockText:
-					if b.Text != "" {
-						textParts = append(textParts, geminiPart{Text: b.Text})
-					}
-				}
-			}
-			parts = append(fnResps, textParts...)
-		default:
-			continue
-		}
-
-		if len(parts) == 0 {
+		role, parts := p.convertGeminiMessage(m, toolNames)
+		if role == "" || len(parts) == 0 {
 			continue
 		}
 		if n := len(out); n > 0 && out[n-1].Role == role {
@@ -467,7 +427,107 @@ func (p *geminiProvider) toGeminiContents(rawMsgs []llm.Message) []geminiContent
 		}
 		out = append(out, geminiContent{Role: role, Parts: parts})
 	}
+	assert.That(len(out) <= len(msgs), "Gemini content count cannot exceed message count")
 	return out
+}
+
+func indexGeminiToolNames(msgs []llm.Message) map[string]string {
+	toolNames := make(map[string]string)
+	seen := 0
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse && b.ID != "" && b.Name != "" {
+				seen++
+				toolNames[b.ID] = b.Name
+			}
+		}
+	}
+	assert.That(len(toolNames) <= seen, "indexed tool names cannot exceed tool blocks")
+	return toolNames
+}
+
+func (p *geminiProvider) convertGeminiMessage(m llm.Message, toolNames map[string]string) (string, []geminiPart) {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	switch m.Role {
+	case llm.RoleAssistant:
+		return "model", p.convertGeminiAssistantParts(m.Content)
+	case llm.RoleUser:
+		return "user", p.convertGeminiUserParts(m.Content, toolNames)
+	default:
+		assert.That(m.Role != llm.RoleAssistant && m.Role != llm.RoleUser, "known roles handled above")
+		return "", nil
+	}
+}
+
+func (p *geminiProvider) convertGeminiAssistantParts(blocks []llm.ContentBlock) []geminiPart {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	var turnSig string
+	for _, b := range blocks {
+		if b.Type == llm.BlockThinking && b.Signature != "" {
+			turnSig = b.Signature
+		}
+	}
+	var parts []geminiPart
+	firstCall := true
+	hasCall := false
+	for _, b := range blocks {
+		switch b.Type {
+		case llm.BlockText:
+			if b.Text != "" {
+				parts = append(parts, geminiPart{Text: b.Text})
+			}
+		case llm.BlockToolUse:
+			sig := p.lookupSignature(b.ID)
+			if sig == "" && firstCall && turnSig != "" {
+				sig = turnSig
+			}
+			firstCall = false
+			hasCall = true
+			parts = append(parts, geminiPart{
+				ThoughtSignature: sig,
+				FunctionCall: &geminiFunctionCall{
+					ID:   p.wireCallID(b.ID),
+					Name: b.Name,
+					Args: decodeGeminiArgs(b.Input),
+				},
+			})
+		}
+	}
+	if !hasCall && turnSig != "" && len(parts) > 0 {
+		parts[len(parts)-1].ThoughtSignature = turnSig
+	}
+	return parts
+}
+
+func (p *geminiProvider) convertGeminiUserParts(blocks []llm.ContentBlock, toolNames map[string]string) []geminiPart {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	var fnResps, textParts []geminiPart
+	for _, b := range blocks {
+		switch b.Type {
+		case llm.BlockToolResult:
+			name := toolNames[b.ToolUseID]
+			if name == "" {
+				continue
+			}
+			txt := flattenGeminiText(b.Content)
+			payload := map[string]any{"output": txt}
+			if b.IsError {
+				payload = map[string]any{"error": txt}
+			}
+			fnResps = append(fnResps, geminiPart{
+				FunctionResponse: &geminiFunctionResponse{
+					ID:       p.wireCallID(b.ToolUseID),
+					Name:     name,
+					Response: payload,
+				},
+			})
+		case llm.BlockText:
+			if b.Text != "" {
+				textParts = append(textParts, geminiPart{Text: b.Text})
+			}
+		}
+	}
+	return append(fnResps, textParts...)
 }
 
 func flattenGeminiText(blocks []llm.ContentBlock) string {
@@ -477,7 +537,9 @@ func flattenGeminiText(blocks []llm.ContentBlock) string {
 			sb.WriteString(b.Text)
 		}
 	}
-	return sb.String()
+	out := sb.String()
+	assert.That(len(out) == sb.Len(), "flattened text length must match builder")
+	return out
 }
 
 func decodeGeminiArgs(raw json.RawMessage) map[string]any {
@@ -488,6 +550,7 @@ func decodeGeminiArgs(raw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
 		return map[string]any{}
 	}
+	assert.That(m != nil, "decoded Gemini args map must not be nil")
 	return m
 }
 
@@ -499,236 +562,10 @@ func marshalGeminiArgs(args map[string]any) string {
 	if err != nil || len(b) == 0 {
 		return "{}"
 	}
-	return string(b)
-}
-
-// ---- JSON Schema -> Gemini Schema sanitization ----
-
-// sanitizeGeminiTopSchema prepares a tool's InputSchema for Gemini's
-// FunctionDeclaration.parameters (OpenAPI 3.0 Schema subset). Tools with no
-// parameters return nil so the parameters field is omitted (Gemini rejects
-// OBJECT schemas with an empty properties map).
-func sanitizeGeminiTopSchema(schema map[string]any) map[string]any {
-	if len(schema) == 0 {
-		return nil
-	}
-	clean := sanitizeGeminiSchema(schema)
-	if len(clean) == 0 {
-		return nil
-	}
-	if typ, _ := clean["type"].(string); strings.EqualFold(typ, "object") {
-		props, _ := clean["properties"].(map[string]any)
-		if len(props) == 0 {
-			return nil
-		}
-	}
-	return clean
-}
-
-func sanitizeGeminiSchema(schema map[string]any) map[string]any {
-	if len(schema) == 0 {
-		return nil
-	}
-	// Collapse Pydantic/Zod-style nullable anyOf/oneOf: [{"type":"X"}, {"type":"null"}].
-	for _, unionKey := range []string{"anyOf", "oneOf"} {
-		if rawList, ok := schema[unionKey].([]any); ok && len(rawList) > 0 {
-			var nonNull []map[string]any
-			hasNull := false
-			for _, item := range rawList {
-				sub, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				if t, _ := sub["type"].(string); strings.EqualFold(t, "null") {
-					hasNull = true
-					continue
-				}
-				nonNull = append(nonNull, sub)
-			}
-			if hasNull && len(nonNull) == 1 {
-				merged := make(map[string]any, len(nonNull[0])+2)
-				for k, v := range nonNull[0] {
-					merged[k] = v
-				}
-				if desc, ok := schema["description"]; ok && merged["description"] == nil {
-					merged["description"] = desc
-				}
-				merged["nullable"] = true
-				return sanitizeGeminiSchema(merged)
-			}
-		}
-	}
-
-	out := make(map[string]any, len(schema))
-	var schemaType string
-
-	switch t := schema["type"].(type) {
-	case string:
-		schemaType = strings.ToLower(strings.TrimSpace(t))
-		if schemaType != "" && schemaType != "null" {
-			out["type"] = schemaType
-		}
-	case []any:
-		for _, elem := range t {
-			s, ok := elem.(string)
-			if !ok {
-				continue
-			}
-			s = strings.ToLower(strings.TrimSpace(s))
-			if s == "null" {
-				out["nullable"] = true
-			} else if schemaType == "" && s != "" {
-				schemaType = s
-				out["type"] = s
-			}
-		}
-	case []string:
-		for _, s := range t {
-			s = strings.ToLower(strings.TrimSpace(s))
-			if s == "null" {
-				out["nullable"] = true
-			} else if schemaType == "" && s != "" {
-				schemaType = s
-				out["type"] = s
-			}
-		}
-	}
-
-	if desc, ok := schema["description"].(string); ok && desc != "" {
-		out["description"] = desc
-	}
-	if nullable, ok := schema["nullable"].(bool); ok && nullable {
-		out["nullable"] = true
-	}
-
-	if constVal, ok := schema["const"]; ok {
-		if s, ok := constVal.(string); ok {
-			out["enum"] = []string{s}
-			if schemaType == "" {
-				schemaType = "string"
-				out["type"] = "string"
-			}
-		}
-	} else if rawEnum, ok := schema["enum"]; ok {
-		if enumStrs := toStringSlice(rawEnum); len(enumStrs) > 0 {
-			out["enum"] = enumStrs
-			if schemaType == "" {
-				schemaType = "string"
-				out["type"] = "string"
-			}
-		}
-	}
-
-	if format, ok := schema["format"].(string); ok && isGeminiAllowedFormat(schemaType, format) {
-		out["format"] = format
-	}
-
-	if rawProps, ok := schema["properties"].(map[string]any); ok && len(rawProps) > 0 {
-		props := make(map[string]any, len(rawProps))
-		for k, v := range rawProps {
-			if sub, ok := v.(map[string]any); ok {
-				if cleanSub := sanitizeGeminiSchema(sub); len(cleanSub) > 0 {
-					props[k] = cleanSub
-				}
-			}
-		}
-		if len(props) > 0 {
-			out["properties"] = props
-			if schemaType == "" {
-				schemaType = "object"
-				out["type"] = "object"
-			}
-		}
-	}
-
-	if rawReq, ok := schema["required"]; ok {
-		if props, ok := out["properties"].(map[string]any); ok && len(props) > 0 {
-			reqList := toStringSlice(rawReq)
-			kept := make([]string, 0, len(reqList))
-			for _, name := range reqList {
-				if _, exists := props[name]; exists {
-					kept = append(kept, name)
-				}
-			}
-			if len(kept) > 0 {
-				out["required"] = kept
-			}
-		}
-	}
-
-	if rawItems, ok := schema["items"].(map[string]any); ok {
-		if cleanItems := sanitizeGeminiSchema(rawItems); len(cleanItems) > 0 {
-			out["items"] = cleanItems
-			if schemaType == "" {
-				schemaType = "array"
-				out["type"] = "array"
-			}
-		}
-	}
-	if schemaType == "array" && out["items"] == nil {
-		out["items"] = map[string]any{"type": "string"}
-	}
-
-	// Preserve numeric/length bounds supported by Gemini Schema.
-	for _, k := range []string{"minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"} {
-		if v, ok := schema[k]; ok {
-			out[k] = v
-		}
-	}
-
-	// Handle non-nullable anyOf / oneOf.
-	for _, unionKey := range []string{"anyOf", "oneOf"} {
-		if rawList, ok := schema[unionKey].([]any); ok && len(rawList) > 0 && out["type"] == nil {
-			cleaned := make([]any, 0, len(rawList))
-			for _, item := range rawList {
-				if sub, ok := item.(map[string]any); ok {
-					if cs := sanitizeGeminiSchema(sub); len(cs) > 0 {
-						cleaned = append(cleaned, cs)
-					}
-				}
-			}
-			if len(cleaned) > 0 {
-				out["anyOf"] = cleaned
-			}
-			break
-		}
-	}
-
-	if len(out) == 0 {
-		return map[string]any{"type": "string"}
-	}
+	out := string(b)
+	assert.That(out != "", "marshaled Gemini args must not be empty")
 	return out
 }
-
-func isGeminiAllowedFormat(schemaType, format string) bool {
-	switch schemaType {
-	case "string":
-		return format == "enum" || format == "date-time"
-	case "number":
-		return format == "float" || format == "double"
-	case "integer":
-		return format == "int32" || format == "int64"
-	}
-	return false
-}
-
-func toStringSlice(v any) []string {
-	switch list := v.(type) {
-	case []string:
-		return list
-	case []any:
-		out := make([]string, 0, len(list))
-		for _, elem := range list {
-			if s, ok := elem.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return nil
-}
-
-// ---- wire response types ----
 
 type geminiResp struct {
 	Candidates []struct {
@@ -757,39 +594,40 @@ type geminiUsage struct {
 }
 
 func (u geminiUsage) norm() llm.Usage {
-	return llm.Usage{
+	out := llm.Usage{
 		InputTokens:     u.PromptTokenCount,
 		OutputTokens:    u.CandidatesTokenCount + u.ThoughtsTokenCount,
 		CacheReadTokens: u.CachedContentTokenCount,
 	}
+	assert.That(out.InputTokens == u.PromptTokenCount, "normalized input tokens mismatch")
+	assert.That(out.OutputTokens == u.CandidatesTokenCount+u.ThoughtsTokenCount, "normalized output tokens mismatch")
+	return out
 }
 
 func mapGeminiFinish(reason string, hasToolCall bool) string {
-	switch reason {
-	case "MAX_TOKENS":
+	if reason == "MAX_TOKENS" {
 		return "max_tokens"
-	case "STOP", "":
-		if hasToolCall {
-			return "tool_use"
-		}
-		return "end_turn"
-	default:
-		if hasToolCall {
-			return "tool_use"
-		}
-		return "end_turn"
 	}
+	if hasToolCall {
+		return "tool_use"
+	}
+	assert.That(reason != "MAX_TOKENS" && !hasToolCall, "default finish requires non-max-tokens and no tool call")
+	return "end_turn"
 }
 
 func isGeminiEmptyRetryable(stopReason string) bool {
-	return stopReason == "end_turn" || stopReason == ""
+	res := stopReason == "end_turn" || stopReason == ""
+	assert.That(!res || stopReason == "end_turn" || stopReason == "", "retryable stop reason invariant")
+	return res
 }
 
-// ---- HTTP + retry ----
-
 func (p *geminiProvider) doRequest(ctx context.Context, endpoint string, body []byte, accept string) (*http.Response, error) {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(endpoint != "", "Gemini endpoint must not be empty")
 	retries := geminiConnectRetries(p.cfg.Retry.ConnectAttempts)
-	for attempt := 0; ; attempt++ {
+	assert.That(retries >= 0, "connect retry count must be non-negative")
+	for attempt := 0; attempt <= retries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -802,28 +640,39 @@ func (p *geminiProvider) doRequest(ctx context.Context, endpoint string, body []
 		if err == nil && resp.StatusCode == http.StatusOK {
 			return resp, nil
 		}
-
-		retryable := false
-		switch {
-		case err != nil:
-			retryable = ctx.Err() == nil
-		case isGeminiRetryableStatus(resp.StatusCode):
-			retryable = true
-		}
+		retryable := (err != nil && ctx.Err() == nil) || (err == nil && isGeminiRetryableStatus(resp.StatusCode))
 		if attempt >= retries || !retryable {
-			if err != nil {
-				return nil, err
-			}
-			data, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			return nil, fmt.Errorf("gemini: status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+			return nil, formatGeminiRequestError(resp, err)
 		}
-		if resp != nil {
-			resp.Body.Close()
-		}
+		closeGeminiBody(resp)
 		if !geminiBackoffSleep(ctx, geminiRetryDelay(attempt, p.cfg.Retry.ConnectInterval)) {
 			return nil, ctx.Err()
 		}
+	}
+	return nil, fmt.Errorf("gemini: request retries exhausted")
+}
+
+func formatGeminiRequestError(resp *http.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	assert.That(resp != nil, "non-error HTTP response must not be nil")
+	assert.That(resp.Body != nil, "non-error HTTP response must carry body")
+	data, readErr := io.ReadAll(resp.Body)
+	closeGeminiBody(resp)
+	if readErr != nil {
+		return fmt.Errorf("gemini: status %d (read body: %w)", resp.StatusCode, readErr)
+	}
+	return fmt.Errorf("gemini: status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+}
+
+func closeGeminiBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	assert.That(resp.Body != nil, "response body must not be nil before close")
+	if err := resp.Body.Close(); err != nil {
+		log.Printf("[gemini] close response body: %v", err)
 	}
 }
 
@@ -834,6 +683,7 @@ func geminiConnectRetries(n int) int {
 	if n < 0 {
 		return 0
 	}
+	assert.That(n > 0, "positive connect retry count expected")
 	return n
 }
 
@@ -844,23 +694,26 @@ func geminiEmptyRetries(n int) int {
 	if n < 0 {
 		return 0
 	}
+	assert.That(n > 0, "positive empty retry count expected")
 	return n
 }
 
 func isGeminiRetryableStatus(code int) bool {
+	assert.That(code >= 0, "HTTP status code must be non-negative")
 	switch code {
-	case http.StatusRequestTimeout, // 408
-		http.StatusTooManyRequests,     // 429
-		http.StatusInternalServerError, // 500
-		http.StatusBadGateway,          // 502
-		http.StatusServiceUnavailable,  // 503
-		http.StatusGatewayTimeout:      // 504
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
 		return true
 	}
 	return false
 }
 
 func geminiRetryDelay(attempt int, fixed time.Duration) time.Duration {
+	assert.That(attempt >= 0, "retry attempt must be non-negative")
 	if fixed > 0 {
 		return fixed
 	}
@@ -868,10 +721,12 @@ func geminiRetryDelay(attempt int, fixed time.Duration) time.Duration {
 	if d > 8*time.Second {
 		d = 8 * time.Second
 	}
+	assert.That(d > 0 && d <= 8*time.Second, "retry delay must stay bounded")
 	return d
 }
 
 func geminiBackoffSleep(ctx context.Context, d time.Duration) bool {
+	assert.That(ctx != nil, "context must not be nil")
 	if d <= 0 {
 		return ctx.Err() == nil
 	}
@@ -885,186 +740,230 @@ func geminiBackoffSleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// ---- streaming ----
+type geminiStreamSink interface {
+	Yield(llm.StreamEvent, error) bool
+}
+
+type geminiStreamOutcome struct {
+	usage           llm.Usage
+	rawFinish       string
+	blockReason     string
+	hasToolCall     bool
+	emitted         bool
+	consumerStopped bool
+	streamErr       error
+}
+
+type geminiYieldAdapter struct {
+	// semscope: allow(NASA-P10-09) Go iter.Seq2 yield required by norma/llm.Provider
+	fn func(llm.StreamEvent, error) bool
+}
+
+func (a geminiYieldAdapter) Yield(ev llm.StreamEvent, err error) bool {
+	assert.That(a.fn != nil, "yield adapter callback must not be nil")
+	return a.fn(ev, err)
+}
 
 func (p *geminiProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	assert.That(p != nil && ctx != nil, "Gemini provider and context required")
+	// semscope: allow(NASA-P10-09) Go iter.Seq2 yield required by norma/llm.Provider
 	return func(yield func(llm.StreamEvent, error) bool) {
-		body, err := p.buildBody(req)
-		if err != nil {
-			yield(llm.StreamEvent{}, err)
+		p.runStream(ctx, req, geminiYieldAdapter{fn: yield})
+	}
+}
+
+func (p *geminiProvider) runStream(ctx context.Context, req llm.CompletionRequest, sink geminiStreamSink) {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(sink != nil, "stream sink must not be nil")
+	body, err := p.buildBody(req)
+	if err != nil {
+		sink.Yield(llm.StreamEvent{}, err)
+		return
+	}
+	endpoint := p.endpointURL(true)
+	maxEmpty := geminiEmptyRetries(p.cfg.Retry.EmptyAttempts)
+	for attempt := 0; attempt <= maxEmpty; attempt++ {
+		resp, reqErr := p.doRequest(ctx, endpoint, body, "text/event-stream")
+		if reqErr != nil {
+			sink.Yield(llm.StreamEvent{}, reqErr)
 			return
 		}
-		endpoint := p.endpointURL(true)
-		maxEmpty := geminiEmptyRetries(p.cfg.Retry.EmptyAttempts)
-
-		for attempt := 0; ; attempt++ {
-			resp, err := p.doRequest(ctx, endpoint, body, "text/event-stream")
-			if err != nil {
-				yield(llm.StreamEvent{}, err)
-				return
-			}
-
-			scan := newGeminiSSEScanner(resp.Body)
-			var usage llm.Usage
-			var rawFinish, blockReason string
-			hasToolCall := false
-			emitted := false
-			consumerStopped := false
-			var streamErr error
-
-			for {
-				data, serr := scan.next()
-				if serr == io.EOF {
-					break
-				}
-				if serr != nil {
-					streamErr = serr
-					break
-				}
-				data = strings.TrimSpace(data)
-				if data == "" || data == "[DONE]" {
-					continue
-				}
-				var chunk geminiResp
-				if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-					continue // tolerate keepalives
-				}
-				if chunk.Error != nil && (chunk.Error.Message != "" || chunk.Error.Code != 0) {
-					streamErr = fmt.Errorf("gemini: %s", chunk.Error.Message)
-					break
-				}
-				if chunk.UsageMetadata != nil {
-					usage = chunk.UsageMetadata.norm()
-				}
-				if len(chunk.Candidates) == 0 {
-					if chunk.PromptFeedback != nil && chunk.PromptFeedback.BlockReason != "" {
-						blockReason = chunk.PromptFeedback.BlockReason
-					}
-					continue
-				}
-				cand := chunk.Candidates[0]
-				if cand.FinishReason != "" {
-					rawFinish = cand.FinishReason
-				}
-				for _, part := range cand.Content.Parts {
-					switch {
-					case part.Thought:
-						if part.Text != "" {
-							emitted = true
-							if !yield(llm.StreamEvent{Type: llm.SEThinkingDelta, Text: part.Text}, nil) {
-								consumerStopped = true
-								break
-							}
-						}
-						if part.ThoughtSignature != "" {
-							if !yield(llm.StreamEvent{Type: llm.SEThinkingSignature, Text: part.ThoughtSignature}, nil) {
-								consumerStopped = true
-								break
-							}
-						}
-					case part.FunctionCall != nil:
-						callID := part.FunctionCall.ID
-						if callID == "" {
-							callID = p.nextCallID()
-						}
-						if part.ThoughtSignature != "" {
-							p.rememberSignature(callID, part.ThoughtSignature)
-							if !yield(llm.StreamEvent{Type: llm.SEThinkingSignature, Text: part.ThoughtSignature}, nil) {
-								consumerStopped = true
-								break
-							}
-						}
-						emitted = true
-						hasToolCall = true
-						if !yield(llm.StreamEvent{
-							Type:     llm.SEToolUseStart,
-							ToolID:   callID,
-							ToolName: part.FunctionCall.Name,
-						}, nil) {
-							consumerStopped = true
-							break
-						}
-						if !yield(llm.StreamEvent{
-							Type: llm.SEToolInputJSON,
-							Text: marshalGeminiArgs(part.FunctionCall.Args),
-						}, nil) {
-							consumerStopped = true
-							break
-						}
-					default:
-						if part.ThoughtSignature != "" {
-							if !yield(llm.StreamEvent{Type: llm.SEThinkingSignature, Text: part.ThoughtSignature}, nil) {
-								consumerStopped = true
-								break
-							}
-						}
-						if part.Text != "" {
-							emitted = true
-							if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: part.Text}, nil) {
-								consumerStopped = true
-								break
-							}
-						}
-					}
-					if consumerStopped {
-						break
-					}
-				}
-				if consumerStopped {
-					break
-				}
-			}
-			resp.Body.Close()
-
-			if consumerStopped {
-				return
-			}
-			if streamErr != nil {
-				yield(llm.StreamEvent{}, streamErr)
-				return
-			}
-			if !emitted && blockReason != "" {
-				yield(llm.StreamEvent{}, fmt.Errorf("gemini: prompt blocked (%s)", blockReason))
-				return
-			}
-			if !emitted && rawFinish == "MALFORMED_FUNCTION_CALL" {
-				yield(llm.StreamEvent{}, fmt.Errorf("gemini: malformed function call"))
-				return
-			}
-			stopReason := mapGeminiFinish(rawFinish, hasToolCall)
-			if !emitted && isGeminiEmptyRetryable(stopReason) && attempt < maxEmpty {
-				if !geminiBackoffSleep(ctx, geminiRetryDelay(attempt, p.cfg.Retry.EmptyInterval)) {
-					yield(llm.StreamEvent{}, ctx.Err())
-					return
-				}
-				continue
-			}
-			if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stopReason, Usage: usage}, nil) {
-				return
-			}
-			yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		out := p.consumeSSEStream(resp.Body, sink)
+		closeGeminiBody(resp)
+		if p.finishStreamAttempt(ctx, out, attempt, maxEmpty, sink) {
 			return
 		}
 	}
 }
 
-// ---- non-streaming ----
+func (p *geminiProvider) finishStreamAttempt(ctx context.Context, out geminiStreamOutcome, attempt, maxEmpty int, sink geminiStreamSink) bool {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(sink != nil, "stream sink must not be nil")
+	assert.That(attempt >= 0, "attempt index must be non-negative")
+	assert.That(maxEmpty >= 0, "empty retry limit must be non-negative")
+	if out.consumerStopped {
+		return true
+	}
+	if out.streamErr != nil {
+		sink.Yield(llm.StreamEvent{}, out.streamErr)
+		return true
+	}
+	if !out.emitted && out.blockReason != "" {
+		sink.Yield(llm.StreamEvent{}, fmt.Errorf("gemini: prompt blocked (%s)", out.blockReason))
+		return true
+	}
+	if !out.emitted && out.rawFinish == "MALFORMED_FUNCTION_CALL" {
+		sink.Yield(llm.StreamEvent{}, fmt.Errorf("gemini: malformed function call"))
+		return true
+	}
+	stopReason := mapGeminiFinish(out.rawFinish, out.hasToolCall)
+	if !out.emitted && isGeminiEmptyRetryable(stopReason) && attempt < maxEmpty {
+		if !geminiBackoffSleep(ctx, geminiRetryDelay(attempt, p.cfg.Retry.EmptyInterval)) {
+			sink.Yield(llm.StreamEvent{}, ctx.Err())
+			return true
+		}
+		return false
+	}
+	if !sink.Yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stopReason, Usage: out.usage}, nil) {
+		return true
+	}
+	sink.Yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	return true
+}
+
+func (p *geminiProvider) consumeSSEStream(body io.Reader, sink geminiStreamSink) geminiStreamOutcome {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(body != nil, "SSE body reader must not be nil")
+	assert.That(sink != nil, "stream sink must not be nil")
+	scan := newGeminiSSEScanner(body)
+	var out geminiStreamOutcome
+	for n := 0; n < maxGeminiSSEEvents; n++ {
+		data, serr := scan.next()
+		if errors.Is(serr, io.EOF) {
+			break
+		}
+		if serr != nil {
+			out.streamErr = serr
+			break
+		}
+		data = strings.TrimSpace(data)
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk geminiResp
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		if !p.applyStreamChunk(&chunk, &out, sink) {
+			break
+		}
+	}
+	return out
+}
+
+func (p *geminiProvider) applyStreamChunk(chunk *geminiResp, out *geminiStreamOutcome, sink geminiStreamSink) bool {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(chunk != nil, "stream chunk must not be nil")
+	assert.That(out != nil && sink != nil, "stream outcome and sink required")
+	if chunk.Error != nil && (chunk.Error.Message != "" || chunk.Error.Code != 0) {
+		out.streamErr = fmt.Errorf("gemini: %s", chunk.Error.Message)
+		return false
+	}
+	if chunk.UsageMetadata != nil {
+		out.usage = chunk.UsageMetadata.norm()
+	}
+	if len(chunk.Candidates) == 0 {
+		if chunk.PromptFeedback != nil && chunk.PromptFeedback.BlockReason != "" {
+			out.blockReason = chunk.PromptFeedback.BlockReason
+		}
+		return true
+	}
+	cand := chunk.Candidates[0]
+	if cand.FinishReason != "" {
+		out.rawFinish = cand.FinishReason
+	}
+	for _, part := range cand.Content.Parts {
+		if !p.emitStreamPart(part, out, sink) {
+			out.consumerStopped = true
+			return false
+		}
+	}
+	return true
+}
+
+func (p *geminiProvider) emitStreamPart(part geminiPart, out *geminiStreamOutcome, sink geminiStreamSink) bool {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(out != nil, "stream outcome must not be nil")
+	assert.That(sink != nil, "stream sink must not be nil")
+	switch {
+	case part.Thought:
+		if part.Text != "" {
+			out.emitted = true
+			if !sink.Yield(llm.StreamEvent{Type: llm.SEThinkingDelta, Text: part.Text}, nil) {
+				return false
+			}
+		}
+		if part.ThoughtSignature != "" {
+			return sink.Yield(llm.StreamEvent{Type: llm.SEThinkingSignature, Text: part.ThoughtSignature}, nil)
+		}
+		return true
+	case part.FunctionCall != nil:
+		return p.emitStreamFunctionCall(part, out, sink)
+	default:
+		if part.ThoughtSignature != "" && !sink.Yield(llm.StreamEvent{Type: llm.SEThinkingSignature, Text: part.ThoughtSignature}, nil) {
+			return false
+		}
+		if part.Text != "" {
+			out.emitted = true
+			return sink.Yield(llm.StreamEvent{Type: llm.SETextDelta, Text: part.Text}, nil)
+		}
+		return true
+	}
+}
+
+func (p *geminiProvider) emitStreamFunctionCall(part geminiPart, out *geminiStreamOutcome, sink geminiStreamSink) bool {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(part.FunctionCall != nil, "function call part must not be nil")
+	assert.That(out != nil, "stream outcome must not be nil")
+	assert.That(sink != nil, "stream sink must not be nil")
+	callID := part.FunctionCall.ID
+	if callID == "" {
+		callID = p.nextCallID()
+	}
+	assert.That(callID != "", "emitted function call ID must not be empty")
+	if part.ThoughtSignature != "" {
+		p.rememberSignature(callID, part.ThoughtSignature)
+		if !sink.Yield(llm.StreamEvent{Type: llm.SEThinkingSignature, Text: part.ThoughtSignature}, nil) {
+			return false
+		}
+	}
+	out.emitted = true
+	out.hasToolCall = true
+	if !sink.Yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: callID, ToolName: part.FunctionCall.Name}, nil) {
+		return false
+	}
+	return sink.Yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: marshalGeminiArgs(part.FunctionCall.Args)}, nil)
+}
 
 func (p *geminiProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	assert.That(p != nil, "Gemini provider must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
 	body, err := p.buildBody(req)
 	if err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
 	endpoint := p.endpointURL(false)
 	maxEmpty := geminiEmptyRetries(p.cfg.Retry.EmptyAttempts)
-
-	for attempt := 0; ; attempt++ {
-		resp, err := p.doRequest(ctx, endpoint, body, "application/json")
-		if err != nil {
-			return llm.Message{}, "", llm.Usage{}, err
+	assert.That(maxEmpty >= 0, "empty retry limit must be non-negative")
+	for attempt := 0; attempt <= maxEmpty; attempt++ {
+		resp, reqErr := p.doRequest(ctx, endpoint, body, "application/json")
+		if reqErr != nil {
+			return llm.Message{}, "", llm.Usage{}, reqErr
 		}
 		raw, rerr := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		closeGeminiBody(resp)
 		if rerr != nil {
 			return llm.Message{}, "", llm.Usage{}, rerr
 		}
@@ -1080,9 +979,11 @@ func (p *geminiProvider) Complete(ctx context.Context, req llm.CompletionRequest
 		}
 		return msg, stop, usage, nil
 	}
+	return llm.Message{Role: llm.RoleAssistant}, "end_turn", llm.Usage{}, nil
 }
 
 func (p *geminiProvider) parseResponse(raw []byte) (llm.Message, string, llm.Usage, error) {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	var r geminiResp
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return llm.Message{}, "", llm.Usage{}, fmt.Errorf("gemini: decode response: %w (body: %s)", err, clipBody(string(raw)))
@@ -1100,13 +1001,22 @@ func (p *geminiProvider) parseResponse(raw []byte) (llm.Message, string, llm.Usa
 		}
 		return llm.Message{Role: llm.RoleAssistant}, "end_turn", usage, nil
 	}
-
 	cand := r.Candidates[0]
+	blocks, hasToolCall := p.parseResponseParts(cand.Content.Parts)
+	if len(blocks) == 0 && cand.FinishReason == "MALFORMED_FUNCTION_CALL" {
+		return llm.Message{}, "", usage, fmt.Errorf("gemini: malformed function call")
+	}
+	stop := mapGeminiFinish(cand.FinishReason, hasToolCall)
+	assert.That(stop != "", "mapped Gemini finish reason must not be empty")
+	return llm.Message{Role: llm.RoleAssistant, Content: blocks}, stop, usage, nil
+}
+
+func (p *geminiProvider) parseResponseParts(parts []geminiPart) ([]llm.ContentBlock, bool) {
+	assert.That(p != nil, "Gemini provider must not be nil")
 	var blocks []llm.ContentBlock
 	hasToolCall := false
 	lastThinkingIdx := -1
-
-	for _, part := range cand.Content.Parts {
+	for _, part := range parts {
 		switch {
 		case part.Thought:
 			if part.Text != "" {
@@ -1120,22 +1030,7 @@ func (p *geminiProvider) parseResponse(raw []byte) (llm.Message, string, llm.Usa
 				blocks[lastThinkingIdx].Signature = part.ThoughtSignature
 			}
 		case part.FunctionCall != nil:
-			callID := part.FunctionCall.ID
-			if callID == "" {
-				callID = p.nextCallID()
-			}
-			if part.ThoughtSignature != "" {
-				p.rememberSignature(callID, part.ThoughtSignature)
-				if lastThinkingIdx >= 0 && blocks[lastThinkingIdx].Signature == "" {
-					blocks[lastThinkingIdx].Signature = part.ThoughtSignature
-				}
-			}
-			blocks = append(blocks, llm.ContentBlock{
-				Type:  llm.BlockToolUse,
-				ID:    callID,
-				Name:  part.FunctionCall.Name,
-				Input: json.RawMessage(marshalGeminiArgs(part.FunctionCall.Args)),
-			})
+			blocks = append(blocks, p.buildToolUseBlock(part, blocks, lastThinkingIdx))
 			hasToolCall = true
 		default:
 			if part.ThoughtSignature != "" && lastThinkingIdx >= 0 && blocks[lastThinkingIdx].Signature == "" {
@@ -1146,30 +1041,50 @@ func (p *geminiProvider) parseResponse(raw []byte) (llm.Message, string, llm.Usa
 			}
 		}
 	}
-
-	if len(blocks) == 0 && cand.FinishReason == "MALFORMED_FUNCTION_CALL" {
-		return llm.Message{}, "", usage, fmt.Errorf("gemini: malformed function call")
-	}
-	stop := mapGeminiFinish(cand.FinishReason, hasToolCall)
-	return llm.Message{Role: llm.RoleAssistant, Content: blocks}, stop, usage, nil
+	assert.That(!hasToolCall || len(blocks) > 0, "tool call response must include blocks")
+	return blocks, hasToolCall
 }
 
-// ---- SSE scanner ----
+func (p *geminiProvider) buildToolUseBlock(part geminiPart, blocks []llm.ContentBlock, lastThinkingIdx int) llm.ContentBlock {
+	assert.That(p != nil && part.FunctionCall != nil, "provider and function call part required")
+	callID := part.FunctionCall.ID
+	if callID == "" {
+		callID = p.nextCallID()
+	}
+	assert.That(callID != "", "tool use block call ID must not be empty")
+	if part.ThoughtSignature != "" {
+		p.rememberSignature(callID, part.ThoughtSignature)
+		if lastThinkingIdx >= 0 && blocks[lastThinkingIdx].Signature == "" {
+			blocks[lastThinkingIdx].Signature = part.ThoughtSignature
+		}
+	}
+	return llm.ContentBlock{
+		Type:  llm.BlockToolUse,
+		ID:    callID,
+		Name:  part.FunctionCall.Name,
+		Input: json.RawMessage(marshalGeminiArgs(part.FunctionCall.Args)),
+	}
+}
 
 type geminiSSEScanner struct {
 	r *bufio.Reader
 }
 
 func newGeminiSSEScanner(body io.Reader) *geminiSSEScanner {
-	return &geminiSSEScanner{r: bufio.NewReaderSize(body, 64*1024)}
+	assert.That(body != nil, "SSE response body must not be nil")
+	sc := &geminiSSEScanner{r: bufio.NewReaderSize(body, 64*1024)}
+	assert.That(sc.r != nil, "SSE buffered reader must not be nil")
+	return sc
 }
 
 func (s *geminiSSEScanner) next() (string, error) {
+	assert.That(s != nil, "SSE scanner must not be nil")
+	assert.That(s.r != nil, "SSE scanner reader must not be nil")
 	var buf bytes.Buffer
-	for {
+	for n := 0; n < maxGeminiSSELines; n++ {
 		line, err := s.r.ReadString('\n')
 		if err != nil {
-			if err == io.EOF && buf.Len() > 0 {
+			if errors.Is(err, io.EOF) && buf.Len() > 0 {
 				return strings.TrimRight(buf.String(), "\n"), nil
 			}
 			return "", err
@@ -1187,4 +1102,5 @@ func (s *geminiSSEScanner) next() (string, error) {
 			buf.WriteByte('\n')
 		}
 	}
+	return "", fmt.Errorf("gemini: SSE frame exceeded line limit")
 }

@@ -9,14 +9,15 @@ import (
 	"testing"
 )
 
-func TestStreamableClientHostOverrideAcrossSession(t *testing.T) {
-	type observed struct {
-		method string
-		host   string
-		header string
-	}
-	var seen []observed
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+type observedHostRequest struct {
+	method string
+	host   string
+	header string
+}
+
+func newHostOverrideHandler(t *testing.T, seen *[]observedHostRequest) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
 		method := r.Method
 		var req rpcRequest
 		if r.Method == http.MethodPost {
@@ -27,20 +28,38 @@ func TestStreamableClientHostOverrideAcrossSession(t *testing.T) {
 			}
 			method = req.Method
 		}
-		seen = append(seen, observed{method: method, host: r.Host, header: r.Header.Get("X-MCP-Test")})
-		w.Header().Set("Content-Type", "application/json")
-		switch method {
-		case "initialize":
-			w.Header().Set("Mcp-Session-Id", "session-1")
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}`, req.ID)
-		case "notifications/initialized":
-			w.WriteHeader(http.StatusAccepted)
-		case "tools/list":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[]}}`, req.ID)
-		case "tools/call":
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"ok"}]}}`, req.ID)
-		}
-	}))
+		*seen = append(*seen, observedHostRequest{
+			method: method,
+			host:   r.Host,
+			header: r.Header.Get("X-MCP-Test"),
+		})
+		writeHostOverrideResponse(t, w, method, req.ID)
+	}
+}
+
+func writeHostOverrideResponse(t *testing.T, w http.ResponseWriter, method string, id int) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	var writeErr error
+	switch method {
+	case "initialize":
+		w.Header().Set("Mcp-Session-Id", "session-1")
+		_, writeErr = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}`, id)
+	case "notifications/initialized":
+		w.WriteHeader(http.StatusAccepted)
+	case "tools/list":
+		_, writeErr = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[]}}`, id)
+	case "tools/call":
+		_, writeErr = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"ok"}]}}`, id)
+	}
+	if writeErr != nil {
+		t.Errorf("write %s response: %v", method, writeErr)
+	}
+}
+
+func TestStreamableClientHostOverrideAcrossSession(t *testing.T) {
+	var seen []observedHostRequest
+	srv := httptest.NewServer(newHostOverrideHandler(t, &seen))
 	defer srv.Close()
 
 	c, err := New(context.Background(), "test", srv.URL, map[string]string{

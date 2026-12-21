@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/ryancraig/lantern/agent"
 )
 
 const (

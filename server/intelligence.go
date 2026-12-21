@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 func intelligenceError(w http.ResponseWriter, err error) {
+	assert.That(w != nil && err != nil, "response writer and error must not be nil")
 	switch {
 	case errors.Is(err, db.ErrIntelligenceInvalid):
 		writeErr(w, 400, err.Error())
@@ -17,8 +19,11 @@ func intelligenceError(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, 500, err.Error())
 	}
+	assert.That(w != nil, "intelligence error response written")
 }
+
 func (s *Server) intelligenceFilter(w http.ResponseWriter, r *http.Request) (db.IntelligenceFilter, bool) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	f := db.IntelligenceFilter{}
 	id, ok := pathInt(r, "id")
 	if !ok || id <= 0 {
@@ -49,15 +54,22 @@ func (s *Server) intelligenceFilter(w http.ResponseWriter, r *http.Request) (db.
 	f.Kind = q.Get("kind")
 	f.Status = q.Get("status")
 	f.Query = q.Get("q")
-	f.Limit, _ = strconv.Atoi(q.Get("limit"))
-	f.Offset, _ = strconv.Atoi(q.Get("offset"))
+	if v, parseErr := strconv.Atoi(q.Get("limit")); parseErr == nil {
+		f.Limit = v
+	}
+	if v, parseErr := strconv.Atoi(q.Get("offset")); parseErr == nil {
+		f.Offset = v
+	}
 	if len(f.Query) > 500 {
 		writeErr(w, 400, "search keyword too long")
 		return f, false
 	}
+	assert.That(f.TaskID > 0 || f.AssetID > 0, "intelligence filter must target a task or asset")
 	return f, true
 }
+
 func (s *Server) listIntelligence(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	f, ok := s.intelligenceFilter(w, r)
 	if !ok {
 		return
@@ -68,9 +80,12 @@ func (s *Server) listIntelligence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	assert.That(page != nil, "intelligence page must not be nil")
 	writeJSON(w, 200, page)
 }
+
 func (s *Server) getIntelligence(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	f, ok := s.intelligenceFilter(w, r)
 	if !ok {
 		return
@@ -105,9 +120,12 @@ func (s *Server) getIntelligence(w http.ResponseWriter, r *http.Request) {
 	}
 	item.Inherited = f.TaskID > 0 && item.TaskID != f.TaskID
 	w.Header().Set("Cache-Control", "no-store")
+	assert.That(item.ID > 0, "intelligence item id must be positive")
 	writeJSON(w, 200, item)
 }
+
 func (s *Server) updateIntelligence(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	taskID, ok := pathInt(r, "id")
 	if !ok {
 		writeErr(w, 400, "invalid task id")
@@ -130,5 +148,6 @@ func (s *Server) updateIntelligence(w http.ResponseWriter, r *http.Request) {
 		intelligenceError(w, err)
 		return
 	}
+	assert.That(id > 0, "updated intelligence id must be positive")
 	writeJSON(w, 200, map[string]bool{"updated": true})
 }

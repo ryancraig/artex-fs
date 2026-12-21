@@ -8,35 +8,63 @@ import (
 	"testing"
 )
 
+func runNativeSedCase(t *testing.T, idx int, source string) string {
+	t.Helper()
+	var cmd *exec.Cmd
+	switch idx {
+	case 0:
+		cmd = exec.CommandContext(t.Context(), "sed", "s#probe2_results.txt#probe3_results.txt#; s#bodies2/#bodies3/#")
+	case 1:
+		cmd = exec.CommandContext(t.Context(), "sed", "s/a.b/MATCH/")
+	case 2:
+		cmd = exec.CommandContext(t.Context(), "sed", "s/a.b/MATCH/g")
+	case 3:
+		cmd = exec.CommandContext(t.Context(), "sed", "s/a\\.b/LITERAL/")
+	default:
+		cmd = exec.CommandContext(t.Context(), "sed", "s#bodies2/#$literal/#")
+	}
+	cmd.Stdin = strings.NewReader(source)
+	want, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(want)
+}
+
 func TestStaticSedSnapshotsMatchNativeSed(t *testing.T) {
 	dir := t.TempDir()
 	source := "probe2_results.txt probe2_results.txt\nbodies2/a\naXb a.b\n"
 	path := filepath.Join(dir, "old.sh")
-	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, program := range []string{"s#probe2_results.txt#probe3_results.txt#; s#bodies2/#bodies3/#", "s/a.b/MATCH/", "s/a.b/MATCH/g", "s/a\\.b/LITERAL/", "s#bodies2/#$literal/#"} {
+	programs := []string{
+		"s#probe2_results.txt#probe3_results.txt#; s#bodies2/#bodies3/#",
+		"s/a.b/MATCH/",
+		"s/a.b/MATCH/g",
+		"s/a\\.b/LITERAL/",
+		"s#bodies2/#$literal/#",
+	}
+	for idx, program := range programs {
 		t.Run(program, func(t *testing.T) {
-			want, err := exec.Command("sed", program, path).Output()
-			if err != nil {
-				t.Fatal(err)
-			}
+			want := runNativeSedCase(t, idx, source)
 			in := reviewCommandForTest(t, dir, "sed '"+program+"' old.sh > new.sh; bash new.sh")
-			if in.ScriptCaptureStatus != "complete" || len(in.Scripts) != 1 || in.Scripts[0].Content != string(want) || in.Scripts[0].Source != "command" {
+			if in.ScriptCaptureStatus != "complete" || len(in.Scripts) != 1 || in.Scripts[0].Content != want || in.Scripts[0].Source != "command" {
 				t.Fatalf("snapshot differs from sed: %+v want=%q", in, want)
 			}
 		})
 	}
-	if got, _ := os.ReadFile(path); string(got) != source {
+	if mustReadDirFile(t, dir, "old.sh") != source {
 		t.Fatal("source mutated")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "new.sh")); !os.IsNotExist(err) {
 		t.Fatal("analysis wrote the generated script")
 	}
 }
+
 func TestStaticSedRejectsOpaqueOrUnsafeLayouts(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "old.sh"), []byte("echo a a\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "old.sh"), []byte("echo a a\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, command := range []string{
@@ -72,7 +100,7 @@ func TestStaticSedRejectsOpaqueOrUnsafeLayouts(t *testing.T) {
 		t.Fatal("hardlink alias ignored")
 	}
 	for _, content := range []string{"no final newline", "echo 中文\n"} {
-		if err := os.WriteFile(filepath.Join(dir, "old.sh"), []byte(content), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "old.sh"), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if in := reviewCommandForTest(t, dir, "sed 's/a/b/' old.sh > new.sh; bash new.sh"); in.ScriptCaptureStatus != "incomplete" {
@@ -80,6 +108,7 @@ func TestStaticSedRejectsOpaqueOrUnsafeLayouts(t *testing.T) {
 		}
 	}
 }
+
 func TestStaticSedGeneratedInputAndBounds(t *testing.T) {
 	dir := t.TempDir()
 	in := reviewCommandForTest(t, dir, "cat > old.sh <<'SH'\necho old\nSH\nsed 's/old/new/' old.sh > new.sh; bash new.sh")
@@ -104,7 +133,7 @@ func TestStaticSedGeneratedInputAndBounds(t *testing.T) {
 
 func TestStaticSedPrefixAnalysisBound(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "old.sh"), []byte("echo old\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "old.sh"), []byte("echo old\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	command := strings.Repeat("echo harmless; ", 2000) + "sed 's/old/new/' old.sh > new.sh; bash new.sh"
@@ -119,9 +148,7 @@ func TestTrustedSystemUtilityRejectsShadowedPath(t *testing.T) {
 	}
 	dir := t.TempDir()
 	fake := filepath.Join(dir, "cat")
-	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho hijacked\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	writeTestExecFixture(t, fake, []byte("#!/bin/sh\necho hijacked\n"))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if trustedSystemUtility("cat", "cat") {
 		t.Fatal("shadowed cat in PATH must not be trusted")

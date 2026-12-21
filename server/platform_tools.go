@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 

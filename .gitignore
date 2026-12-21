@@ -70,3 +70,6 @@ keys/
 /bench/
 /Dockerfile.bench
 /Dockerfile.bench.v2
+
+# Build output of zmake build
+/bin/

@@ -10,8 +10,8 @@ import (
 
 // cleanup helpers to remove test data
 func cleanupCompany(d *DB, id int64) {
-	d.Exec(`DELETE FROM company_scope WHERE company_id = $1`, id)
-	d.Exec(`DELETE FROM companies WHERE id = $1`, id)
+	cleanupExec(d, `DELETE FROM company_scope WHERE company_id = $1`, id)
+	cleanupExec(d, `DELETE FROM companies WHERE id = $1`, id)
 }
 
 func TestCompanyUpsertAndGet(t *testing.T) {
@@ -19,7 +19,7 @@ func TestCompanyUpsertAndGet(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, created, err := cs.UpsertCompany("Test Corp", "https://example.com/logo.png")
@@ -31,7 +31,7 @@ func TestCompanyUpsertAndGet(t *testing.T) {
 		t.Error("first upsert should report created=true")
 	}
 
-	// duplicate: same nkey, should not create new
+	// Duplicate nkey must not create a new row.
 	id2, created2, err := cs.UpsertCompany("Test Corp", "")
 	if err != nil {
 		t.Fatal(err)
@@ -66,23 +66,24 @@ func TestCreateCompanyWithScopeRejectsNormalizedDuplicate(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	stamp := time.Now().UnixNano()
 	name := fmt.Sprintf("Strict Company %d", stamp)
-	id, added, _, _, validationErrors, err := cs.CreateCompanyWithScope(name, "", []ScopeInput{
+	res, err := cs.CreateCompanyWithScope(name, "", []ScopeInput{
 		{Kind: "domain", Value: fmt.Sprintf("strict-%d.example", stamp)},
 	}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	id := res.ID
 	defer cleanupCompany(d, id)
-	if added != 1 || len(validationErrors) != 0 {
-		t.Fatalf("initial scope: added=%d errors=%v", added, validationErrors)
+	if res.Added != 1 || len(res.ValidationErrors) != 0 {
+		t.Fatalf("initial scope: added=%d errors=%v", res.Added, res.ValidationErrors)
 	}
 
-	_, _, _, _, _, err = cs.CreateCompanyWithScope(
+	_, err = cs.CreateCompanyWithScope(
 		"  "+strings.ToUpper(strings.ReplaceAll(name, " ", "   "))+"  ",
 		"",
 		[]ScopeInput{{Kind: "domain", Value: fmt.Sprintf("replacement-%d.example", stamp)}},
@@ -105,11 +106,11 @@ func TestCreateCompanyWithScopeRollsBackOnScopeWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	name := fmt.Sprintf("Atomic Create %d", time.Now().UnixNano())
-	_, _, _, _, _, err = cs.CreateCompanyWithScope(name, "", []ScopeInput{
+	_, err = cs.CreateCompanyWithScope(name, "", []ScopeInput{
 		{Kind: "keyword", Value: "invalid\x00postgres-text"},
 	}, "test")
 	if err == nil {
@@ -130,7 +131,7 @@ func TestCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ScopeTestCorp", "")
@@ -148,7 +149,7 @@ func TestCompanyScope(t *testing.T) {
 		t.Errorf("unexpected skipped=%d invalid=%d", skipped, invalid)
 	}
 
-	// Adding again should skip (duplicate)
+	// A second add skips the duplicate.
 	added2, skipped2, invalid2, _ := cs.AddScope(id, lines, "test")
 	if added2 != 0 || skipped2 != 3 {
 		t.Errorf("want 0 added 3 skipped, got %d added %d skipped %d invalid", added2, skipped2, invalid2)
@@ -168,7 +169,7 @@ func TestCompanyScopeInvalid(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("InvalidScopeCorp", "")
@@ -177,8 +178,8 @@ func TestCompanyScopeInvalid(t *testing.T) {
 	}
 	defer cleanupCompany(d, id)
 
-	// Explicitly typed TLD-only domains and overly broad CIDRs should be
-	// rejected. Untyped plain text is intentionally classified as a keyword.
+	// AddScope rejects explicit TLD-only domains and overly broad CIDRs.
+	// AddScope classifies untyped plain text as a keyword.
 	inputs := []ScopeInput{
 		{Kind: "domain", Value: "com"},
 		{Kind: "cidr", Value: "1.2.3.4/8"},
@@ -197,7 +198,7 @@ func TestResolveCompany(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ResolveCorp", "")
@@ -238,7 +239,7 @@ func TestUpdateScope(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("UpdateScopeCorp", "")
@@ -255,13 +256,15 @@ func TestUpdateScope(t *testing.T) {
 		t.Errorf("UpdateScope: added=%d invalid=%d errs=%v", added, invalid, errs)
 	}
 
-	scope, _ := cs.GetScope(id)
+	scope, err := cs.GetScope(id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(scope) != 1 || scope[0].Domain != "new-domain.com" {
 		t.Errorf("UpdateScope: expected new-domain.com only, got %+v", scope)
 	}
 
-	// Invalid replacement input must not turn a partial validation response into
-	// a destructive replacement of the existing rules.
+	// Invalid input must not replace prior scope rules.
 	added, invalid, validationErrors, err := cs.UpdateScopeInputsChecked(id, []ScopeInput{
 		{Kind: "domain", Value: "co.uk"},
 	}, "invalid replacement")
@@ -283,7 +286,7 @@ func TestUpdateScopeRollsBackOnInsertFailure(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	name := fmt.Sprintf("Atomic Scope Update %d", time.Now().UnixNano())
@@ -318,7 +321,7 @@ func TestDeleteCompany(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("DeleteMeCorp", "")
@@ -327,15 +330,17 @@ func TestDeleteCompany(t *testing.T) {
 	}
 	cs.AddScope(id, []string{"deletetest.com"}, "test")
 
-	if err := cs.DeleteCompany(id); err != nil {
+	if err = cs.DeleteCompany(id); err != nil {
 		t.Fatal(err)
 	}
 	c, err := cs.GetCompany(id)
 	if err != nil || c != nil {
 		t.Error("expected company to be gone")
 	}
-	// scope should be cascade-deleted
-	scope, _ := cs.GetScope(id)
+	scope, err := cs.GetScope(id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(scope) != 0 {
 		t.Errorf("expected scope cascade-deleted, got %d rules", len(scope))
 	}
@@ -346,7 +351,7 @@ func TestDeleteCompanyWithAssetsDeletesBoth(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	stamp := time.Now().UnixNano()
@@ -357,13 +362,13 @@ func TestDeleteCompanyWithAssetsDeletesBoth(t *testing.T) {
 	defer cleanupCompany(d, id)
 	var assetID int64
 	domain := fmt.Sprintf("delete-assets-%d.example", stamp)
-	if err := d.QueryRow(`
+	if err = d.queryRowBG(`
 INSERT INTO assets(type, domain, root_domain, company_id, company_source)
 VALUES ('root_domain', $1, $1, $2, 'explicit')
 RETURNING id`, domain, id).Scan(&assetID); err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM assets WHERE id = $1`, assetID) //nolint:errcheck
+	defer cleanupExec(d, `DELETE FROM assets WHERE id = $1`, assetID)
 
 	deleted, err := cs.DeleteCompanyWithAssets(id, true)
 	if err != nil {
@@ -380,7 +385,7 @@ RETURNING id`, domain, id).Scan(&assetID); err != nil {
 		t.Fatalf("company still exists: %+v", company)
 	}
 	var assetsRemaining int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM assets WHERE id = $1`, assetID).Scan(&assetsRemaining); err != nil {
+	if err := d.queryRowBG(`SELECT COUNT(*) FROM assets WHERE id = $1`, assetID).Scan(&assetsRemaining); err != nil {
 		t.Fatal(err)
 	}
 	if assetsRemaining != 0 {
@@ -393,7 +398,7 @@ func TestRecomputeAttribution(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 	as := d.Assets()
 
@@ -402,18 +407,18 @@ func TestRecomputeAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanupCompany(d, id)
-	defer d.Exec(`DELETE FROM assets WHERE root_domain = 'attr-test.com'`)
+	defer cleanupExec(d, `DELETE FROM assets WHERE root_domain = 'attr-test.com'`)
 
-	// insert asset before adding scope
+	// Insert the asset before the scope exists.
 	assetID, err := as.UpsertRootDomain(UpsertRootDomainReq{Domain: "attr-test.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM assets WHERE id = $1`, assetID)
+	defer cleanupExec(d, `DELETE FROM assets WHERE id = $1`, assetID)
 
-	// asset should not be attributed yet
+	// The asset has no company link yet.
 	var companyID *int64
-	d.QueryRow(`SELECT company_id FROM assets WHERE id = $1`, assetID).Scan(&companyID)
+	mustScan(t, d.queryRowBG(`SELECT company_id FROM assets WHERE id = $1`, assetID), &companyID)
 	if companyID != nil {
 		t.Error("expected no company before scope added")
 	}
@@ -424,7 +429,7 @@ func TestRecomputeAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d.QueryRow(`SELECT company_id FROM assets WHERE id = $1`, assetID).Scan(&companyID)
+	mustScan(t, d.queryRowBG(`SELECT company_id FROM assets WHERE id = $1`, assetID), &companyID)
 	if companyID == nil || *companyID != id {
 		t.Errorf("RecomputeAttribution: expected company %d, got %v", id, companyID)
 	}
@@ -435,7 +440,7 @@ func TestListCompanies(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	cs := d.Companies()
 
 	id, _, err := cs.UpsertCompany("ListTestCorp", "")

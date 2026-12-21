@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 )
 
 func TestFindingGroupsNoResultStopReason(t *testing.T) {
@@ -251,8 +251,9 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // admission is exercised without starting background planner/worker work
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
-	live, unsubscribe := s.engine.Broadcaster().Subscribe(task.ID)
-	defer unsubscribe()
+	sub := s.engine.Broadcaster().Subscribe(task.ID)
+	defer sub.Close()
+	live := sub.Events
 	body := bytes.NewBufferString(`{"description":"verify the full exploit chain and keep reproducible evidence"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/exploration/findings/1/deepen", body)
 	req.SetPathValue("id", strconv.FormatInt(findingID, 10))

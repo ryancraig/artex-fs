@@ -3,14 +3,11 @@ package agent
 import (
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// constraintBlock renders this task's operation constraints (task_constraints) as a
-// high-priority block appended to the planner/worker system prompt. allow/deny are
-// grouped; empty string when there are no constraints (or ts is nil). The framing
-// deliberately puts these ABOVE the exploration/expansion heuristics so a declared
-// boundary wins the tug-of-war against "chase another entry surface".
+// constraintBlock formats task constraints as a prompt block for planner and worker runs.
 func constraintBlock(ts *db.ExplorationStore) string {
 	if ts == nil {
 		return ""
@@ -45,5 +42,8 @@ func constraintBlock(ts *db.ExplorationStore) string {
 		b.WriteString(strings.Join(deny, "\n"))
 	}
 	b.WriteString("\n(Discovering a new target/port/host outside the constraints does not mean authorization has been obtained: unless it falls within the allowed range above, record it as an out-of-scope fact and skip it; do not derive intents or execute actions for it.)")
-	return b.String()
+	out := b.String()
+	assert.That(out != "", "non-empty constraints must render a block")
+	assert.That(len(allow)+len(deny) > 0, "rendered constraints must include at least one entry")
+	return out
 }

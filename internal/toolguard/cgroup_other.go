@@ -2,8 +2,13 @@
 
 package toolguard
 
-import "os/exec"
+import (
+	"os/exec"
 
+	"github.com/ryancraig/lantern/internal/assert"
+)
+
+// CgroupV2Available reports false on non-Linux hosts.
 func CgroupV2Available() bool { return false }
 
 type cgroupScope struct {
@@ -19,5 +24,7 @@ func (*cgroupScope) OOMKilled() bool             { return false }
 func (*cgroupScope) Cleanup()                    {}
 
 func startCommand(cmd *exec.Cmd, _ *cgroupScope) (*exec.Cmd, error) {
-	return cmd, cmd.Start()
+	assert.That(cmd != nil, "cmd must not be nil")
+	err := cmd.Start()
+	return cmd, err
 }

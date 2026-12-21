@@ -10,8 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/authz"
+	"github.com/ryancraig/lantern/report"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -83,6 +85,18 @@ func (s *Server) mcpTools() []mcpTool {
 			Description: "List the confirmed findings of the given task: id, vulnerability class, severity, summary and status. Raw request/response traffic is not included. " + mcpUntrustedNote,
 			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
 			Run:         s.mcpListTaskFindings,
+		},
+		{
+			Name: "export_task_sarif", Scope: db.APIScopeRead,
+			Description: "Export confirmed findings of a task as an OASIS SARIF 2.1.0 JSON log validated against schema/sarif.cue. Sensitive traffic headers are redacted. " + mcpUntrustedNote,
+			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
+			Run:         s.mcpExportTaskSARIF,
+		},
+		{
+			Name: "export_task_envelope", Scope: db.APIScopeRead,
+			Description: "Export confirmed findings of a task as a versioned lantern.infrashift.io/v1 PentestReport envelope with CUE policy gate evaluation. " + mcpUntrustedNote,
+			Schema:      objSchema(map[string]any{"task_id": strParam("Task id")}, "task_id"),
+			Run:         s.mcpExportTaskReport,
 		},
 		{
 			Name: "list_companies", Scope: db.APIScopeRead,
@@ -572,4 +586,60 @@ func (s *Server) mcpAddTaskHint(ctx context.Context, token *db.APIToken, in json
 	}
 	forwarded, _ := json.Marshal(args)
 	return s.toolAddHint().Call(ctx, forwarded, nil)
+}
+
+func (s *Server) mcpExportTaskSARIF(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+	t, failure := s.mcpTask(token, in)
+	if t == nil {
+		return failure, nil
+	}
+	fs, err := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID}, nil)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	opts := report.SARIFOptions{
+		ToolVersion: BuildVersion,
+		TaskID:      t.ID,
+		GeneratedAt: time.Now().UTC(),
+	}
+	if p, ok := authz.PrincipalFromContext(ctx); ok {
+		opts.Delegator = p.Delegator
+		opts.Actor = p.Actor
+		opts.SessionID = p.SessionID
+	}
+	raw, err := report.FindingsSARIF(fs, opts)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text(string(raw)), nil
+}
+
+func (s *Server) mcpExportTaskReport(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+	t, failure := s.mcpTask(token, in)
+	if t == nil {
+		return failure, nil
+	}
+	fs, err := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID}, nil)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	opts := report.EnvelopeOptions{
+		TaskID:      t.ID,
+		TaskName:    t.lifecycleSnapshot().Name,
+		Goal:        t.Goal,
+		TaskStatus:  s.resolvedTaskStatus(t),
+		GeneratedAt: time.Now().UTC(),
+	}
+	if p, ok := authz.PrincipalFromContext(ctx); ok {
+		opts.Attribution = &report.ActorAttribution{
+			Delegator: p.Delegator,
+			Actor:     p.Actor,
+			SessionID: p.SessionID,
+		}
+	}
+	raw, err := report.BuildPentestReport(fs, opts)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return actool.Text(string(raw)), nil
 }

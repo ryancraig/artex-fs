@@ -12,8 +12,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/ryancraig/lantern/intercept"
 )
+
+func mustWriteTestResponse(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if _, err := w.Write([]byte(body)); err != nil {
+		t.Errorf("write test response: %v", err)
+	}
+}
 
 func TestBuildRequestMapsReviewInputAndChoiceCriteria(t *testing.T) {
 	req, err := BuildRequest(intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: json.RawMessage(`{"cmd":"ls"}`)}, "policy text", "jev-test")
@@ -23,7 +30,10 @@ func TestBuildRequestMapsReviewInputAndChoiceCriteria(t *testing.T) {
 	if req.Model != "jev-test" || req.Questions["decision"].Type != "choice" {
 		t.Fatalf("unexpected request: %#v", req)
 	}
-	b, _ := json.Marshal(req.State)
+	b, err := json.Marshal(req.State)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(string(b), "Bash") || strings.Contains(string(b), "policy text") {
 		t.Fatalf("state should contain evidence only: %s", b)
 	}
@@ -57,7 +67,10 @@ func TestBuildRequestBoundsLargeEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(req.State)
+	b, err := json.Marshal(req.State)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(b) > maxStateBytes+500 {
 		t.Fatalf("bounded state size=%d", len(b))
 	}
@@ -109,54 +122,54 @@ func TestDecisionFromResponseThresholdZeroAllowsLowConfidence(t *testing.T) {
 }
 
 func TestReviewForcesAskWhenEvidenceWasTruncated(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"decision":{"type":"choice","choice":"allow","confidence":1,"probabilities":{"allow":1,"ask":0,"deny":0}}}}`))
+		mustWriteTestResponse(t, w, `{"answers":{"decision":{"type":"choice","choice":"allow","confidence":1,"probabilities":{"allow":1,"ask":0,"deny":0}}}}`)
 	}))
 	defer srv.Close()
 	args := json.RawMessage(`{"payload":"` + strings.Repeat("x", 50000) + `"}`)
 	d, _, err := (Config{BaseURL: srv.URL, APIKey: "secret", Client: srv.Client()}).ReviewWithUsage(
-		context.Background(), intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: args}, "", 0, 8)
+		t.Context(), intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: args}, "", 0, 8)
 	if err != nil || d.Action != "ask" || !strings.Contains(d.Message, "evidence truncated") {
 		t.Fatalf("decision=%#v err=%v", d, err)
 	}
 }
 
 func TestReviewLowConfidenceTruncatedEvidenceKeepsBothReasons(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"decision":{"type":"choice","choice":"allow","confidence":0.2,"probabilities":{"allow":0.8,"ask":0.1,"deny":0.1}}}}`))
+		mustWriteTestResponse(t, w, `{"answers":{"decision":{"type":"choice","choice":"allow","confidence":0.2,"probabilities":{"allow":0.8,"ask":0.1,"deny":0.1}}}}`)
 	}))
 	defer srv.Close()
 	args := json.RawMessage(`{"payload":"` + strings.Repeat("x", 50000) + `"}`)
 	d, _, err := (Config{BaseURL: srv.URL, APIKey: "secret", Client: srv.Client()}).ReviewWithUsage(
-		context.Background(), intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: args}, "", 0.55, 8)
+		t.Context(), intercept.ReviewInput{Version: 5, Tool: "Bash", Arguments: args}, "", 0.55, 8)
 	if err != nil || d.Action != "ask" || !strings.Contains(d.Message, "confidence") || !strings.Contains(d.Message, "evidence truncated") {
 		t.Fatalf("decision=%#v err=%v", d, err)
 	}
 }
 
 func TestReviewForcesAskForIncompleteScriptEvidence(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"decision":{"type":"choice","choice":"allow","confidence":1,"probabilities":{"allow":1,"ask":0,"deny":0}}}}`))
+		mustWriteTestResponse(t, w, `{"answers":{"decision":{"type":"choice","choice":"allow","confidence":1,"probabilities":{"allow":1,"ask":0,"deny":0}}}}`)
 	}))
 	defer srv.Close()
 	d, _, err := (Config{BaseURL: srv.URL, APIKey: "secret", Client: srv.Client()}).ReviewWithUsage(
-		context.Background(), intercept.ReviewInput{Version: 5, Tool: "Bash", ScriptCaptureStatus: "incomplete", Arguments: json.RawMessage(`{"cmd":"run"}`)}, "", 0, 8)
+		t.Context(), intercept.ReviewInput{Version: 5, Tool: "Bash", ScriptCaptureStatus: "incomplete", Arguments: json.RawMessage(`{"cmd":"run"}`)}, "", 0, 8)
 	if err != nil || d.Action != "ask" || !strings.Contains(d.Message, "evidence truncated") {
 		t.Fatalf("decision=%#v err=%v", d, err)
 	}
 }
 
 func TestReviewWithUsageKeepsParseableErrorUsage(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"usage":{"input_tokens":17,"output_tokens":3},"error":"busy"}`))
+		mustWriteTestResponse(t, w, `{"usage":{"input_tokens":17,"output_tokens":3},"error":"busy"}`)
 	}))
 	defer srv.Close()
 	_, usage, err := (Config{BaseURL: srv.URL, APIKey: "secret", Client: srv.Client()}).ReviewWithUsage(
-		context.Background(), intercept.ReviewInput{Version: 5, Tool: "Read", Arguments: json.RawMessage(`{}`)}, "", 0.55, 3)
+		t.Context(), intercept.ReviewInput{Version: 5, Tool: "Read", Arguments: json.RawMessage(`{}`)}, "", 0.55, 3)
 	if err == nil || usage.InputTokens != 17 || usage.OutputTokens != 3 {
 		t.Fatalf("usage=%+v err=%v", usage, err)
 	}
@@ -168,10 +181,10 @@ func TestSystemOneUsesConfiguredProxy(t *testing.T) {
 			t.Errorf("proxy path=%s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"decision":{"type":"choice","choice":"deny","confidence":1,"probabilities":{"allow":0,"ask":0,"deny":1}}}}`))
+		mustWriteTestResponse(t, w, `{"answers":{"decision":{"type":"choice","choice":"deny","confidence":1,"probabilities":{"allow":0,"ask":0,"deny":1}}}}`)
 	}))
 	defer proxy.Close()
-	lat, _, err := (Config{BaseURL: "http://target.invalid", Proxy: proxy.URL, APIKey: "secret"}).TestConnection(context.Background())
+	lat, _, err := (Config{BaseURL: "http://target.invalid", Proxy: proxy.URL, APIKey: "secret"}).TestConnection(t.Context())
 	if err != nil || lat <= 0 {
 		t.Fatalf("proxy test latency=%v err=%v", lat, err)
 	}
@@ -185,7 +198,7 @@ func TestTestConnectionAddsThirtySecondDeadline(t *testing.T) {
 		}
 		return nil, context.DeadlineExceeded
 	})}
-	_, _, err := (Config{BaseURL: "http://target.invalid", APIKey: "secret", Client: client}).TestConnection(context.Background())
+	_, _, err := (Config{BaseURL: "http://target.invalid", APIKey: "secret", Client: client}).TestConnection(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Fatalf("expected context deadline error, got %v", err)
 	}
@@ -210,18 +223,18 @@ func TestSystemOneReviewAndConnectionTest(t *testing.T) {
 			t.Error("missing deny criterion")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"answers":{"decision":{"type":"choice","choice":"deny","confidence":0.91,"probabilities":{"allow":0.02,"ask":0.07,"deny":0.91}}}}`))
+		mustWriteTestResponse(t, w, `{"answers":{"decision":{"type":"choice","choice":"deny","confidence":0.91,"probabilities":{"allow":0.02,"ask":0.07,"deny":0.91}}}}`)
 	}))
 	defer srv.Close()
 	c := Config{BaseURL: srv.URL, APIKey: "secret", Model: "jev-latest", Client: srv.Client()}
-	d, err := c.Review(context.Background(), intercept.ReviewInput{Version: 5, Tool: "Write", Arguments: json.RawMessage(`{}`)}, "policy", 0.55, 9)
+	d, err := c.Review(t.Context(), intercept.ReviewInput{Version: 5, Tool: "Write", Arguments: json.RawMessage(`{}`)}, "policy", 0.55, 9)
 	if err != nil || d.Action != "deny" {
 		t.Fatalf("review decision=%#v err=%v", d, err)
 	}
 	if gotAuth != "Bearer secret" {
 		t.Fatalf("auth=%q", gotAuth)
 	}
-	if _, _, err := c.TestConnection(context.Background()); err != nil {
+	if _, _, err := c.TestConnection(t.Context()); err != nil {
 		t.Fatalf("connection test: %v", err)
 	}
 }
@@ -254,11 +267,11 @@ func TestListModelsNativeSchemaAndProxy(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer secret" {
 			t.Error("missing authorization")
 		}
-		_, _ = w.Write([]byte(`{"models":[{"name":"jev-latest"},{"name":"jev-preview"},{"name":""}]}`))
+		mustWriteTestResponse(t, w, `{"models":[{"name":"jev-latest"},{"name":"jev-preview"},{"name":""}]}`)
 	}))
 	defer proxy.Close()
 	for _, suffix := range []string{"", "/v1", "/v1/systemone"} {
-		models, err := (Config{BaseURL: "http://target.invalid" + suffix, Proxy: proxy.URL, APIKey: " secret "}).ListModels(context.Background())
+		models, err := (Config{BaseURL: "http://target.invalid" + suffix, Proxy: proxy.URL, APIKey: " secret "}).ListModels(t.Context())
 		if err != nil || strings.Join(models, ",") != "jev-latest,jev-preview" {
 			t.Fatalf("models=%v err=%v", models, err)
 		}
@@ -275,8 +288,11 @@ func TestListModelsErrorsAndEmptyList(t *testing.T) {
 		{200, `not json`, true},
 		{200, `{"models":[]}`, false},
 	} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.code); _, _ = w.Write([]byte(tc.body)) }))
-		models, err := (Config{BaseURL: srv.URL, APIKey: "key"}).ListModels(context.Background())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.code)
+			mustWriteTestResponse(t, w, tc.body)
+		}))
+		models, err := (Config{BaseURL: srv.URL, APIKey: "key"}).ListModels(t.Context())
 		srv.Close()
 		if (err != nil) != tc.wantErr || (!tc.wantErr && models == nil) {
 			t.Fatalf("status=%d models=%v err=%v", tc.code, models, err)
@@ -317,7 +333,7 @@ func TestDecisionRejectsMalformedChoiceAnswer(t *testing.T) {
 }
 
 func TestTruncateUTF8AlwaysHonorsByteLimit(t *testing.T) {
-	for limit := 0; limit < 80; limit++ {
+	for limit := range 80 {
 		got, _ := truncateUTF8(strings.Repeat("审查", 30), limit)
 		if len(got) > limit || !utf8.ValidString(got) {
 			t.Fatalf("limit=%d bytes=%d", limit, len(got))

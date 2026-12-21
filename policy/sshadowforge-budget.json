@@ -1,0 +1,7 @@
+{
+  "max_turns_per_intent": 25,
+  "max_tokens_per_intent": 120000,
+  "max_task_tokens": 600000,
+  "max_cost_usd": 5.0,
+  "tool_output_chars": 8000
+}

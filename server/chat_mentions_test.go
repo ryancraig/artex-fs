@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -154,7 +154,7 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 		requests <- req
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("references read")}}, "end_turn", llm.Usage{}, nil
 	}}, "test", m.dir, nil, 10000, 1)
-	worker.SetNonStreaming(func() bool { return true })
+	worker.SetNonStreaming(agent.StaticBool(true))
 	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
 		return nil, worker
 	})

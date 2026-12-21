@@ -23,17 +23,77 @@ const (
 )
 
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// dir. It rejects sensitive internal files (MITM CA private key, JWT keys,
+// restore staging) and refuses any symlink traversal outside the workspace root.
 func (s *Server) wsResolve(rel string) (string, bool) {
 	base := filepath.Clean(s.m.dir)
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
 	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
+	relClean := strings.TrimPrefix(filepath.ToSlash(clean), "/")
+	if isSensitiveWorkspacePath(relClean) {
+		return "", false
+	}
 	abs := filepath.Clean(filepath.Join(base, clean))
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
 	}
+	if !wsPathConfinedNoSymlink(base, relClean) {
+		return "", false
+	}
 	return abs, true
+}
+
+func isSensitiveWorkspacePath(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	low := strings.ToLower(rel)
+	if low == "traffic/_ca" || strings.HasPrefix(low, "traffic/_ca/") {
+		return true
+	}
+	if strings.HasPrefix(low, ".restore-") || low == "jwt.key" || strings.HasSuffix(low, "/jwt.key") {
+		return true
+	}
+	if strings.HasSuffix(low, "mitmproxy-ca.pem") || strings.HasSuffix(low, ".key") {
+		return true
+	}
+	return false
+}
+
+func wsPathConfinedNoSymlink(base, rel string) bool {
+	if rel == "" {
+		return true
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = filepath.Clean(base)
+	}
+	cur := base
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return false
+		}
+		cur = filepath.Join(cur, seg)
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+		if resolved != realBase && !strings.HasPrefix(resolved, realBase+string(os.PathSeparator)) {
+			return false
+		}
+	}
+	return true
 }
 
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
@@ -77,13 +137,20 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		relEntry := s.wsRel(filepath.Join(abs, e.Name()))
+		if isSensitiveWorkspacePath(relEntry) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
 		out = append(out, wsEntry{
 			Name:  e.Name(),
-			Path:  s.wsRel(filepath.Join(abs, e.Name())),
+			Path:  relEntry,
 			Dir:   e.IsDir(),
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
@@ -222,15 +289,16 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 // report can render a saved browser screenshot with a normal Markdown image URL.
 func (s *Server) wsPreview(w http.ResponseWriter, r *http.Request) {
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	abs, ok := s.wsResolve(rawPath)
 	if filepath.IsAbs(rawPath) {
 		base := filepath.Clean(s.m.dir)
-		candidate := filepath.Clean(rawPath)
-		ok = candidate == base || strings.HasPrefix(candidate, base+string(os.PathSeparator))
-		if ok {
-			abs = candidate
+		if rel, rerr := filepath.Rel(base, filepath.Clean(rawPath)); rerr == nil && !strings.HasPrefix(rel, "..") {
+			rawPath = filepath.ToSlash(rel)
+		} else {
+			writeErr(w, 400, "invalid path")
+			return
 		}
 	}
+	abs, ok := s.wsResolve(rawPath)
 	if !ok {
 		writeErr(w, 400, "invalid path")
 		return

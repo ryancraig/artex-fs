@@ -1,30 +1,47 @@
 package agent
 
 import (
+	"context"
 	"database/sql"
+	"log"
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/ryancraig/lantern/db"
 )
 
-// TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
-// agent test suite so cross-package DELETE cleanup races with db/server
-// packages are avoided when running `go test ./...`.
+// TestMain acquires PostgreSQL advisory lock 7337741002 for the agent test suite.
+// This lock prevents DELETE cleanup races against the db and server packages.
 func TestMain(m *testing.M) {
+	os.Exit(runAgentTestMain(m))
+}
+
+func runAgentTestMain(m *testing.M) int {
 	dsn, _, err := db.DSN()
 	if err != nil {
-		os.Exit(m.Run())
+		return m.Run()
 	}
 	conn, err := sql.Open("pgx", dsn)
-	if err != nil || conn.Ping() != nil {
-		os.Exit(m.Run())
+	if err != nil {
+		return m.Run()
 	}
-	defer conn.Close()
-	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(m.Run())
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			log.Printf("close agent test lock conn: %v", closeErr)
+		}
+	}()
+	ctx := context.Background()
+	if pingErr := conn.PingContext(ctx); pingErr != nil {
+		return m.Run()
 	}
-	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
-	os.Exit(m.Run())
+	if _, lockErr := conn.ExecContext(ctx, `SELECT pg_advisory_lock(7337741002)`); lockErr != nil {
+		return m.Run()
+	}
+	defer func() {
+		if _, unlockErr := conn.ExecContext(ctx, `SELECT pg_advisory_unlock(7337741002)`); unlockErr != nil {
+			log.Printf("unlock agent test advisory lock: %v", unlockErr)
+		}
+	}()
+	return m.Run()
 }

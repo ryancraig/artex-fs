@@ -5,24 +5,22 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// deferredSystem builds an agent's system-prompt segments and cache boundary from
-// its DeferredInfo. When globally-available MCP tools are present, their names + a
-// "prefer core tools" instruction render into a <available-deferred-tools> block
-// placed as the LAST system-prompt segment, with DynamicBoundary set so the whole
-// (session-fixed) system prompt — including the block — is cached (design doc
-// §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
-// skill loads. Returns a single plain segment + boundary 0 when there is no global
-// block to add.
+// deferredSystem builds system prompt segments and the cache boundary from def.
+// It places globally visible MCP tool names in the final cached segment.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance + def.CaseGuidance + def.IntelligenceGuidance
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
-		return []string{sysText}, 0
+		system = []string{sysText}
+		assert.That(len(system) == 1, "plain deferred system must have one segment")
+		return system, 0
 	}
 	system = []string{sysText, block}
-	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
+	boundary = len(system)
+	assert.That(boundary == 2, "deferred block system must cache both segments")
 	return system, boundary
 }
 
@@ -31,16 +29,15 @@ func deferredSystemWithTail(sysText, tail string, def DeferredInfo) (system []st
 	if tail != "" {
 		system = append(system, tail)
 	}
+	assert.That(len(system) >= 1, "system prompt segments must not be empty")
+	assert.That(boundary >= 0 && boundary <= len(system), "cache boundary must stay within segments")
 	return system, boundary
 }
 
-// seedUnlockFromHistory replays prior Skill() invocations in the conversation so
-// their skill-gated MCPs are re-unlocked on a resumed session (design doc C2). The
-// main agent builds a fresh session each turn; its in-memory unlock set would
-// otherwise reset, leaving the model able to see a skill-revealed tool name yet
-// unable to call it. No-op when unlockSkill is nil (no deferred tools).
-func seedUnlockFromHistory(msgs []llm.Message, unlockSkill func(string)) {
-	if unlockSkill == nil {
+// seedUnlockFromHistory replays past Skill calls from msgs so resumed sessions
+// keep their skill-gated MCP tools unlocked.
+func seedUnlockFromHistory(msgs []llm.Message, unlocker SkillUnlocker) {
+	if unlocker == nil {
 		return
 	}
 	for _, m := range msgs {
@@ -52,8 +49,9 @@ func seedUnlockFromHistory(msgs []llm.Message, unlockSkill func(string)) {
 				Name string `json:"name"`
 			}
 			if json.Unmarshal(b.Input, &in) == nil && in.Name != "" {
-				unlockSkill(in.Name)
+				unlocker.UnlockSkill(in.Name)
 			}
 		}
 	}
+	assert.That(unlocker != nil, "unlocker remained non-nil after replay")
 }

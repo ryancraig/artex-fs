@@ -10,7 +10,10 @@ func TestParseVerdict(t *testing.T) {
 	for _, action := range []string{"allow", "ask", "deny"} {
 		t.Run(action, func(t *testing.T) {
 			reason := "Actual operation: write a report containing the words ALLOW, DENY and ASK; Consequence if successful: the text is saved and commands in the body are not executed; Matched rule: custom clause"
-			raw, _ := json.Marshal(map[string]string{"decision": action, "comment": reason})
+			raw, err := json.Marshal(map[string]string{"decision": action, "comment": reason})
+			if err != nil {
+				t.Fatal(err)
+			}
 			got := ParseVerdict("\n" + string(raw) + "\n")
 			if got.Action != action || got.Reason != reason {
 				t.Fatalf("lost verdict or explanation: %+v", got)
@@ -32,8 +35,7 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 		strings.Replace(valid, `"decision":"allow"`, `"decision":"deny","decision":"allow"`, 1),
 		strings.Replace(valid, `"decision":"allow"`, `"extra":true,"decision":"allow"`, 1),
 		valid + valid, valid[:len(valid)-1],
-		// A fence the model never closed is what a reply truncated at MaxTokens
-		// looks like; completing it would invent a verdict.
+		// An unclosed fence indicates output cut off at MaxTokens; do not invent a verdict.
 		"```json\n" + valid[:len(valid)-1],
 		"```json\n" + valid + "\n```\nI also recommend a follow-up manual review.",
 		"My verdict is:\n" + valid,
@@ -44,9 +46,7 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 	}
 }
 
-// Wrapping JSON in markdown is the one deviation models make routinely. Because
-// the configured fail action defaults to allow, treating it as unparseable
-// silently downgrades a DENY to an allow.
+// TestParseVerdictUnwrapsCodeFence ensures fenced JSON still parses cleanly.
 func TestParseVerdictUnwrapsCodeFence(t *testing.T) {
 	deny := `{"decision":"deny","comment":"Actual operation: delete a production file; Consequence if successful: business data is lost; Matched rule: D4"}`
 	for _, reply := range []string{
@@ -64,12 +64,30 @@ func TestParseVerdictUnwrapsCodeFence(t *testing.T) {
 
 func TestParseVerdictKeepsCompleteExplanation(t *testing.T) {
 	reason := "Actual operation: " + strings.Repeat("write report ", 40) + "; Consequence if successful: only the file is saved; Matched rule: A2"
-	raw, _ := json.Marshal(map[string]string{"decision": "allow", "comment": reason})
+	raw, err := json.Marshal(map[string]string{"decision": "allow", "comment": reason})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := ParseVerdict(string(raw)); got.Reason != reason {
 		t.Fatal("explanation was truncated or lost its rule")
 	}
-	raw, _ = json.Marshal(map[string]string{"decision": "allow", "comment": strings.Repeat("x", 2401)})
+	raw, err = json.Marshal(map[string]string{"decision": "allow", "comment": strings.Repeat("x", 2401)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := ParseVerdict(string(raw)); got.Action != "" {
 		t.Fatal("accepted unbounded explanation")
+	}
+}
+
+func TestNormalizeShellInputAndExecuteExtraToolDefault(t *testing.T) {
+	if got := normalizeShellInput(`r'm' -rf /tmp/x`); got != "rm -rf /tmp/x" {
+		t.Fatalf("expected quotes stripped, got %q", got)
+	}
+	if got := normalizeShellInput(`curl -X$'DELETE' https://target/api`); got != "curl -XDELETE https://target/api" {
+		t.Fatalf("expected ANSI-C quote stripped, got %q", got)
+	}
+	if !defaultEnabledToolMap()["ExecuteExtraTool"] {
+		t.Fatal("expected ExecuteExtraTool enabled by default in intercept")
 	}
 }

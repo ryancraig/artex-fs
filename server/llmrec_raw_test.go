@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -64,7 +64,7 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		t.Fatalf("NewProvider: %v", err)
 	}
 	const session = "exp999999-rawtest"
-	rec := llmrec.Wrap(inner, pg, cfg.Model, "raw-test-profile", "", "", func() bool { return true })
+	rec := llmrec.Wrap(inner, pg, cfg.Model, "raw-test-profile", "", "", llmrec.StaticToggle(true))
 
 	// Clean up whatever this test writes, whether or not it passes. Must be a
 	// defer registered after `defer m.Close()` (LIFO puts it first) — a

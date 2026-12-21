@@ -99,7 +99,7 @@ docker compose up -d          # pull the ruoji6/artex image + postgres
 
 The image already includes common tools (ripgrep/curl/vim/npm/nmap…); `./skills` and `./data` are persisted via bind mounts.
 
-In `.env`, the defaults are `ARTEX_IMAGE=ruoji6/artex` and `ARTEX_TAG=latest` for the latest image; you can also pin `v0.3.15` (the full image reference is `ruoji6/artex:v0.3.15`). The image supports `linux/amd64` and `linux/arm64`; Docker automatically picks the architecture matching the host, so ARM64 Kali needs no local build. Change `POSTGRES_PASSWORD` on first deployment; no Docker Hub publishing token is needed to run the service.
+In `.env`, the defaults are `LANTERN_IMAGE=ruoji6/artex` and `LANTERN_TAG=latest` for the latest image; you can also pin `v0.3.15` (the full image reference is `ruoji6/artex:v0.3.15`). The image supports `linux/amd64` and `linux/arm64`; Docker automatically picks the architecture matching the host, so ARM64 Kali needs no local build. Change `POSTGRES_PASSWORD` on first deployment; no Docker Hub publishing token is needed to run the service.
 
 Remote MCP can use `http` (Streamable HTTP) or `sse` (legacy SSE) in System Settings.
 Legacy SSE services typically use `GET /sse` to establish the event stream, then receive JSON-RPC requests through the
@@ -139,10 +139,10 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 # Output: dist/artex-0.3.3-*.zip
 ```
 
-UPX self-extracting binaries may be incompatible with some Linux kernels, virtualization environments, or security policies, so UPX is disabled by default. Use `ARTEX_TARGETS` to customize targets; when you have confirmed that the target runtime is compatible, pass `--upx` explicitly to shrink the binary further:
+UPX self-extracting binaries may be incompatible with some Linux kernels, virtualization environments, or security policies, so UPX is disabled by default. Use `LANTERN_TARGETS` to customize targets; when you have confirmed that the target runtime is compatible, pass `--upx` explicitly to shrink the binary further:
 
 ```bash
-ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
+LANTERN_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 ./build.sh --target linux/amd64 --upx
 ```
 
@@ -179,17 +179,17 @@ git push origin v0.3.15
 
 The workflow pins the commit corresponding to the tag, exports the frontend with Node.js 22, builds the five-platform binaries with the embedded frontend using the Go version specified by `go.mod`, and generates ZIPs and `SHA256SUMS`. AMD64 and ARM64 images are built on GitHub's native runners; a temporary PostgreSQL verifies program startup, version, and embedded frontend; once both architectures pass, the multi-architecture image's version tag and `latest` are published. After the image is published successfully, the full ZIPs and checksum files are uploaded, and finally the Release is made public. An already-public version cannot be overwritten; publish a new tag instead.
 
-Maintainers must configure the variable `ARTEX_DOCKER_IMAGE` (Docker Hub username/image name) and the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (with image push permission) in this repository's Settings → Secrets and variables → Actions. Program packages are uploaded via GitHub's built-in `GITHUB_TOKEN`, while images are pushed to Docker Hub with the credentials above. Credentials are used only for workflow login and are not written into source or images. The image address is also recorded in `.env.example` and the Compose defaults.
+Maintainers must configure the variable `LANTERN_DOCKER_IMAGE` (Docker Hub username/image name) and the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (with image push permission) in this repository's Settings → Secrets and variables → Actions. Program packages are uploaded via GitHub's built-in `GITHUB_TOKEN`, while images are pushed to Docker Hub with the credentials above. Credentials are used only for workflow login and are not written into source or images. The image address is also recorded in `.env.example` and the Compose defaults.
 
 ### Migrating an existing Docker deployment to this repository's image
 
-In the original deployment directory, back up `.env`, the Compose file, `data/`, and the PostgreSQL data, keeping the original database volume and skills mount. Set `.env`'s `ARTEX_IMAGE` to this repository's image address and `ARTEX_TAG` to the target version; if the old Compose file still hardcodes the original author's image, create the following override file (merge the image configuration if an override file already exists):
+In the original deployment directory, back up `.env`, the Compose file, `data/`, and the PostgreSQL data, keeping the original database volume and skills mount. Set `.env`'s `LANTERN_IMAGE` to this repository's image address and `LANTERN_TAG` to the target version; if the old Compose file still hardcodes the original author's image, create the following override file (merge the image configuration if an override file already exists):
 
 ```yaml
 # docker-compose.override.yml
 services:
   artex:
-    image: ${ARTEX_IMAGE}:${ARTEX_TAG:-latest}
+    image: ${LANTERN_IMAGE}:${LANTERN_TAG:-latest}
 ```
 
 Then update only the application container:
@@ -203,16 +203,16 @@ docker compose logs --tail=50 artex
 
 Continue using the original deployment directory and Compose project name, ensuring `./data`, `./skills`, and the PostgreSQL data volume still point at the original data. After migration the program checks for online updates from `RuoJi6/ARTEX`; subsequent updates can use the in-page updater or the commands above to update the entire image.
 
-When migrating an existing Docker deployment for the first time, extract the verified new ARM64 ZIP on the host, back up the original program, and then replace only `/app/artex` in the existing container. For example, if the existing container is named `artex-artex-1`:
+When migrating an existing Docker deployment for the first time, extract the verified new ARM64 ZIP on the host, back up the original program, and then replace only `/app/artex` in the existing container. For example, if the existing container is named `artex-lantern-1`:
 
 ```bash
 # Run in the download directory; first verify the downloaded ZIP against SHA256SUMS, then extract.
 sha256sum --ignore-missing --check SHA256SUMS
 unzip artex-0.3.15-linux-arm64.zip
-sudo docker stop artex-artex-1
-sudo docker cp artex-artex-1:/app/artex ./artex-before-migration
-sudo docker cp ./artex-0.3.15-linux-arm64/artex artex-artex-1:/app/artex
-sudo docker start artex-artex-1
+sudo docker stop artex-lantern-1
+sudo docker cp artex-lantern-1:/app/artex ./artex-before-migration
+sudo docker cp ./artex-0.3.15-linux-arm64/artex artex-lantern-1:/app/artex
+sudo docker start artex-lantern-1
 curl --fail http://127.0.0.1:8787/api/health
 ```
 
@@ -227,7 +227,7 @@ cd ARTEX
 
 The script first optionally runs `git pull` for the latest code, then lets you choose **① Docker update** or **② local build update** (corresponding to `install.sh`):
 
-- **① Docker**: optionally specify the target image tag (press Enter to reuse `.env`'s `ARTEX_TAG`, defaulting to `latest`) → `docker compose pull` → `docker compose up -d` (a new image restarts and migrates automatically).
+- **① Docker**: optionally specify the target image tag (press Enter to reuse `.env`'s `LANTERN_TAG`, defaulting to `latest`) → `docker compose pull` → `docker compose up -d` (a new image restarts and migrates automatically).
 - **② Local**: rebuild the frontend static output → recompile `./artex` (restart the process to take effect).
 
 ### Option 3: Docker Compose (manual)
@@ -235,7 +235,7 @@ The script first optionally runs `git pull` for the latest code, then lets you c
 ```bash
 cd ARTEX
 git pull                       # update compose / scripts (optional)
-# Pin a version: set ARTEX_TAG=v0.3.15 in .env; otherwise latest is used
+# Pin a version: set LANTERN_TAG=v0.3.15 in .env; otherwise latest is used
 docker compose pull artex
 docker compose up -d artex     # new image restarts → schema migration is automatic
 docker image prune -f          # clean up old images (optional)
@@ -264,7 +264,7 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ## Configuration
 
-**Database** (`config.json`, or override with the `ARTEX_PG_DSN` environment variable):
+**Database** (`config.json`, or override with the `LANTERN_PG_DSN` environment variable):
 
 ```json
 {
@@ -277,7 +277,7 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 ```
 
 **LLM**: `export ANTHROPIC_API_KEY=sk-...` (or `OPENAI_API_KEY`); you can also fill it in on the UI's "LLM" page.
-Optional: `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`.
+Optional: `LANTERN_LLM_PROVIDER` / `LANTERN_LLM_MODEL` / `LANTERN_LLM_BASE_URL` / `LANTERN_LLM_PROXY`.
 
 **Concurrency**: the number of work agents per task is configured in "System Settings" (default 3).
 

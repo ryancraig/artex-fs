@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/traffic"
 )
 
 // DTO/serialization layer: each handler emits EXACTLY the frontend's spec shapes
@@ -489,7 +489,7 @@ func findingAssetDTOs(ids []int64, assets map[int64]*db.Asset) []FindingAssetDTO
 
 // findingFromDB converts a standalone DBFinding row to a FindingDTO. task_id and
 // task_description are empty when the originating task has been deleted (NULL).
-func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
+func findingFromDB(f *db.Finding, assets map[int64]*db.Asset) FindingDTO {
 	status := f.Status
 	if status == "" {
 		status = db.FindingPending

@@ -1,23 +1,25 @@
 package agent
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/ryancraig/lantern/llmrec"
 )
 
-// The transport is the only layer that still sees the wire bodies: norma builds
-// the request body internally and decodes the SSE response before the recorder
-// gets it. This checks the round trip preserves both directions untouched.
+// TestRoundTripCapturesRawBodies verifies raw request and SSE response capture.
+// The transport preserves wire bytes in both directions without change.
 func TestRoundTripCapturesRawBodies(t *testing.T) {
 	const sse = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {}\n\n"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "text/event-stream")
-		_, _ = io.WriteString(w, sse)
+		if _, err := io.WriteString(w, sse); err != nil {
+			t.Errorf("write sse: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -27,12 +29,11 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	}
 
 	const reqBody = `{"model":"claude","messages":[{"role":"user","content":"hi"}],"tools":[{"name":"t","input_schema":{}}]}`
-	req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(reqBody))
+	ctx, capt := llmrec.NewCapture(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	ctx, capt := llmrec.NewCapture(req.Context())
-	req = req.WithContext(ctx)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -42,7 +43,7 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	_ = resp.Body.Close()
+	closeRespBody(t, resp)
 
 	if string(got) != sse {
 		t.Fatal("capture altered the response delivered to norma")
@@ -55,13 +56,15 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	}
 }
 
-// A 429 body is read and replaced in-place by the quota check. Capturing must
-// still see it, and the replacement body must remain readable downstream.
+// TestRoundTripCaptures429BodyAlongsideQuotaRewrite checks 429 body capture.
+// The quota check reads and rewraps the body so downstream callers still read it.
 func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	const body = `{"error":{"message":"insufficient_quota"}}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, body)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("write 429 body: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -69,20 +72,19 @@ func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
-	req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader("{}"))
+	ctx, capt := llmrec.NewCapture(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, strings.NewReader("{}"))
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	ctx, capt := llmrec.NewCapture(req.Context())
-	req = req.WithContext(ctx)
 
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("do: %v", err)
 	}
-	defer resp.Body.Close()
+	defer closeRespBody(t, resp)
 
-	// Quota exhaustion is normalized to 402 so the router fails over.
+	// The transport converts quota 429 into 402 so the router fails over.
 	if resp.StatusCode != http.StatusPaymentRequired {
 		t.Fatalf("status=%d want 402", resp.StatusCode)
 	}
@@ -98,11 +100,12 @@ func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	}
 }
 
-// Recording off = no Capture on the context. The transport must behave exactly
-// as before, including the quota rewrite.
+// TestRoundTripWithoutCaptureIsUnchanged verifies normal transport behavior without Capture.
 func TestRoundTripWithoutCaptureIsUnchanged(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, "ok"); err != nil {
+			t.Errorf("write ok: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -110,11 +113,16 @@ func TestRoundTripWithoutCaptureIsUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
-	resp, err := client.Post(srv.URL, "application/json", strings.NewReader("{}"))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, strings.NewReader("{}"))
 	if err != nil {
-		t.Fatalf("post: %v", err)
+		t.Fatalf("request: %v", err)
 	}
-	defer resp.Body.Close()
+	req.Header.Set("content-type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer closeRespBody(t, resp)
 	got, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read: %v", err)

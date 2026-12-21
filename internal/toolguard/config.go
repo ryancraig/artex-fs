@@ -1,5 +1,5 @@
-// Package toolguard enforces per-command memory, timeout, PID, and output bounds
-// for agent Bash commands and custom command/script tools.
+// Package toolguard enforces memory, timeout, PID, and output bounds
+// for agent Bash commands and custom command tools.
 package toolguard
 
 import (
@@ -9,13 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
+// EnvToolMemoryLimitMB and related constants configure per-command tool guards.
 const (
-	EnvToolMemoryLimitMB = "ARTEX_TOOL_MEMORY_LIMIT_MB"
-	EnvToolTimeoutS      = "ARTEX_TOOL_TIMEOUT_S"
-	EnvToolPidsLimit     = "ARTEX_TOOL_PIDS_LIMIT"
-	EnvToolCgroupParent  = "ARTEX_TOOL_CGROUP_PARENT"
+	EnvToolMemoryLimitMB = "LANTERN_TOOL_MEMORY_LIMIT_MB"
+	EnvToolTimeoutS      = "LANTERN_TOOL_TIMEOUT_S"
+	EnvToolPidsLimit     = "LANTERN_TOOL_PIDS_LIMIT"
+	EnvToolCgroupParent  = "LANTERN_TOOL_CGROUP_PARENT"
 
 	DefaultToolMemoryLimitMB = 2048
 	DefaultToolTimeoutS      = 120
@@ -23,7 +26,7 @@ const (
 	DefaultToolPidsLimit     = 256
 	DefaultPollInterval      = 200 * time.Millisecond
 	DefaultGrace             = 1 * time.Second
-	DefaultMaxOutputBytes    = 50 << 20 // 50 MiB, matching norma's background task cap
+	DefaultMaxOutputBytes    = 50 << 20 // 50 MiB, equal to norma's background task cap
 )
 
 // Config controls per-command resource guards.
@@ -32,13 +35,13 @@ type Config struct {
 	Timeout        time.Duration // default command timeout
 	MaxTimeout     time.Duration // upper bound for per-call timeout_ms
 	PidsLimit      int           // 0 disables per-command cgroup pids.max
-	PollInterval   time.Duration // RSS watchdog poll cadence
-	Grace          time.Duration // sustained over-limit duration before kill (spikes >=1.25x kill immediately)
+	PollInterval   time.Duration // RSS watchdog poll interval
+	Grace          time.Duration // over-limit duration before kill (spikes >=1.25x kill immediately)
 	MaxOutputBytes int           // hard cap on captured combined stdout+stderr
 }
 
-// FromEnv reads the active guard configuration from environment variables,
-// falling back to safe defaults on unset or invalid values.
+// FromEnv reads the active guard configuration from environment variables.
+// Unset or invalid values use safe defaults.
 func FromEnv() Config {
 	memMB := parseNonNegLimit(os.Getenv(EnvToolMemoryLimitMB), DefaultToolMemoryLimitMB)
 	timeoutS := parsePositiveInt(os.Getenv(EnvToolTimeoutS), DefaultToolTimeoutS)
@@ -54,7 +57,7 @@ func FromEnv() Config {
 	if timeoutS > maxTimeoutS {
 		maxTimeoutS = timeoutS
 	}
-	return Config{
+	cfg := Config{
 		MemoryLimitMB:  memMB,
 		Timeout:        time.Duration(timeoutS) * time.Second,
 		MaxTimeout:     time.Duration(maxTimeoutS) * time.Second,
@@ -63,6 +66,10 @@ func FromEnv() Config {
 		Grace:          DefaultGrace,
 		MaxOutputBytes: DefaultMaxOutputBytes,
 	}
+	assert.That(cfg.Timeout > 0, "default timeout must be positive")
+	assert.That(cfg.MaxTimeout >= cfg.Timeout, "max timeout must be at least default timeout")
+	assert.That(cfg.MaxOutputBytes > 0, "max output bytes must be positive")
+	return cfg
 }
 
 func (c Config) withDefaults() Config {
@@ -84,6 +91,10 @@ func (c Config) withDefaults() Config {
 	if c.MaxOutputBytes <= 0 {
 		c.MaxOutputBytes = DefaultMaxOutputBytes
 	}
+	assert.That(c.Timeout > 0, "resolved timeout must be positive")
+	assert.That(c.MaxTimeout >= c.Timeout, "resolved max timeout must cover timeout")
+	assert.That(c.PollInterval > 0, "resolved poll interval must be positive")
+	assert.That(c.MaxOutputBytes > 0, "resolved max output bytes must be positive")
 	return c
 }
 
@@ -93,24 +104,36 @@ func (c Config) MemoryLimitBytes() int64 {
 	if c.MemoryLimitMB <= 0 || int64(c.MemoryLimitMB) > math.MaxInt64/(1<<20) {
 		return 0
 	}
-	return int64(c.MemoryLimitMB) * 1024 * 1024
+	assert.That(c.MemoryLimitMB > 0, "memory limit MB must be positive")
+	limit := int64(c.MemoryLimitMB) * 1024 * 1024
+	assert.That(limit > 0, "positive memory limit must yield positive bytes")
+	return limit
 }
 
-// ResolveTimeout computes the effective timeout for a Bash invocation given an
-// optional model-supplied timeout_ms.
+// ResolveTimeout computes the effective timeout for a Bash command from an
+// optional model-supplied timeout_ms value.
 func (c Config) ResolveTimeout(requestedMS int) time.Duration {
 	c = c.withDefaults()
+	assert.That(c.Timeout > 0, "config default timeout must be positive")
+	assert.That(c.MaxTimeout >= c.Timeout, "config max timeout must cover default timeout")
 	if requestedMS <= 0 {
 		return c.Timeout
 	}
 	if int64(requestedMS) > int64(c.MaxTimeout/time.Millisecond) {
 		return c.MaxTimeout
 	}
-	return time.Duration(requestedMS) * time.Millisecond
+	resolved := time.Duration(requestedMS) * time.Millisecond
+	assert.That(resolved > 0 && resolved <= c.MaxTimeout, "resolved timeout must stay within bounds")
+	return resolved
 }
 
-// RSSWatchdogAvailable reports whether sampled per-command memory enforcement is enabled.
-func (c Config) RSSWatchdogAvailable() bool { return c.MemoryLimitBytes() > 0 && watchdogAvailable() }
+// RSSWatchdogAvailable reports whether the guard can sample process memory on this host.
+func (c Config) RSSWatchdogAvailable() bool {
+	limit := c.MemoryLimitBytes()
+	assert.That(limit >= 0, "memory limit bytes must be non-negative")
+	assert.That(c.MemoryLimitMB <= 0 || limit >= 0, "memory limit computation must be safe")
+	return limit > 0 && watchdogAvailable()
+}
 
 // Summary formats the active resource limits for startup logs.
 func (c Config) Summary() string {
@@ -123,11 +146,15 @@ func (c Config) Summary() string {
 	if c.PidsLimit > 0 {
 		pids = strconv.Itoa(c.PidsLimit)
 	}
-	return fmt.Sprintf("memory=%s timeout=%ds pids=%s (cgroup_v2=%t, rss_watchdog=%t)",
+	out := fmt.Sprintf("memory=%s timeout=%ds pids=%s (cgroup_v2=%t, rss_watchdog=%t)",
 		mem, int(c.Timeout/time.Second), pids, CgroupV2Available(), c.RSSWatchdogAvailable())
+	assert.That(out != "", "summary string must not be empty")
+	assert.That(c.Timeout > 0, "summary timeout must be positive")
+	return out
 }
 
 func parseNonNegLimit(raw string, def int) int {
+	assert.That(def >= 0, "default non-negative limit must be non-negative")
 	v := strings.ToLower(strings.TrimSpace(raw))
 	if v == "" {
 		return def
@@ -140,10 +167,12 @@ func parseNonNegLimit(raw string, def int) int {
 	if err != nil || n < 0 {
 		return def
 	}
+	assert.That(n >= 0, "parsed non-negative limit must be non-negative")
 	return n
 }
 
 func parsePositiveInt(raw string, def int) int {
+	assert.That(def > 0, "default positive int must be positive")
 	v := strings.TrimSpace(raw)
 	if v == "" {
 		return def
@@ -152,5 +181,6 @@ func parsePositiveInt(raw string, def int) int {
 	if err != nil || n <= 0 {
 		return def
 	}
+	assert.That(n > 0, "parsed positive int must be positive")
 	return n
 }

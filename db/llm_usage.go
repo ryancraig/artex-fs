@@ -4,18 +4,15 @@ import (
 	"sort"
 	"strconv"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// LLMUsage is one lightweight LLM-call metering row — the always-on usage ledger,
-// distinct from llm_records (which stores full request/response bodies and is a
-// gated debug feature). One row per completion call, written on both success and
-// error, so token accounting is complete even for interrupted/failed runs. Carries
-// only the dimensions needed to slice token spend (model / profile / task / agent),
-// never any prompt or response content.
+// LLMUsage is one metered LLM call row.
 type LLMUsage struct {
-	TaskID        string `json:"task_id"`        // task registry id (matches llm_records.task_id)
-	ExplorationID int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
-	Worker        string `json:"worker"`         // agent lane: worker / planner / mainagent / goals
+	TaskID        string `json:"task_id"`
+	ExplorationID int64  `json:"exploration_id"`
+	Worker        string `json:"worker"`
 	Model         string `json:"model"`
 	ProfileName   string `json:"profile_name"`
 	LatencyMs     int    `json:"latency_ms"`
@@ -23,7 +20,7 @@ type LLMUsage struct {
 	OutputTokens  int    `json:"output_tokens"`
 	CacheRead     int    `json:"cache_read"`
 	CacheWrite    int    `json:"cache_write"`
-	Status        string `json:"status"` // ok | error
+	Status        string `json:"status"`
 }
 
 const llmUsageSchema = `
@@ -47,30 +44,35 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 `
 
-// EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
+// EnsureLLMUsageTable creates the llm_usage table when absent.
 func (d *DB) EnsureLLMUsageTable() error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(llmUsageSchema); err != nil {
+	if _, err := txExecBG(tx, llmUsageSchema); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// InsertLLMUsage appends one metering row. Best-effort: callers log and continue on
-// error (a lost metering row must never break the LLM call).
+// InsertLLMUsage stores one LLM usage row.
 func (d *DB) InsertLLMUsage(u *LLMUsage) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(u != nil, "u must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var expID any
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
 	}
-	_, err := d.Exec(`
+	_, err := d.execBG(`
 INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
 VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
@@ -78,12 +80,11 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 	return err
 }
 
-// TokenByModel aggregates a task's LLM token usage grouped by model, most-used
-// first, from the always-on llm_usage ledger. taskID is the task registry id.
-// Accurate even with per-agent model bindings, pool rotation/failover, and
-// interrupted runs, since every call (success or error) is metered.
-func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
-	rows, err := d.Query(`
+// TokenByModel returns token totals for taskID grouped by model.
+func (d *DB) TokenByModel(taskID string) (out []ModelTokenStat, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
@@ -94,21 +95,26 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []ModelTokenStat{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []ModelTokenStat{}
 	for rows.Next() {
 		var m ModelTokenStat
-		if err := rows.Scan(&m.Model, &m.Calls, &m.InputTokens, &m.OutputTokens,
-			&m.CacheReadTokens, &m.CacheWriteTokens); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&m.Model, &m.Calls, &m.InputTokens, &m.OutputTokens,
+			&m.CacheReadTokens, &m.CacheWriteTokens); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, m)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// ProfileUsage aggregates the whole ledger's token spend for one LLM profile
-// (global, all tasks). Powers the dashboard's per-profile token card (new source).
+// ProfileUsage holds summed global token usage for one LLM profile.
 type ProfileUsage struct {
 	ProfileName      string `json:"profile_name"`
 	Calls            int    `json:"calls"`
@@ -119,10 +125,10 @@ type ProfileUsage struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// UsageByProfile returns global token spend grouped by profile name, most-used
-// first. profile_name may be empty for calls made on env/non-persisted configs.
-func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
-	rows, err := d.Query(`
+func (d *DB) queryLiveUsageByProfile() (out []ProfileUsage, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
@@ -133,25 +139,28 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []ProfileUsage{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []ProfileUsage{}
 	for rows.Next() {
 		var p ProfileUsage
-		if err := rows.Scan(&p.ProfileName, &p.Calls, &p.Tasks,
-			&p.InputTokens, &p.OutputTokens, &p.CacheReadTokens, &p.CacheWriteTokens); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&p.ProfileName, &p.Calls, &p.Tasks,
+			&p.InputTokens, &p.OutputTokens, &p.CacheReadTokens, &p.CacheWriteTokens); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, p)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
-		return nil, err
-	}
-	byName := make(map[string]ProfileUsage, len(out))
-	for _, current := range out {
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
+	return out, rows.Err()
+}
+
+func mergeArchivedProfileUsage(live []ProfileUsage, archived []taskArchiveAggregate) []ProfileUsage {
+	byName := make(map[string]ProfileUsage, len(live))
+	for _, current := range live {
 		byName[current.ProfileName] = current
 	}
 	for _, aggregate := range archived {
@@ -167,7 +176,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 			byName[cold.ProfileName] = current
 		}
 	}
-	out = out[:0]
+	out := make([]ProfileUsage, 0, len(byName))
 	for _, current := range byName {
 		out = append(out, current)
 	}
@@ -179,27 +188,37 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 		}
 		return out[i].ProfileName < out[j].ProfileName
 	})
-	return out, nil
+	assert.That(out != nil, "result collection must not be nil")
+	return out
 }
 
-// ProfileDayUsage is one (profile, UTC calendar day) token bucket for the daily
-// chart. Unlike the activity-based chart, ts is the real call time, so this is
-// actual per-day consumption rather than tokens bucketed by task creation date.
+// UsageByProfile returns global token totals grouped by profile name.
+func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
+	assert.That(d != nil, "DB must not be nil")
+	live, err := d.queryLiveUsageByProfile()
+	if err != nil {
+		return nil, err
+	}
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	return mergeArchivedProfileUsage(live, archived), nil
+}
+
+// ProfileDayUsage holds one UTC-day token total for one LLM profile.
 type ProfileDayUsage struct {
 	ProfileName     string `json:"profile_name"`
-	Date            string `json:"date"` // YYYY-MM-DD (UTC)
+	Date            string `json:"date"`
 	InputTokens     int    `json:"input_tokens"`
 	OutputTokens    int    `json:"output_tokens"`
 	CacheReadTokens int    `json:"cache_read_tokens"`
 }
 
-// UsageDaily returns per-(profile, day) token buckets for the past `days` days
-// (default 365 when days<=0), so the dashboard can slice by profile + range.
-func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
-	if days <= 0 {
-		days = 365
-	}
-	rows, err := d.Query(`
+func (d *DB) queryLiveUsageDaily(days int) (out []ProfileDayUsage, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT COALESCE(profile_name,'') AS profile_name,
        to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read),0)
@@ -210,25 +229,27 @@ ORDER BY day`, days)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []ProfileDayUsage{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []ProfileDayUsage{}
 	for rows.Next() {
 		var p ProfileDayUsage
-		if err := rows.Scan(&p.ProfileName, &p.Date, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&p.ProfileName, &p.Date, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, p)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
-		return nil, err
-	}
-	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
-	byKey := make(map[string]ProfileDayUsage, len(out))
-	for _, current := range out {
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
+	return out, rows.Err()
+}
+
+func mergeArchivedDailyUsage(live []ProfileDayUsage, archived []taskArchiveAggregate, cutoff string) []ProfileDayUsage {
+	byKey := make(map[string]ProfileDayUsage, len(live))
+	for _, current := range live {
 		byKey[current.ProfileName+"\x00"+current.Date] = current
 	}
 	for _, aggregate := range archived {
@@ -246,7 +267,7 @@ ORDER BY day`, days)
 			byKey[key] = current
 		}
 	}
-	out = out[:0]
+	out := make([]ProfileDayUsage, 0, len(byKey))
 	for _, current := range byKey {
 		out = append(out, current)
 	}
@@ -256,20 +277,37 @@ ORDER BY day`, days)
 		}
 		return out[i].ProfileName < out[j].ProfileName
 	})
-	return out, nil
+	assert.That(out != nil, "result collection must not be nil")
+	return out
 }
 
-// JudgeDayUsage is one UTC-day token bucket for the intercept fallback judge,
-// for the config page's recent-spend sparkline.
+// UsageDaily returns daily per-profile token totals for the past days.
+func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
+	assert.That(d != nil, "DB must not be nil")
+	if days <= 0 {
+		days = 365
+	}
+	live, err := d.queryLiveUsageDaily(days)
+	if err != nil {
+		return nil, err
+	}
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
+	return mergeArchivedDailyUsage(live, archived, cutoff), nil
+}
+
+// JudgeDayUsage holds one UTC-day token total for the fallback judge.
 type JudgeDayUsage struct {
-	Date         string `json:"date"` // YYYY-MM-DD (UTC)
+	Date         string `json:"date"`
 	Calls        int    `json:"calls"`
 	InputTokens  int    `json:"input_tokens"`
 	OutputTokens int    `json:"output_tokens"`
 }
 
-// JudgeUsage is the cumulative token spend of the intercept fallback judge
-// (worker='judge' rows in the always-on ledger), plus a recent daily series.
+// JudgeUsage holds cumulative totals and daily series for the fallback judge.
 type JudgeUsage struct {
 	Calls            int             `json:"calls"`
 	InputTokens      int             `json:"input_tokens"`
@@ -279,17 +317,14 @@ type JudgeUsage struct {
 	Daily            []JudgeDayUsage `json:"daily"`
 }
 
-// JudgeUsageStats returns the fallback judge's all-time token totals and a
-// per-day series over the past `days` days (default 30). Sourced from the
-// always-on llm_usage ledger, so it is accurate across pool rotation and
-// interrupted/failed judge calls. days only bounds the daily series; totals are
-// all-time.
-func (d *DB) JudgeUsageStats(days int) (JudgeUsage, error) {
+// JudgeUsageStats returns all-time totals and a recent daily series for the fallback judge.
+func (d *DB) JudgeUsageStats(days int) (u JudgeUsage, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if days <= 0 {
 		days = 30
 	}
-	var u JudgeUsage
-	err := d.QueryRow(`
+	err = d.queryRowBG(`
 SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
@@ -298,7 +333,7 @@ WHERE worker = 'judge'`).Scan(&u.Calls, &u.InputTokens, &u.OutputTokens,
 	if err != nil {
 		return JudgeUsage{}, err
 	}
-	rows, err := d.Query(`
+	rows, err := d.queryBG(`
 SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
        COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0)
 FROM llm_usage
@@ -308,23 +343,26 @@ ORDER BY day`, days)
 	if err != nil {
 		return JudgeUsage{}, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	u.Daily = []JudgeDayUsage{}
 	for rows.Next() {
 		var day JudgeDayUsage
-		if err := rows.Scan(&day.Date, &day.Calls, &day.InputTokens, &day.OutputTokens); err != nil {
-			return JudgeUsage{}, err
+		if scanErr := rows.Scan(&day.Date, &day.Calls, &day.InputTokens, &day.OutputTokens); scanErr != nil {
+			return JudgeUsage{}, scanErr
 		}
 		u.Daily = append(u.Daily, day)
 	}
-	if err := rows.Err(); err != nil {
-		return JudgeUsage{}, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return JudgeUsage{}, rowErr
 	}
 	return u, nil
 }
 
-// ParseExpID turns the exploration-id segment parsed from a session string into an
-// int64 (0 when empty/non-numeric, e.g. chat sessions keyed by conversation id).
+// ParseExpID parses a non-negative exploration ID string, or returns 0.
 func ParseExpID(s string) int64 {
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || n < 0 {

@@ -24,13 +24,13 @@ func TestFailLoopGuardBlocksFourthIdenticalFailure(t *testing.T) {
 		t.Fatalf("4th identical failure should be blocked, got blocked=%v msg=%q", blocked, msg)
 	}
 
-	// A different command is allowed immediately.
+	// The guard permits a different command at once.
 	other := []byte(`{"command":"curl http://10.0.0.1:8080"}`)
 	if blocked, _ := g.Check("Bash", other); blocked {
 		t.Fatal("different input should not be blocked")
 	}
 
-	// Recording a success clears the streak, allowing the original call again if needed later.
+	// A success resets the fail streak so the original call can run again.
 	g.Record("Bash", other, []byte("HTTP/1.1 200 OK"), false)
 	if blocked, _ := g.Check("Bash", in1); blocked {
 		t.Fatal("streak should reset after a successful tool call")
@@ -47,5 +47,26 @@ func TestFailLoopGuardResetsOnDifferentError(t *testing.T) {
 
 	if blocked, _ := g.Check("Bash", in); blocked {
 		t.Fatal("different error output should reset streak to 1")
+	}
+}
+
+func TestFailLoopGuardBlocksVaryingArgsSameErrorClass(t *testing.T) {
+	t.Parallel()
+	g := NewFailLoopGuard(3)
+	for i := 1; i <= 4; i++ {
+		in := []byte(`{"command":"ssh -p 2222 user` + string(rune('0'+i)) + `@sfd-gitd"}`)
+		errBody := []byte("ssh: connect to host sfd-gitd port 2222: Connection refused (attempt " + string(rune('0'+i)) + ")")
+		if blocked, _ := g.Check("Bash", in); blocked {
+			t.Fatalf("attempt %d should not be blocked yet", i)
+		}
+		g.Record("Bash", in, errBody, true)
+	}
+	blocked, msg := g.Check("Bash", []byte(`{"command":"ssh -p 2222 user9@sfd-gitd"}`))
+	if !blocked || !strings.Contains(msg, "same error class") {
+		t.Fatalf("expected error-class loop block, got blocked=%v msg=%q", blocked, msg)
+	}
+	g.Record("Bash", []byte(`{"command":"echo ok"}`), []byte("ok"), false)
+	if blocked, _ := g.Check("Bash", []byte(`{"command":"ssh -p 2222 user9@sfd-gitd"}`)); blocked {
+		t.Fatal("success should reset error-class streak")
 	}
 }

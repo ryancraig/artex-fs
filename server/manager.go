@@ -16,13 +16,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/enrich"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/oast"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/agent"
+	pgdb "github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/enrich"
+	"github.com/ryancraig/lantern/guard"
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/oast"
+	"github.com/ryancraig/lantern/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -279,7 +279,7 @@ type Manager struct {
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	oast        *oast.OAST             // out-of-band callback listener (nil unless ARTEX_OAST=1)
+	oast        *oast.OAST             // out-of-band callback listener (nil unless LANTERN_OAST=1)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 
@@ -666,18 +666,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("archive traffic staging journal is missing the task ID")
-				}
-				task, taskErr := pg.GetTask(taskID)
-				if taskErr != nil {
-					return false, taskErr
-				}
-				// Archived/permanently deleted tasks are hidden from GetTask. A
-				// restored task is visible and needs the staged traffic put back.
-				return task == nil, nil
-			})
+			err = tr.RecoverHostDeleteStages(pgArchiveCommitChecker{pg: pg})
 			if err != nil {
 				_ = tr.Close()
 				_ = pg.Close()
@@ -727,7 +716,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[proxy] global proxy %q is invalid, ignored: %v", m.globalProxy, err)
 		}
 	}
-	// Out-of-band callback listener (default off; ARTEX_OAST=1). It binds only to
+	// Out-of-band callback listener (default off; LANTERN_OAST=1). It binds only to
 	// loopback; operators expose it through a tunnel. A failure disables the
 	// feature without taking the server down, matching the traffic recorder.
 	if cfg, on := oast.FromEnv(); on {
@@ -739,7 +728,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[oast] HTTP callback listener on %s (public URL: %s)", o.Addr(), o.PublicURL())
 		}
 	}
-	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	m.enrich = enrich.New(m.assets, m, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
@@ -2159,25 +2148,21 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		result.FilesDeleted = fileStage.deleted
 	}
 
-	var trafficStage *traffic.HostDeleteStage
-	var prepare func(pgdb.TaskDeletePreparation) error
+	var trafficPrep *trafficDeletePreparer
+	var preparer pgdb.TaskDeletePreparer
 	if opts.DeleteTraffic && m.traffic != nil {
-		prepare = func(p pgdb.TaskDeletePreparation) error {
-			if len(p.TrafficHosts) == 0 {
-				return nil
-			}
-			trafficStage, err = m.traffic.StageDeleteHostsExact(p.TrafficHosts)
-			if err != nil {
-				return err
-			}
-			result.TrafficDeleted = trafficStage.Deleted()
-			return nil
-		}
+		trafficPrep = &trafficDeletePreparer{traffic: m.traffic}
+		preparer = trafficPrep
 	}
 
 	dbResult, err := m.pg.DeleteTaskCascadePrepared(
-		n, opts.DeleteAssets, opts.DeleteFindings, opts.DeleteLLMRecords, prepare,
+		n, opts.DeleteAssets, opts.DeleteFindings, opts.DeleteLLMRecords, preparer,
 	)
+	var trafficStage *traffic.HostDeleteStage
+	if trafficPrep != nil {
+		trafficStage = trafficPrep.stage
+		result.TrafficDeleted = trafficPrep.deleted
+	}
 	if err != nil {
 		return result, rollbackTaskDelete(err, trafficStage, fileStage)
 	}
@@ -2206,6 +2191,25 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		return result, &taskDeleteCommittedError{err: err}
 	}
 	return result, nil
+}
+
+type trafficDeletePreparer struct {
+	traffic *traffic.Traffic
+	stage   *traffic.HostDeleteStage
+	deleted int64
+}
+
+func (p *trafficDeletePreparer) PrepareTaskDelete(plan pgdb.TaskDeletePreparation) error {
+	if len(plan.TrafficHosts) == 0 {
+		return nil
+	}
+	stage, err := p.traffic.StageDeleteHostsExact(plan.TrafficHosts)
+	if err != nil {
+		return err
+	}
+	p.stage = stage
+	p.deleted = stage.Deleted()
+	return nil
 }
 
 // taskDeleteCommittedError means PostgreSQL deletion succeeded but purging one
@@ -2554,4 +2558,19 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
 	return ev
+}
+
+type pgArchiveCommitChecker struct {
+	pg *pgdb.DB
+}
+
+func (c pgArchiveCommitChecker) IsCommitted(_ int64, taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, errors.New("archive traffic staging journal is missing the task ID")
+	}
+	task, taskErr := c.pg.GetTask(taskID)
+	if taskErr != nil {
+		return false, taskErr
+	}
+	return task == nil, nil
 }

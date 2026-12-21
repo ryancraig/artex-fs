@@ -52,7 +52,7 @@ func TestBashIsolatesPerTaskTempDirFromHostAndSiblingTasks(t *testing.T) {
 	taskATmp := filepath.Join(root, "tasks", "101", ".tmp")
 	taskBTmp := filepath.Join(root, "tasks", "102", ".tmp")
 	for _, d := range []string{taskADir, taskBDir, taskATmp, taskBTmp} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/mcphttp"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -179,7 +179,7 @@ func TestMCPServerBypassesBasicAuthGate(t *testing.T) {
 
 	health := httptest.NewRecorder()
 	s.Handler().ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/api/health", nil))
-	if health.Code != http.StatusUnauthorized || health.Header().Get("X-Artex-Auth") != "basic" {
+	if health.Code != http.StatusUnauthorized || health.Header().Get("X-Lantern-Auth") != "basic" {
 		t.Fatalf("gate should still protect /api: status=%d", health.Code)
 	}
 	ping := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
@@ -388,7 +388,7 @@ func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 		return out
 	}
 	read := names(mcpTestReadToken)
-	for _, name := range []string{"list_tasks", "get_task", "get_task_graph", "list_task_findings", "list_companies", "list_task_categories", "list_llm_profiles"} {
+	for _, name := range []string{"list_tasks", "get_task", "get_task_graph", "list_task_findings", "export_task_sarif", "export_task_envelope", "list_companies", "list_task_categories", "list_llm_profiles"} {
 		if readOnly, ok := read[name]; !ok || !readOnly {
 			t.Errorf("read token: %s listed=%v readOnly=%v", name, ok, readOnly)
 		}
@@ -399,7 +399,7 @@ func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 		}
 	}
 	full := names(mcpTestFullToken)
-	if len(full) != 11 || full["spawn_task"] || full["pause_task"] {
+	if len(full) != 13 || full["spawn_task"] || full["pause_task"] {
 		t.Fatalf("full token tools=%v", full)
 	}
 	// Nothing that edits tools, skills, MCP servers, files or settings is exposed.
@@ -533,14 +533,16 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	// Company scope attributes by registrable domain, so each company owns its own.
 	inRoot, outRoot := "mcp-in-"+suffix+".com", "mcp-out-"+suffix+".org"
 	inScope, outOfScope := "app."+inRoot, "app."+outRoot
-	allowedID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope("mcp-allowed-"+suffix, "", []db.ScopeInput{{Value: inRoot}}, "test")
+	allowedRes, err := m.pg.Companies().CreateCompanyWithScope("mcp-allowed-"+suffix, "", []db.ScopeInput{{Value: inRoot}}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope("mcp-other-"+suffix, "", []db.ScopeInput{{Value: outRoot}}, "test")
+	allowedID := allowedRes.ID
+	otherRes, err := m.pg.Companies().CreateCompanyWithScope("mcp-other-"+suffix, "", []db.ScopeInput{{Value: outRoot}}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherID := otherRes.ID
 	var created []string
 	var tokenIDs []int64
 	defer func() {
@@ -567,7 +569,7 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 		return out.Token, out.Item.ID
 	}
 	connect := func(token string) (*mcphttp.Client, error) {
-		return mcphttp.New(context.Background(), "artex", srv.URL+mcpEndpointPath, map[string]string{"Authorization": "Bearer " + token}, false)
+		return mcphttp.New(context.Background(), "lantern", srv.URL+mcpEndpointPath, map[string]string{"Authorization": "Bearer " + token}, false)
 	}
 
 	// Disabled until an administrator turns it on.

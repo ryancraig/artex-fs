@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 // Scheduler drives P3 triggers: on each tick it fires due interval triggers and
@@ -319,10 +320,51 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue
 			}
+			if tr.AgentKey == "reporter" && e.Tool == "report_finding" && !shouldTriggerReporterForInput(e.ToolInput) {
+				continue
+			}
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+}
+
+func shouldTriggerReporterForInput(toolInput string) bool {
+	minSev := strings.ToLower(strings.TrimSpace(os.Getenv("LANTERN_REPORTER_MIN_SEVERITY")))
+	if minSev == "" {
+		return true
+	}
+	if minSev == "none" || minSev == "off" {
+		return false
+	}
+	minRank := findingSeverityRank(minSev)
+	if minRank == 0 {
+		return true
+	}
+	var payload struct {
+		Severity string `json:"severity"`
+	}
+	if err := json.Unmarshal([]byte(toolInput), &payload); err != nil {
+		return true
+	}
+	return findingSeverityRank(payload.Severity) >= minRank
+}
+
+func findingSeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return 5
+	case "high":
+		return 4
+	case "medium":
+		return 3
+	case "low":
+		return 2
+	case "info":
+		return 1
+	default:
+		return 0
+	}
 }
 
 // containsFold reports whether name is in set (case-insensitive).

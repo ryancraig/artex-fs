@@ -12,22 +12,27 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 )
 
 func testDB(t *testing.T) *db.DB {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
+	dsn := os.Getenv("LANTERN_PG_DSN")
 	if dsn == "" {
-		t.Skip("ARTEX_PG_DSN is not set; skipping OAST database test")
+		t.Skip("LANTERN_PG_DSN is not set; skipping OAST database test")
 	}
 	store, err := db.Open(dsn)
 	if err != nil {
 		t.Fatalf("open test database: %v", err)
 	}
-	t.Cleanup(func() { store.Close() })
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close test database: %v", cerr)
+		}
+	})
 	if err := store.EnsureOASTTables(); err != nil {
 		t.Fatalf("ensure OAST tables: %v", err)
 	}
@@ -37,8 +42,12 @@ func testDB(t *testing.T) *db.DB {
 func cleanupToken(t *testing.T, store *db.DB, token string) {
 	t.Helper()
 	t.Cleanup(func() {
-		_, _ = store.Exec(`DELETE FROM oast_interactions WHERE token=$1`, token)
-		_, _ = store.Exec(`DELETE FROM oast_tokens WHERE token=$1`, token)
+		if _, err := store.Exec(`DELETE FROM oast_interactions WHERE token=$1`, token); err != nil {
+			t.Errorf("delete oast_interactions: %v", err)
+		}
+		if _, err := store.Exec(`DELETE FROM oast_tokens WHERE token=$1`, token); err != nil {
+			t.Errorf("delete oast_tokens: %v", err)
+		}
 	})
 }
 
@@ -52,8 +61,28 @@ func openTestOAST(t *testing.T, cfg Config) (*OAST, *db.DB) {
 	if err != nil {
 		t.Fatalf("open OAST: %v", err)
 	}
-	t.Cleanup(func() { _ = o.Close() })
+	t.Cleanup(func() {
+		if cerr := o.Close(); cerr != nil {
+			t.Errorf("close OAST: %v", cerr)
+		}
+	})
 	return o, store
+}
+
+func doTestRequest(t *testing.T, method, target string, body io.Reader, contentType string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, target, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
 }
 
 func TestRandomTokenFormat(t *testing.T) {
@@ -98,7 +127,7 @@ func TestTokenFromRequest(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, http.NoBody)
 			r.Host = tc.host
 			if got := tokenFromRequest(r); got != tc.want {
 				t.Fatalf("tokenFromRequest=%q want %q", got, tc.want)
@@ -127,12 +156,12 @@ func TestValidateConfigRejectsNonLoopback(t *testing.T) {
 }
 
 func TestFromEnv(t *testing.T) {
-	t.Setenv("ARTEX_OAST", "")
+	t.Setenv("LANTERN_OAST", "")
 	if _, ok := FromEnv(); ok {
 		t.Fatal("OAST should be off by default")
 	}
-	t.Setenv("ARTEX_OAST", "1")
-	t.Setenv("ARTEX_OAST_BIND", "")
+	t.Setenv("LANTERN_OAST", "1")
+	t.Setenv("LANTERN_OAST_BIND", "")
 	cfg, ok := FromEnv()
 	if !ok {
 		t.Fatal("expected OAST to be enabled")
@@ -145,8 +174,11 @@ func TestFromEnv(t *testing.T) {
 func TestRateLimiter(t *testing.T) {
 	l := newRateLimiter(3, 2)
 	now := time.Unix(100, 0)
-	if !l.allow("a", now) || !l.allow("a", now) {
-		t.Fatal("per-token budget should allow two")
+	if !l.allow("a", now) {
+		t.Fatal("per-token budget should allow the first request")
+	}
+	if !l.allow("a", now) {
+		t.Fatal("per-token budget should allow the second request")
 	}
 	if l.allow("a", now) {
 		t.Fatal("per-token budget should reject the third")
@@ -163,8 +195,8 @@ func TestRateLimiter(t *testing.T) {
 }
 
 func TestTruncateUTF8PreservesValidity(t *testing.T) {
-	// Replacement character U+FFFD is 3 bytes; slicing at 4 must back off to 3
-	// rather than leaving a broken UTF-8 sequence that PostgreSQL rejects.
+	// U+FFFD takes 3 bytes; a 4-byte cut must back off to 3 bytes
+	// so PostgreSQL never sees a broken UTF-8 sequence.
 	s := strings.Repeat("\ufffd", 5)
 	got := truncateUTF8(s, 4)
 	if len(got) != 3 || !utf8.ValidString(got) {
@@ -173,9 +205,9 @@ func TestTruncateUTF8PreservesValidity(t *testing.T) {
 }
 
 func TestHandleSkipsBodyReadOnMalformedToken(t *testing.T) {
-	o := &OAST{limiter: newRateLimiter(10, 10), now: time.Now}
+	o := &OAST{limiter: newRateLimiter(10, 10), clk: realClock{}}
 	readCalled := false
-	req := httptest.NewRequest(http.MethodPost, "http://example.test/not-a-token", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.test/not-a-token", http.NoBody)
 	req.Body = io.NopCloser(errReader{onRead: func() { readCalled = true }})
 	rec := httptest.NewRecorder()
 	o.handle(rec, req)
@@ -207,7 +239,7 @@ func TestListenerRecordsKnownToken(t *testing.T) {
 		t.Fatalf("unexpected callback URL %q", tok.CallbackURL)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, tok.CallbackURL+"/collect?x=1", strings.NewReader("hello callback"))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tok.CallbackURL+"/collect?x=1", strings.NewReader("hello callback"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,8 +248,15 @@ func TestListenerRecordsKnownToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Errorf("close body: %v", cerr)
+		}
+	}()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
 		t.Fatalf("status=%d body=%q", resp.StatusCode, body)
 	}
@@ -271,11 +310,10 @@ func TestListenerIgnoresUnknownAndExpiredTokens(t *testing.T) {
 	}
 
 	for _, token := range []string{unknown, expired} {
-		resp, err := http.Get("http://" + o.Addr() + "/t/" + token)
-		if err != nil {
-			t.Fatal(err)
+		resp := doTestRequest(t, http.MethodGet, "http://"+o.Addr()+"/t/"+token, http.NoBody, "")
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Fatal(cerr)
 		}
-		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("token %s: status=%d", token, resp.StatusCode)
 		}
@@ -300,11 +338,10 @@ func TestListenerCapsBody(t *testing.T) {
 	cleanupToken(t, store, tok.Token)
 
 	big := strings.Repeat("A", maxBodyBytes+4096)
-	resp, err := http.Post(tok.CallbackURL, "text/plain", strings.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
+	resp := doTestRequest(t, http.MethodPost, tok.CallbackURL, strings.NewReader(big), "text/plain")
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatal(cerr)
 	}
-	resp.Body.Close()
 
 	items, err := o.Poll(1, tok.Token, 0, 10)
 	if err != nil {
@@ -329,7 +366,7 @@ func TestHostStyleCallback(t *testing.T) {
 		t.Fatalf("callback host=%q", tok.CallbackHost)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, "http://"+o.Addr()+"/", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+o.Addr()+"/", http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +375,9 @@ func TestHostStyleCallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
 	items, err := o.Poll(1, tok.Token, 0, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -379,16 +418,15 @@ func TestToolsMintAndPoll(t *testing.T) {
 		t.Fatalf("mint failed: %s", res.Flatten())
 	}
 	var tok Token
-	if err := json.Unmarshal([]byte(res.Flatten()), &tok); err != nil {
+	if err = json.Unmarshal([]byte(res.Flatten()), &tok); err != nil {
 		t.Fatalf("decode mint result: %v (%s)", err, res.Flatten())
 	}
 	cleanupToken(t, store, tok.Token)
 
-	resp, err := http.Get(tok.CallbackURL)
-	if err != nil {
-		t.Fatal(err)
+	resp := doTestRequest(t, http.MethodGet, tok.CallbackURL, http.NoBody, "")
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatal(cerr)
 	}
-	resp.Body.Close()
 
 	res, err = poll.Call(ctx, json.RawMessage(`{"token":"`+tok.Token+`"}`), nil)
 	if err != nil {
@@ -404,7 +442,7 @@ func TestToolsMintAndPoll(t *testing.T) {
 			ID int64 `json:"id"`
 		} `json:"interactions"`
 	}
-	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+	if err = json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
 		t.Fatalf("decode poll result: %v (%s)", err, res.Flatten())
 	}
 	if out.Count != 1 || len(out.Interactions) != 1 || out.NextAfterID != out.Interactions[0].ID {

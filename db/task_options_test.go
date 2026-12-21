@@ -34,14 +34,14 @@ func TestTaskOptionsPersistAndValidateLimits(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
-	if _, err := d.CreateTaskWithOptions("oversized remark", "goal", TaskCreateOptions{
+	if _, err = d.CreateTaskWithOptions("oversized remark", "goal", TaskCreateOptions{
 		Remark: strings.Repeat("界", MaxTaskRemarkRunes+1),
 	}); err == nil {
 		t.Fatal("2001-rune task remark accepted")
 	}
-	if _, err := d.CreateTaskWithOptions("oversized workers", "goal", TaskCreateOptions{
+	if _, err = d.CreateTaskWithOptions("oversized workers", "goal", TaskCreateOptions{
 		WorkerCount: MaxTaskWorkerCount + 1,
 	}); err == nil {
 		t.Fatal("51-worker task accepted")
@@ -54,7 +54,7 @@ func TestTaskOptionsPersistAndValidateLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() { cleanupDeleteTask(d, task.ID) })
 	gotTask, err := d.GetTask(task.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestTaskOptionsPersistAndValidateLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.DeleteTaskTemplate(template.ID) })
+	t.Cleanup(func() { cleanupDeleteTaskTemplate(d, template.ID) })
 	gotTemplate, err := d.GetTaskTemplate(template.ID)
 	if err != nil {
 		t.Fatal(err)

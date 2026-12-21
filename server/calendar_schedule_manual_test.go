@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 func manualScheduleTestServer(t *testing.T) (*Server, *Scheduler) {
 	t.Helper()
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
+	if os.Getenv("LANTERN_PG_DSN") == "" {
+		t.Skip("requires isolated LANTERN_PG_DSN")
 	}
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

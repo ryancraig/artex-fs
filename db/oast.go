@@ -4,14 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"time"
-)
 
-// OAST (out-of-band application security testing) persistence.
-//
-// Tokens are minted per engagement and embedded in payloads. Any callback that
-// reaches the listener is appended to oast_interactions; tokens and interactions
-// are never updated or deleted by the runtime, so the evidence trail is
-// append-only. Retention is an operator concern.
+	"github.com/ryancraig/lantern/internal/assert"
+)
 
 const oastSchema = `
 CREATE TABLE IF NOT EXISTS oast_tokens (
@@ -40,7 +35,7 @@ CREATE INDEX IF NOT EXISTS idx_oast_interactions_token ON oast_interactions(toke
 CREATE INDEX IF NOT EXISTS idx_oast_interactions_task ON oast_interactions(task_id, id);
 `
 
-// OASTToken is one minted callback token.
+// OASTToken is one created callback token.
 type OASTToken struct {
 	Token     string    `json:"token"`
 	TaskID    int64     `json:"task_id"`
@@ -49,8 +44,7 @@ type OASTToken struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// OASTInteraction is one callback received by the listener. Body is stored as
-// text and may be a truncated preview; Limit is applied before the insert.
+// OASTInteraction is one callback received by the OAST listener.
 type OASTInteraction struct {
 	ID        int64     `json:"id"`
 	Token     string    `json:"token"`
@@ -65,38 +59,41 @@ type OASTInteraction struct {
 	Received  time.Time `json:"received_at"`
 }
 
-// EnsureOASTTables creates the OAST tables if they do not exist. The OAST
-// feature is off by default, so this runs only when the operator enables it.
+// EnsureOASTTables creates the OAST tables when absent.
 func (d *DB) EnsureOASTTables() error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(oastSchema); err != nil {
+	if _, err := txExecBG(tx, oastSchema); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// InsertOASTToken records a freshly minted token. Tokens are random and primary
-// keyed, so a collision fails the insert instead of replacing another token.
+// InsertOASTToken stores a new callback token row.
 func (d *DB) InsertOASTToken(token string, taskID int64, label string, expiresAt time.Time) error {
-	_, err := d.Exec(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`
 INSERT INTO oast_tokens(token, task_id, label, expires_at)
 VALUES($1,$2,$3,$4)`, token, taskID, label, expiresAt)
 	return err
 }
 
-// LookupOASTToken returns the token row, or ok=false when the token is unknown.
-// Expiry is returned so the caller decides whether to accept a callback; an
-// expired token keeps its row for the audit trail.
+// LookupOASTToken returns the token row and true, or false if the token is unknown.
 func (d *DB) LookupOASTToken(token string) (OASTToken, bool, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var t OASTToken
-	err := d.QueryRow(`
+	err := d.queryRowBG(`
 SELECT token, task_id, label, created_at, expires_at
 FROM oast_tokens WHERE token=$1`, token).
 		Scan(&t.Token, &t.TaskID, &t.Label, &t.CreatedAt, &t.ExpiresAt)
@@ -109,10 +106,12 @@ FROM oast_tokens WHERE token=$1`, token).
 	return t, true, nil
 }
 
-// InsertOASTInteraction appends one callback and returns its id.
+// InsertOASTInteraction inserts one OAST callback row and returns its ID.
 func (d *DB) InsertOASTInteraction(in OASTInteraction) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var id int64
-	err := d.QueryRow(`
+	err := d.queryRowBG(`
 INSERT INTO oast_interactions(token, task_id, proto, method, host, path, peer, user_agent, body)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
 RETURNING id`,
@@ -120,16 +119,17 @@ RETURNING id`,
 	return id, err
 }
 
-// ListOASTInteractions returns callbacks for one token, oldest first, strictly
-// after afterID. limit is clamped to 1..100.
-func (d *DB) ListOASTInteractions(token string, afterID int64, limit int) ([]OASTInteraction, error) {
+// ListOASTInteractions returns callbacks for token after afterID, up to limit.
+func (d *DB) ListOASTInteractions(token string, afterID int64, limit int) (out []OASTInteraction, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if limit < 1 {
 		limit = 20
 	}
 	if limit > 100 {
 		limit = 100
 	}
-	rows, err := d.Query(`
+	rows, err := d.queryBG(`
 SELECT id, token, task_id, proto, method, host, path, peer, user_agent, body, received_at
 FROM oast_interactions
 WHERE token=$1 AND id>$2
@@ -138,16 +138,21 @@ LIMIT $3`, token, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := []OASTInteraction{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []OASTInteraction{}
 	for rows.Next() {
 		var in OASTInteraction
-		if err := rows.Scan(&in.ID, &in.Token, &in.TaskID, &in.Proto, &in.Method, &in.Host,
-			&in.Path, &in.Peer, &in.UserAgent, &in.Body, &in.Received); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&in.ID, &in.Token, &in.TaskID, &in.Proto, &in.Method, &in.Host,
+			&in.Path, &in.Peer, &in.UserAgent, &in.Body, &in.Received); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, in)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }

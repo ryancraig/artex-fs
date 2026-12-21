@@ -24,8 +24,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Autumn-27/artex/internal/httpidentity"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/internal/httpidentity"
+	"github.com/ryancraig/lantern/traffic"
 )
 
 const settingEgressProbeURL = "egress_probe_url"

@@ -1,13 +1,13 @@
 package db
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
 )
 
 func TestJsonbClean(t *testing.T) {
-	// A marshaled payload carrying a NUL byte (e.g. captured HTTP/tool output).
 	b, err := json.Marshal(map[string]string{"body": "ab\x00cd"})
 	if err != nil {
 		t.Fatal(err)
@@ -21,24 +21,21 @@ func TestJsonbClean(t *testing.T) {
 		t.Fatalf("jsonbClean left a NUL escape jsonb rejects: %s", cleaned)
 	}
 
-	// Result must stay valid JSON with the NUL simply dropped.
 	var out map[string]string
-	if err := json.Unmarshal(cleaned, &out); err != nil {
+	if err = json.Unmarshal(cleaned, &out); err != nil {
 		t.Fatalf("cleaned bytes are not valid JSON: %v (%s)", err, cleaned)
 	}
 	if out["body"] != "abcd" {
 		t.Fatalf("expected NUL stripped to \"abcd\", got %q", out["body"])
 	}
 
-	// A NUL escape typed literally in source text (doubled backslash) is preserved.
 	lit := []byte(`{"body":"\\u0000"}`)
-	if got := jsonbClean(lit); string(got) != string(lit) {
+	if got := jsonbClean(lit); !bytes.Equal(got, lit) {
 		t.Fatalf("literal \\\\u0000 must be untouched, got %s", got)
 	}
 
-	// No NUL escape → returned unchanged.
 	plain := []byte(`{"body":"hello"}`)
-	if got := jsonbClean(plain); string(got) != string(plain) {
+	if got := jsonbClean(plain); !bytes.Equal(got, plain) {
 		t.Fatalf("plain JSON must be untouched, got %s", got)
 	}
 }

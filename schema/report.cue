@@ -1,0 +1,97 @@
+// Closed CUE contracts for OASIS SARIF 2.1.0, PentestReport, PolicyGate, Scope, and Budget.
+package contracts
+
+#APIVersion: "lantern.infrashift.io/v1"
+#ReportKind: "PentestReport"
+
+#POELevel: 0 | 1 | 2 | 3
+
+#ReportFinding: {
+	id:              int & >0
+	fingerprint:     string & !=""
+	vulnclass:       string & !=""
+	name:            string & !=""
+	severity:        #Severity
+	status:          string & !=""
+	poe_level:       #POELevel
+	summary:         string & !=""
+	evidence?:       string
+	traffic_count:   int & >=0
+	retest_verdict?: #RetestVerdict
+	assets?:         [...string & !=""]
+}
+
+#SuppressedFinding: {
+	rule:    string & !=""
+	reason:  string & !=""
+	finding: #ReportFinding
+}
+
+#ActorAttribution: {
+	delegator?:  string & !=""
+	actor?:      string & !=""
+	session_id?: string & !=""
+}
+
+#PentestReport: {
+	apiVersion:   #APIVersion
+	kind:         #ReportKind
+	task_id:      string & !=""
+	name?:        string
+	goal:         string & !=""
+	status:       string & !=""
+	generated_at: string & !=""
+	attribution?: #ActorAttribution
+	findings:     [...#ReportFinding]
+	suppressed?:  [...#SuppressedFinding]
+	filtered?:    [...#ReportFinding]
+	gate: {
+		passed:         bool
+		blocking_count: int & >=0
+		fail_on:        [...#Severity]
+		min_poe_level:  #POELevel
+	}
+	usage?: {
+		input_tokens:       int & >=0
+		output_tokens:      int & >=0
+		cache_read_tokens:  int & >=0
+		cache_write_tokens: int & >=0
+	}
+}
+
+#PolicyGate: {
+	fail_on:       [...#Severity] | *["critical", "high"]
+	min_poe_level: #POELevel | *1
+}
+
+#Suppression: {
+	id:           string & =~"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+	reason:       string & !=""
+	fingerprint?: string & !=""
+	vulnclass?:   string & !=""
+	title?:       string & !=""
+	expires?:     string & =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+}
+
+#Suppressions: {
+	suppressions: [...#Suppression]
+	_specific: [for r in suppressions {
+		[if r.fingerprint != _|_ {1}, if r.vulnclass != _|_ {1}, if r.title != _|_ {1}] & [_, ...]
+	}]
+}
+
+#ScopePolicy: {
+	allowed_hosts: [...string & !=""] | *[]
+	allowed_cidrs: [...string & !=""] | *[]
+	allowed_ports: [...int & >=1 & <=65535] | *[]
+	denied_hosts:  [...string & !=""] | *["metadata.google.internal"]
+	denied_cidrs:  [...string & !=""] | *["169.254.169.254/32"]
+}
+
+#RunBudget: {
+	max_turns_per_intent:  int & >=1 & <=200 | *30
+	max_tokens_per_intent: int & >=0 | *0
+	max_task_tokens:       int & >=0 | *0
+	max_cost_usd:          number & >=0 | *0
+	tool_output_chars:     int & >=1024 & <=65536 | *8000
+}

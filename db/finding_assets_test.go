@@ -1,34 +1,33 @@
 package db
 
 import (
+	"log"
 	"strconv"
 	"strings"
 	"testing"
 )
 
-// cleanupTreeFixtures deletes the assets and findings one case created. It must be registered with defer (not
-// t.Cleanup): t.Cleanup runs after the test function returns, by which time defer d.Close() has already closed the connection,
-// so the cleanup would fail silently and leave dirty data in the shared development database.
 func cleanupTreeFixtures(d *DB, taskID int64, rootDomains ...string) {
-	d.Exec(`DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains) //nolint:errcheck
-	d.DeleteFindingsByTask(taskID)                                                //nolint:errcheck
+	cleanupExec(d, `DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains)
+	if _, err := d.DeleteFindingsByTask(taskID); err != nil {
+		log.Printf("[db-test] cleanup findings for task %d: %v", taskID, err)
+	}
 }
 
-// seedTreeAsset inserts one asset row.
 func seedTreeAsset(t *testing.T, d *DB, kind string, cols map[string]any) int64 {
 	t.Helper()
 	names := []string{"type"}
 	values := []any{kind}
-	placeholders := []string{"$1"}
+	ph := []string{"$1"}
 	for k, v := range cols {
 		values = append(values, v)
 		names = append(names, k)
-		placeholders = append(placeholders, "$"+strconv.Itoa(len(values)))
+		ph = append(ph, "$"+strconv.Itoa(len(values)))
 	}
 	q := "INSERT INTO assets(" + strings.Join(names, ",") + ") VALUES (" +
-		strings.Join(placeholders, ",") + ") RETURNING id"
+		strings.Join(ph, ",") + ") RETURNING id"
 	var id int64
-	if err := d.QueryRow(q, values...).Scan(&id); err != nil {
+	if err := d.queryRowBG(q, values...).Scan(&id); err != nil {
 		t.Fatalf("seed %s asset: %v", kind, err)
 	}
 	return id
@@ -43,23 +42,52 @@ func nodeByKey(tree *FindingAssetTree, key string) *FindingAssetNode {
 	return nil
 }
 
-// TestBuildFindingAssetTree covers the whole shape of the "By asset" tree: the
-// root→subdomain→service→endpoint chain gets rebuilt from a finding that only
-// points at the leaf, ancestors aggregate their subtree, assets without any
-// finding stay out, and a finding whose asset row is gone lands in the
-// unassigned bucket.
+func assertFindingTreeShape(t *testing.T, tree *FindingAssetTree, rootID, subID, svcID, epID int64, sub string) {
+	t.Helper()
+	rootNode := nodeByKey(tree, assetKey(rootID))
+	subNode := nodeByKey(tree, assetKey(subID))
+	svcNode := nodeByKey(tree, assetKey(svcID))
+	epNode := nodeByKey(tree, assetKey(epID))
+	for name, n := range map[string]*FindingAssetNode{
+		"root": rootNode, "subdomain": subNode, "service": svcNode, "endpoint": epNode,
+	} {
+		if n == nil {
+			t.Fatalf("%s node missing from tree", name)
+		}
+	}
+	if epNode.Parent != svcNode.Key || svcNode.Parent != subNode.Key || subNode.Parent != rootNode.Key || rootNode.Parent != "" {
+		t.Errorf("unexpected parent chain: ep=%s svc=%s sub=%s root=%s", epNode.Parent, svcNode.Parent, subNode.Parent, rootNode.Parent)
+	}
+	if rootNode.Total != 2 || rootNode.High != 1 || rootNode.Low != 1 || rootNode.Self != 0 {
+		t.Errorf("root counts mismatch: %+v", rootNode)
+	}
+	if svcNode.Total != 2 || svcNode.Self != 1 || epNode.Total != 1 || epNode.Self != 1 {
+		t.Errorf("svc/ep counts mismatch: svc=%+v ep=%+v", svcNode, epNode)
+	}
+	for _, n := range tree.Nodes {
+		if n.Label == "http://"+sub+":8080" {
+			t.Errorf("asset without findings should be hidden: %+v", n)
+		}
+	}
+	none := nodeByKey(tree, FindingUnassignedAsset)
+	if none == nil || none.Total != 1 || none.Medium != 1 {
+		t.Fatalf("unassigned bucket: want 1 medium, got %+v", none)
+	}
+}
+
+// TestBuildFindingAssetTree verifies asset tree ancestry, totals, and unassigned counts.
 func TestBuildFindingAssetTree(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	tk, err := d.CreateTask("asset tree test", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(tk.ID)
+	defer cleanupDeleteTask(d, tk.ID)
 
 	const root = "tree-test.example"
 	const sub = "api.tree-test.example"
@@ -72,21 +100,17 @@ func TestBuildFindingAssetTree(t *testing.T) {
 	epID := seedTreeAsset(t, d, "endpoint", map[string]any{
 		"domain": sub, "root_domain": root, "url": "https://" + sub + "/admin", "port": 443, "method": "GET",
 	})
-	// Another service under the same domain with no findings attached - it should not appear in the tree.
 	seedTreeAsset(t, d, "service", map[string]any{
 		"domain": sub, "root_domain": root, "url": "http://" + sub + ":8080", "port": 8080, "service_type": "http",
 	})
 
-	// Attach the finding only to the deepest endpoint; the ancestor chain has to be filled in by the tree builder itself.
-	if _, err := d.AddFinding(tk.ID, 0, "XSS", "Reflected XSS", "high", "s", "e", "w", []int64{epID}); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "XSS", "Reflected XSS", "high", "s", "e", "w", []int64{epID}); err != nil {
 		t.Fatal(err)
 	}
-	// One attached directly to the service, to verify the difference between Self and Total.
-	if _, err := d.AddFinding(tk.ID, 0, "Info", "Information disclosure", "low", "s", "e", "w", []int64{svcID}); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "Info", "Information disclosure", "low", "s", "e", "w", []int64{svcID}); err != nil {
 		t.Fatal(err)
 	}
-	// Asset row does not exist (deleted asset) → unlinked bucket.
-	if _, err := d.AddFinding(tk.ID, 0, "Misc", "orphan", "medium", "s", "e", "w", []int64{999000111}); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "Misc", "orphan", "medium", "s", "e", "w", []int64{999000111}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -97,75 +121,22 @@ func TestBuildFindingAssetTree(t *testing.T) {
 	if tree.FindingTotal != 3 {
 		t.Fatalf("finding_total: want 3, got %d", tree.FindingTotal)
 	}
-
-	rootNode := nodeByKey(tree, assetKey(rootID))
-	subNode := nodeByKey(tree, assetKey(subID))
-	svcNode := nodeByKey(tree, assetKey(svcID))
-	epNode := nodeByKey(tree, assetKey(epID))
-	for name, n := range map[string]*FindingAssetNode{
-		"root": rootNode, "subdomain": subNode, "service": svcNode, "endpoint": epNode,
-	} {
-		if n == nil {
-			t.Fatalf("%s node missing from tree", name)
-		}
-	}
-
-	// Parent chain: endpoint → service → subdomain → root_domain.
-	if epNode.Parent != svcNode.Key {
-		t.Errorf("endpoint parent: want %s, got %s", svcNode.Key, epNode.Parent)
-	}
-	if svcNode.Parent != subNode.Key {
-		t.Errorf("service parent: want %s, got %s", subNode.Key, svcNode.Parent)
-	}
-	if subNode.Parent != rootNode.Key {
-		t.Errorf("subdomain parent: want %s, got %s", rootNode.Key, subNode.Parent)
-	}
-	if rootNode.Parent != "" {
-		t.Errorf("root parent: want top level, got %s", rootNode.Parent)
-	}
-
-	// Aggregation: two under the root domain (the endpoint's high + the service's low); the service has one of its own and two in its subtree.
-	if rootNode.Total != 2 || rootNode.High != 1 || rootNode.Low != 1 {
-		t.Errorf("root totals: want 2/high1/low1, got %d/high%d/low%d", rootNode.Total, rootNode.High, rootNode.Low)
-	}
-	if rootNode.Self != 0 {
-		t.Errorf("root self: want 0 (ancestor only), got %d", rootNode.Self)
-	}
-	if svcNode.Total != 2 || svcNode.Self != 1 {
-		t.Errorf("service total/self: want 2/1, got %d/%d", svcNode.Total, svcNode.Self)
-	}
-	if epNode.Total != 1 || epNode.Self != 1 {
-		t.Errorf("endpoint total/self: want 1/1, got %d/%d", epNode.Total, epNode.Self)
-	}
-
-	// A sibling service without findings does not enter the tree.
-	for _, n := range tree.Nodes {
-		if n.Label == "http://"+sub+":8080" {
-			t.Errorf("asset without findings should be hidden: %+v", n)
-		}
-	}
-
-	// The unlinked bucket takes the finding pointing at the deleted asset.
-	none := nodeByKey(tree, FindingUnassignedAsset)
-	if none == nil || none.Total != 1 || none.Medium != 1 {
-		t.Fatalf("unassigned bucket: want 1 medium, got %+v", none)
-	}
+	assertFindingTreeShape(t, tree, rootID, subID, svcID, epID, sub)
 }
 
-// TestFindingAssetScopeFilter verifies that selecting a node narrows the findings list to
-// that node's whole subtree, and that the unassigned sentinel works too.
+// TestFindingAssetScopeFilter checks subtree and unassigned asset scope filters.
 func TestFindingAssetScopeFilter(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	tk, err := d.CreateTask("asset filter test", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(tk.ID)
+	defer cleanupDeleteTask(d, tk.ID)
 
 	const root = "scope-test.example"
 	const sub = "api.scope-test.example"
@@ -175,18 +146,16 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 	subID := seedTreeAsset(t, d, "subdomain", map[string]any{"domain": sub, "root_domain": root})
 	otherID := seedTreeAsset(t, d, "root_domain", map[string]any{"domain": other, "root_domain": other})
 
-	if _, err := d.AddFinding(tk.ID, 0, "A", "on the subdomain", "high", "s", "e", "w", []int64{subID}); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "A", "on the subdomain", "high", "s", "e", "w", []int64{subID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddFinding(tk.ID, 0, "B", "on another root domain", "high", "s", "e", "w", []int64{otherID}); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "B", "on another root domain", "high", "s", "e", "w", []int64{otherID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddFinding(tk.ID, 0, "C", "without assets", "high", "s", "e", "w", nil); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "C", "without assets", "high", "s", "e", "w", nil); err != nil {
 		t.Fatal(err)
 	}
-	// A finding pointing at a deleted asset is "unlinked" just like one with empty asset_ids - the tree's bucket takes it,
-	// and the list filter must find it too; if the two disagree, the number on the bucket exceeds the rows shown after clicking it.
-	if _, err := d.AddFinding(tk.ID, 0, "D", "asset deleted", "high", "s", "e", "w", []int64{999000333}); err != nil {
+	if _, err = d.AddFinding(tk.ID, 0, "D", "asset deleted", "high", "s", "e", "w", []int64{999000333}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -196,32 +165,28 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 		scope string
 		want  int
 	}{
-		{"whole subtree", assetKey(rootID), 1},  // only the subdomain's finding is under the root domain
-		{"leaf node", assetKey(subID), 1},       // the subdomain itself
-		{"another tree", assetKey(otherID), 1},  // no cross-contamination
-		{"unlinked", FindingUnassignedAsset, 2}, // empty asset_ids + pointing at a deleted asset
-		{"nonexistent node", "a:999000222", 0},  // no such node under the current filter → empty result, not no filtering
+		{"whole subtree", assetKey(rootID), 1},
+		{"leaf node", assetKey(subID), 1},
+		{"another tree", assetKey(otherID), 1},
+		{"unlinked", FindingUnassignedAsset, 2},
+		{"nonexistent node", "a:999000222", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := base
 			f.AssetScope = tc.scope
-			items, total, err := d.ListFindingsPage(f, 1, 50)
-			if err != nil {
-				t.Fatal(err)
+			items, total, listErr := d.ListFindingsPage(f, 1, 50)
+			if listErr != nil {
+				t.Fatal(listErr)
 			}
 			if total != tc.want || len(items) != tc.want {
 				t.Fatalf("scope %s: want %d findings, got total=%d items=%d", tc.scope, tc.want, total, len(items))
 			}
 		})
 	}
-
-	// Without a scope all four are present.
-	if _, total, err := d.ListFindingsPage(base, 1, 50); err != nil || total != 4 {
-		t.Fatalf("unscoped: want 4, got %d (%v)", total, err)
+	if _, total, listErr := d.ListFindingsPage(base, 1, 50); listErr != nil || total != 4 {
+		t.Fatalf("unscoped: want 4, got %d (%v)", total, listErr)
 	}
-
-	// The count on the tree's unlinked bucket must equal the rows found after clicking it - exactly the assertion that breaks when the two definitions diverge.
 	tree, err := d.BuildFindingAssetTree(base)
 	if err != nil {
 		t.Fatal(err)

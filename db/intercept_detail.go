@@ -3,11 +3,14 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// InterceptContextEntry is a bounded, recorded session event, not model reasoning.
+// InterceptContextEntry is one recorded session event captured for an intercept review.
 type InterceptContextEntry struct {
 	Kind      string `json:"kind"`
 	Tool      string `json:"tool,omitempty"`
@@ -17,12 +20,11 @@ type InterceptContextEntry struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-// InterceptAudit is captured at review time. It is deliberately excluded from
-// polling/list responses; old rows have no audit instead of reconstructed data.
+// InterceptAudit holds review-time context and decision metadata for one intercept row.
 type InterceptAudit struct {
 	RunID            string                  `json:"run_id,omitempty"`
 	ToolUseID        string                  `json:"tool_use_id,omitempty"`
-	Correlation      string                  `json:"correlation"` // exact | ambiguous | unavailable
+	Correlation      string                  `json:"correlation"`
 	InputDigest      string                  `json:"input_digest"`
 	UserMessage      string                  `json:"user_message"`
 	UserTruncated    bool                    `json:"user_truncated,omitempty"`
@@ -45,20 +47,24 @@ type InterceptAudit struct {
 	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
 }
 
+// InterceptDetail pairs an approval row with its optional audit payload.
 type InterceptDetail struct {
 	InterceptApprovalRow
 	Audit *InterceptAudit `json:"audit"`
 }
 
+// GetInterceptDetail returns one approval row and its audit payload, or nil if absent.
 func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var out InterceptDetail
 	var raw []byte
-	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
+	err := d.queryRowBG(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
 		&out.DecisionSource, &out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
 	)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -72,12 +78,9 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	return &out, nil
 }
 
-// ResolveIntercept atomically settles a pending request. An optional source is
-// persisted with the final decision; the HTTP approval path passes "manual",
-// while timeout/cancellation callers leave the original rule/model source.
-// A timeout cannot overwrite a human decision and repeat decisions cannot
-// rewrite history.
+// ResolveIntercept updates one pending intercept request to a final status.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string, source ...string) (bool, error) {
+	assert.That(d != nil, "DB must not be nil")
 	decisionSource := ""
 	if len(source) > 0 {
 		decisionSource = source[0]
@@ -95,7 +98,8 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string, source ..
 	if err != nil {
 		return false, err
 	}
-	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	r, err := d.execBG(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
 		decision_source=CASE WHEN $5 <> '' THEN $5 ELSE decision_source END,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
@@ -108,9 +112,9 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string, source ..
 	return n == 1, err
 }
 
-// CompleteIntercept only updates the exact recorded call after it was allowed.
-// A blocked tool_result must never be presented as a failed execution.
+// CompleteIntercept stores the tool result on an allowed intercept audit record.
 func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
+	assert.That(d != nil, "DB must not be nil")
 	patch, err := json.Marshal(map[string]any{
 		"execution_status": status, "output": output, "output_truncated": truncated,
 		"execution_ended_at": time.Now().UTC(),
@@ -118,7 +122,8 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(`UPDATE intercept_pending SET audit=audit || $4::jsonb
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err = d.execBG(`UPDATE intercept_pending SET audit=audit || $4::jsonb
 		WHERE id=$1 AND audit->>'run_id'=$2 AND audit->>'tool_use_id'=$3
 		AND audit->>'effective_action'='allow' AND audit->>'execution_status'='awaiting_result'`,
 		id, runID, toolUseID, patch)

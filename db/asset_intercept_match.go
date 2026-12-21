@@ -5,13 +5,11 @@ import (
 	"net"
 	"net/url"
 	"strings"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// The matching/enforcement layer for asset intercept rules. asset_intercept.go only stores the rules; this file matches
-// the domain/IP/URL of a "target asset" against the enabled rules. Called by agent tools (add_intent,
-// insert_assets) before dispatching an intent / inserting assets; a match means rejection.
-
-// AssetInterceptKindLabel returns the human-readable label for kind, used in explanatory messages to the agent.
+// AssetInterceptKindLabel returns a readable label for a rule kind.
 func AssetInterceptKindLabel(kind string) string {
 	switch kind {
 	case "exact_domain":
@@ -29,19 +27,20 @@ func AssetInterceptKindLabel(kind string) string {
 	case "cidr":
 		return "CIDR range"
 	}
+	assert.That(kind != "cidr", "known kind handled above")
 	return kind
 }
 
-// Reason returns a readable match reason, e.g.: matched asset intercept rule [domain (fuzzy): .gov.cn] (note).
+// Reason formats a readable message for a rule match.
 func (r AssetInterceptRule) Reason() string {
 	s := fmt.Sprintf("matched asset intercept rule [%s: %s]", AssetInterceptKindLabel(r.Kind), r.Pattern)
 	if note := strings.TrimSpace(r.Note); note != "" {
 		s += " (" + note + ")"
 	}
+	assert.That(s != "", "rule match reason must not be empty")
 	return s
 }
 
-// matchOne reports whether a single enabled rule matches the given domain/IP/URL candidates, returning the specific value matched.
 func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
@@ -49,102 +48,137 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
-		for _, d := range domains {
-			if strings.EqualFold(strings.TrimSpace(d), p) {
-				return d, true
-			}
-		}
+		return matchExactFold(domains, p)
 	case "exact_ip":
-		for _, ip := range ips {
-			if strings.TrimSpace(ip) == p {
-				return ip, true
-			}
-		}
+		return matchExactTrim(ips, p)
 	case "exact_url":
-		for _, u := range urls {
-			if strings.TrimSpace(u) == p {
-				return u, true
-			}
-		}
+		return matchExactTrim(urls, p)
 	case "fuzzy_domain":
-		lp := strings.ToLower(p)
-		for _, d := range domains {
-			if d != "" && strings.Contains(strings.ToLower(d), lp) {
-				return d, true
-			}
-		}
+		return matchFuzzyFold(domains, p)
 	case "fuzzy_ip":
-		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
-				return ip, true
-			}
-		}
+		return matchFuzzyRaw(ips, p)
 	case "fuzzy_url":
-		lp := strings.ToLower(p)
-		for _, u := range urls {
-			if u != "" && strings.Contains(strings.ToLower(u), lp) {
-				return u, true
-			}
-		}
+		return matchFuzzyFold(urls, p)
 	case "cidr":
-		_, ipnet, err := net.ParseCIDR(p)
-		if err != nil {
-			return "", false
-		}
-		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
-				return ip, true
-			}
+		return matchCIDRList(ips, p)
+	}
+	return "", false
+}
+
+func matchExactFold(items []string, pattern string) (string, bool) {
+	assert.That(pattern != "", "exact fold pattern must not be empty")
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), pattern) {
+			return item, true
 		}
 	}
 	return "", false
 }
 
-// MatchAssetInterceptRules returns the first enabled rule that matches the given domain/IP/URL candidates, plus the specific value matched.
-// Used by insert_assets to match raw input (an assetInputItem not yet persisted).
+func matchExactTrim(items []string, pattern string) (string, bool) {
+	assert.That(pattern != "", "exact pattern must not be empty")
+	for _, item := range items {
+		if strings.TrimSpace(item) == pattern {
+			return item, true
+		}
+	}
+	return "", false
+}
+
+func matchFuzzyFold(items []string, pattern string) (string, bool) {
+	assert.That(pattern != "", "fuzzy fold pattern must not be empty")
+	lp := strings.ToLower(pattern)
+	for _, item := range items {
+		if item != "" && strings.Contains(strings.ToLower(item), lp) {
+			return item, true
+		}
+	}
+	return "", false
+}
+
+func matchFuzzyRaw(items []string, pattern string) (string, bool) {
+	assert.That(pattern != "", "fuzzy pattern must not be empty")
+	for _, item := range items {
+		if item != "" && strings.Contains(item, pattern) {
+			return item, true
+		}
+	}
+	return "", false
+}
+
+func matchCIDRList(ips []string, pattern string) (string, bool) {
+	assert.That(pattern != "", "CIDR pattern must not be empty")
+	_, ipnet, err := net.ParseCIDR(pattern)
+	if err != nil {
+		return "", false
+	}
+	for _, ip := range ips {
+		if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
+			return ip, true
+		}
+	}
+	return "", false
+}
+
+// MatchAssetInterceptRules returns the first enabled rule that matches the candidates.
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
 		if v, ok := matchOne(r, domains, ips, urls); ok {
+			assert.That(r.Enabled, "matched intercept rule must be enabled")
 			return r, v, true
 		}
 	}
 	return AssetInterceptRule{}, "", false
 }
 
-// interceptCandidates extracts the domain/IP/URL candidates of a persisted asset for intercept matching.
-// The URL's host is split out and classified, so a "URL only" service asset can also be matched by domain/IP rules.
+func appendNonEmptyCandidate(dst *[]string, s string) {
+	assert.That(dst != nil, "candidate slice pointer must not be nil")
+	if s = strings.TrimSpace(s); s != "" {
+		*dst = append(*dst, s)
+	}
+}
+
 func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
-	add := func(dst *[]string, s string) {
-		if s = strings.TrimSpace(s); s != "" {
-			*dst = append(*dst, s)
-		}
-	}
-	add(&domains, a.Domain)
-	add(&domains, a.RootDomain)
+	assert.That(a != nil, "asset must not be nil")
+	appendNonEmptyCandidate(&domains, a.Domain)
+	appendNonEmptyCandidate(&domains, a.RootDomain)
 	for _, d := range a.BoundDomains {
-		add(&domains, d)
+		appendNonEmptyCandidate(&domains, d)
 	}
-	add(&ips, a.IP)
-	add(&urls, a.URL)
-	if a.URL != "" {
-		if u, err := url.Parse(a.URL); err == nil {
-			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
-					add(&ips, h)
-				} else {
-					add(&domains, h)
-				}
-			}
-		}
-	}
+	appendNonEmptyCandidate(&ips, a.IP)
+	appendNonEmptyCandidate(&urls, a.URL)
+	appendAssetURLHost(a.URL, &domains, &ips)
+	assert.That(len(urls) <= 1, "single asset yields at most one URL")
 	return domains, ips, urls
 }
 
-// InterceptLabel returns a short identifier for the asset, used in explanatory messages to the agent.
+func appendAssetURLHost(rawURL string, domains, ips *[]string) {
+	assert.That(domains != nil, "domains must not be nil")
+	assert.That(ips != nil, "ips must not be nil")
+	if rawURL == "" {
+		return
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	h := u.Hostname()
+	if h == "" {
+		return
+	}
+	if net.ParseIP(h) != nil {
+		appendNonEmptyCandidate(ips, h)
+		return
+	}
+	appendNonEmptyCandidate(domains, h)
+}
+
+// InterceptLabel returns a short display identifier for an asset.
 func (a *Asset) InterceptLabel() string {
+	assert.That(a != nil, "asset must not be nil")
 	var target string
 	switch {
 	case a.Domain != "":
@@ -156,10 +190,11 @@ func (a *Asset) InterceptLabel() string {
 	default:
 		target = fmt.Sprintf("#%d", a.ID)
 	}
-	return fmt.Sprintf("asset#%d[%s] %s", a.ID, a.Type, target)
+	out := fmt.Sprintf("asset#%d[%s] %s", a.ID, a.Type, target)
+	assert.That(out != "", "asset intercept label must not be empty")
+	return out
 }
 
-// hasEnabledRule reports whether the rule set contains any enabled rule.
 func hasEnabledRule(rules []AssetInterceptRule) bool {
 	for _, r := range rules {
 		if r.Enabled {
@@ -169,19 +204,13 @@ func hasEnabledRule(rules []AssetInterceptRule) bool {
 	return false
 }
 
-// AssetGateDecision is the verdict of the "block first, then allow" gate for one set of candidates.
+// AssetGateDecision holds the verdict of the asset intercept gate.
 type AssetGateDecision struct {
 	Allowed bool
-	Reason  string // rejection reason (without the asset identifier); empty when Allowed=true
+	Reason  string
 }
 
-// EvaluateAssetGate runs the task-level gate decision:
-//  1. Matches any enabled blockRules → reject (intercept reason).
-//  2. Otherwise, if allowRules has enabled entries and none match → reject (outside the allowed scope).
-//  3. Otherwise allow.
-//
-// When allowRules is empty / has no enabled entries, the allow gate is inactive (i.e. no whitelist, allow everything),
-// so that "no allow rules configured" does not block every asset.
+// EvaluateAssetGate checks block rules first and then enabled allow rules.
 func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
 	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
@@ -194,27 +223,31 @@ func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips
 	return AssetGateDecision{Allowed: true}
 }
 
-// AssetInterceptHit describes an asset rejected by the gate (intercept match, or outside the allowed scope).
+// AssetInterceptHit describes one asset rejected by the intercept gate.
 type AssetInterceptHit struct {
 	Asset  *Asset
-	Reason string // readable reason
+	Reason string
 }
 
-// Describe returns a readable explanation: asset info + reason.
+// Describe formats the asset label and why the gate blocked it.
 func (h AssetInterceptHit) Describe() string {
-	return fmt.Sprintf("%s → %s", h.Asset.InterceptLabel(), h.Reason)
+	assert.That(h.Asset != nil, "intercept hit asset must not be nil")
+	out := fmt.Sprintf("%s → %s", h.Asset.InterceptLabel(), h.Reason)
+	assert.That(out != "", "intercept hit description must not be empty")
+	return out
 }
 
-// ListAssetInterceptRules is a pass-through to the *DB method of the same name, so callers that only hold an AssetStore
-// (e.g. agent tools) can read the rules too.
+// ListAssetInterceptRules returns all global asset intercept rules.
 func (s *AssetStore) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	return s.db.ListAssetInterceptRules()
 }
 
-// CheckAssetsIntercept loads assets by id, runs the "block first, then allow" gate on each, and returns all
-// rejected assets. Block rules = global ∪ task-level block; allow rules = task-level allow (this task only).
-// Returns fast when there are no ids. Uses the global GetByIDs (not filtered by task scope) so interception is not weakened by scope.
+// CheckAssetsIntercept evaluates the block and allow gates for every listed asset ID.
 func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInterceptHit, error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -224,14 +257,13 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 	}
 	var allowRules []AssetInterceptRule
 	if taskID > 0 {
-		tb, ta, err := s.TaskInterceptRulesSplit(taskID)
-		if err != nil {
-			return nil, err
+		tb, ta, splitErr := s.TaskInterceptRulesSplit(taskID)
+		if splitErr != nil {
+			return nil, splitErr
 		}
 		blockRules = append(blockRules, tb...)
 		allowRules = ta
 	}
-	// Neither block rules nor enabled allow rules → nothing to decide, allow everything.
 	if len(blockRules) == 0 && !hasEnabledRule(allowRules) {
 		return nil, nil
 	}
@@ -246,5 +278,6 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})
 		}
 	}
+	assert.That(len(hits) <= len(assets), "intercept hits cannot exceed checked assets")
 	return hits, nil
 }

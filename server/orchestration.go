@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/intercept"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -195,20 +195,12 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
-	// A goal or intent added from another task's conversation must not lift a
-	// pause the operator, the schedule or a proxy failure put in place.
-	revive := func() {
-		if err := s.agentResumeBlocked(t); err != nil {
-			log.Printf("[revive] task %s stays paused: %v", t.ID, err)
-			return
-		}
-		s.reviveTask(t)
-	}
-	tsx.SetNotify(t.Notify)         // generic wake-up (write operations without a dedicated callback use it; a no-op for read tools)
-	tsx.SetResumeTask(revive)       // set_task_goals / add_task_intent → pull a finished/paused task back to running
-	tsx.SetNotifyGoal(t.NotifyGoal) // set_task_goals → record an "a human added N goals: ..." trigger and wake the planner
-	tsx.SetNotifyHint(t.NotifyHint) // add_hint → record an "a human added N strategic hints: ..." trigger and wake the planner
-	return pick(tsx).Call(ctx, inner, nil)
+	tn := taskNotifier{t: t}
+	tsx.SetNotify(tn)
+	tsx.SetResumeTask(orchestratorTaskResumer{s: s, t: t})
+	tsx.SetNotifyGoal(tn)
+	tsx.SetNotifyHint(tn)
+	return pick(tsx).Call(s.withRuntimeHooks(ctx), inner, nil)
 }
 
 // --- tools ---

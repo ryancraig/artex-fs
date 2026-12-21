@@ -7,67 +7,44 @@ import (
 	"log"
 	"runtime/debug"
 
-	"github.com/Autumn-27/artex/internal/toolguard"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/ryancraig/lantern/internal/toolguard"
+	"github.com/ryancraig/lantern/internal/untrusted"
 )
 
-// DeferredInfo carries the deferred-tools wiring an agent needs to build its
-// Options: the MCP tool names whose schemas are withheld, the subset listed in the
-// global system-prompt block (non-skill-gated), and the shared session unlock set.
-// UnlockSkill unlocks a named skill's MCPs — hosts call it to rebuild the unlock set
-// from history on a resumed session (design doc C2).
+// DeferredInfo carries deferred MCP tool metadata and prompt strings.
+// UnlockSkill unlocks MCP tools for a named skill on session resume.
 type DeferredInfo struct {
 	IntelligenceGuidance string
-	CaseGuidance         string // independent of optional traffic binding
-
-	FindingGuidance string            // derived from the final permitted tools, including DB overrides
-	Deferred        []string          // all MCP tool names (schema withheld)
-	GlobalNames     []string          // MCP names to list in the system-prompt block
-	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
-	UnlockSkill     func(skillName string)
+	CaseGuidance         string
+	FindingGuidance      string
+	Deferred             []string
+	GlobalNames          []string
+	Unlock               *actool.UnlockSet
+	UnlockSkill          SkillUnlocker
 }
 
-// ToolAugment, if set, returns the EXTRA tools an agent should see beyond its
-// built-in base set — the agent's visible skills (packed into one Skill meta-tool)
-// and visible MCP servers (expanded to mcp__server__tool). It also returns the
-// DeferredInfo describing how those MCP tools are deferred/gated. The server wires
-// it to the PG agent_visibility table. cleanup releases any spawned MCP clients.
-//
-// When nil, agents run with only their built-in tools — behavior is unchanged
-// until a user assigns a skill/MCP to the agent in the UI.
-var ToolAugment func(ctx context.Context, agentKey string) (extra []actool.CoreTool, def DeferredInfo, cleanup func())
-
-// AugmentTools returns base plus the agent's visible skill/MCP tools, the
-// DeferredInfo, and a cleanup func the caller must defer (closes MCP clients).
-// Built-in base tools are kept as-is — never filtered (built-in tools stay at the code layer; no visibility filtering).
-func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
-	var (
-		def     DeferredInfo
-		cleanup = func() {}
-		out     = base
-	)
-	if ToolAugment != nil {
-		var extra []actool.CoreTool
-		var cl func()
-		extra, def, cl = ToolAugment(ctx, agentKey)
-		if cl != nil {
-			cleanup = cl
-		}
-		if len(extra) > 0 {
-			out = append(append([]actool.CoreTool{}, base...), extra...)
-		}
+// AugmentTools merges base tools with skill and MCP tools from RuntimeHooks.
+// Callers must defer the returned ToolCleanup to close spawned MCP clients.
+func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, ToolCleanup) {
+	assert.That(ctx != nil, "context must not be nil")
+	hooks := RuntimeHooksFrom(ctx)
+	var cleanup ToolCleanup = NoopCleanup{}
+	out := base
+	extra, def, cl := hooks.AugmentTools(ctx, agentKey)
+	if cl != nil {
+		cleanup = cl
 	}
-	// DB tools table has the final say on the built-in tools: drop the ones this
-	// agent isn't bound to (or that are disabled) and swap in overridden
-	// descriptions/schemas + default injection. MCP/skill/host tools have no row
-	// and pass through untouched, so deferred/unlock wiring stays consistent.
-	if ToolResolve != nil {
-		out = ToolResolve(ctx, agentKey, out)
+	if len(extra) > 0 {
+		out = append(append([]actool.CoreTool{}, base...), extra...)
 	}
+	// Apply tool table overrides after extra tools so MCP and skill entries pass through.
+	out = hooks.ResolveTools(ctx, agentKey, out)
 	if agentKey == "reporter" && isFindingCaseReview(ctx) {
 		out = historicalFindingCaseTools(out)
 	}
-	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out, def.FindingGuidance = findingWorkflowTools(ctx, agentKey, out)
 	out, def.CaseGuidance = findingCaseWorkflow(agentKey, out)
 	out, def.IntelligenceGuidance = intelligenceWorkflow(ctx, out)
 	if agentKey == "reporter" && isFindingCaseReview(ctx) {
@@ -77,10 +54,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
+	assert.That(cleanup != nil, "tool cleanup must not be nil")
 	return out, def, cleanup
 }
 
-// Install the guarded handler before ToolResolve decorates it with DB defaults.
+// guardedDefaultTools replaces Bash with toolguard.NewBash before hook wrappers.
 func guardedDefaultTools() []actool.CoreTool {
 	tools := actool.DefaultTools()
 	for i, t := range tools {
@@ -88,24 +66,37 @@ func guardedDefaultTools() []actool.CoreTool {
 			tools[i] = toolguard.NewBash()
 		}
 	}
+	assert.That(tools != nil, "default tools slice must not be nil")
+	assert.That(len(tools) > 0, "default tools slice must not be empty")
 	return tools
 }
 
-// guardPanic turns a panicking tool handler into an ordinary tool error. The
-// harness runs each tool on its own goroutine, so a panic inside a handler can't
-// be recovered by the caller that started the run — it takes the whole process
-// down, and on restart the agent replays the same call and crashes again. Applied
-// last, so it covers every tool the agent can reach: domain, SDK, MCP and skill.
-func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
+// guardPanic wraps a tool so a panic becomes an ordinary tool error.
+// The harness runs each tool on its own goroutine, so an unrecovered panic ends the process.
+func guardPanic(t actool.CoreTool) actool.CoreTool {
+	assert.That(t != nil, "tool must not be nil")
+	if _, already := t.(*guardedTool); already {
+		return t
+	}
+	wrapped := &guardedTool{CoreTool: t}
+	assert.That(wrapped.CoreTool != nil, "wrapped tool must not be nil")
+	return wrapped
+}
 
 type guardedTool struct{ actool.CoreTool }
 
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
+	assert.That(g != nil && g.CoreTool != nil, "guarded tool must wrap a valid tool")
+	assert.That(ctx != nil, "tool call context must not be nil")
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[tools] %s panic: %v\n%s", g.Name(), r, debug.Stack())
 			res, err = actool.Errorf(fmt.Sprintf("tool %s internal error: %v (this call has failed; try different arguments or use another tool)", g.Name(), r)), nil
 		}
 	}()
-	return g.CoreTool.Call(ctx, in, tc)
+	res, err = g.CoreTool.Call(ctx, in, tc)
+	if err != nil {
+		return res, err
+	}
+	return untrusted.WrapResult(g.Name(), res), nil
 }

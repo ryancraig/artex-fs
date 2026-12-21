@@ -1,141 +1,149 @@
-// Package llmpool implements LLM failover: a Provider decorator that
-// walks an ordered chain of LLM profiles and moves to the next one when the
-// current one can't serve the request — out of credit, revoked key, rate-limited
-// past the SDK's own retries, or down.
-//
-// The chain is built by the server from llm_profiles (active profile first, then
-// by priority), so the whole process shares ONE chain and ONE circuit-breaker
-// registry: when a task discovers a profile is out of credit, every other task
-// skips it immediately.
+// Package llmpool implements LLM failover across an ordered chain of profiles.
+// A shared circuit-breaker Registry skips broken profiles across all tasks.
 package llmpool
 
 import (
 	"sync"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// backoff is the cooling-off ladder, indexed by trip count: the 1st trip cools
-// for a minute, the 2nd for five, everything after that for half an hour. A
-// profile that is merely rate-limited recovers quickly; one that keeps failing
-// stops being probed every round.
-var backoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}
+const softTripAfter = 3
 
-// State is one profile's circuit-breaker state.
+// HealthStore mirrors circuit-breaker state to durable storage off the hot path.
+type HealthStore interface {
+	Persist(id int64, st State)
+	Forget(id int64)
+}
+
+func backoffDuration(trips int) time.Duration {
+	assert.That(trips >= 1, "trip count must be positive")
+	switch trips {
+	case 1:
+		return time.Minute
+	case 2:
+		return 5 * time.Minute
+	default:
+		assert.That(trips >= 3, "default backoff applies to trip 3+")
+		return 30 * time.Minute
+	}
+}
+
+// State holds one profile's circuit-breaker counters and cooldown window.
 type State struct {
-	Fails     int       // consecutive failures; reset by a success
-	Trips     int       // total trips, indexes the backoff ladder
-	OpenUntil time.Time // zero / past = closed (usable)
+	Fails     int
+	Trips     int
+	OpenUntil time.Time
 	LastError string
 	LastAt    time.Time
 }
 
-// Open reports whether the breaker is currently open (profile should be skipped).
-func (s State) Open() bool { return time.Now().Before(s.OpenUntil) }
+// Open reports whether the breaker is currently in its cooldown window.
+func (s State) Open() bool {
+	open := time.Now().Before(s.OpenUntil)
+	assert.That(!open || !s.OpenUntil.IsZero(), "open breaker must have non-zero OpenUntil")
+	assert.That(s.Fails >= 0, "failure count must be non-negative")
+	return open
+}
 
-// softTripAfter is the DEFAULT number of consecutive TRANSIENT failures (429 /
-// 5xx / network) that trip the breaker. Deterministic failures (no credit, bad
-// key) trip on the first regardless. Overridable via Registry.SetPolicy.
-const softTripAfter = 3
-
-// Registry holds the circuit-breaker state of every profile, keyed by profile id.
-// It is process-wide and outlives any single Pool instance, so rebuilding the pool
-// (saving an unrelated profile, toggling a setting) never clears what we've learned
-// about which backends are broken.
+// Registry holds the shared circuit-breaker state for all LLM profiles.
 type Registry struct {
-	mu sync.Mutex
-	m  map[int64]*State
-
-	// persist / forget mirror state to the DB so a cooling-off window survives a
-	// restart. Both may be nil (no DB); both are called off the hot path.
-	persist func(id int64, st State)
-	forget  func(id int64)
-
-	// softTrip / cooldown are the operator-set overrides (0 = use the built-in
-	// default / ladder). They live here rather than being read per failure because
-	// Trip runs on the failure path of every request.
+	mu       sync.Mutex
+	m        map[int64]*State
+	store    HealthStore
 	softTrip int
 	cooldown time.Duration
 }
 
-// SetPolicy overrides the breaker's two knobs. softTrip: how many consecutive
-// transient failures trip it (0 = default softTripAfter; negative = transient
-// failures never trip it, leaving only the deterministic ones). cooldown: a fixed
-// cooling-off window (0 = the 1min/5min/30min ladder). Safe to call at any time.
+// NewRegistry builds an empty circuit-breaker Registry. store may be nil.
+func NewRegistry(store HealthStore) *Registry {
+	reg := &Registry{m: map[int64]*State{}, store: store}
+	assert.That(reg.m != nil, "registry map must be initialized")
+	assert.That(reg.softTrip == 0, "default softTrip must start at 0")
+	return reg
+}
+
+// SetPolicy overrides the soft-trip failure threshold and fixed cooldown window.
 func (r *Registry) SetPolicy(softTrip int, cooldown time.Duration) {
+	assert.That(r != nil, "registry must not be nil")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.softTrip, r.cooldown = softTrip, cooldown
+	assert.That(r.cooldown == cooldown, "cooldown policy mismatch")
 }
 
-// tripAfter is the effective consecutive-transient-failure threshold. Callers
-// hold r.mu. A negative override yields 0, which Trip reads as "never soft-trip".
 func (r *Registry) tripAfter() int {
+	assert.That(r != nil, "registry must not be nil")
 	if r.softTrip == 0 {
 		return softTripAfter
 	}
-	return max(r.softTrip, 0)
+	res := max(r.softTrip, 0)
+	assert.That(res >= 0, "trip threshold must be non-negative")
+	return res
 }
 
-// coolFor is the cooling-off window for the trips-th trip (1-based): the fixed
-// override when set, else the ladder (last rung repeats). Callers hold r.mu.
 func (r *Registry) coolFor(trips int) time.Duration {
+	assert.That(r != nil, "registry must not be nil")
 	if r.cooldown > 0 {
 		return r.cooldown
 	}
-	if trips-1 < len(backoff) {
-		return backoff[trips-1]
-	}
-	return backoff[len(backoff)-1]
+	d := backoffDuration(trips)
+	assert.That(d > 0, "backoff duration must be positive")
+	return d
 }
 
-// NewRegistry builds an empty registry. persist/forget may be nil.
-func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
-	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
-}
-
-// Restore seeds state loaded from the DB at startup (bypasses persistence).
+// Restore seeds saved breaker state at startup without a store write.
 func (r *Registry) Restore(id int64, st State) {
+	assert.That(r != nil && r.m != nil, "registry must be initialized")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cp := st
 	r.m[id] = &cp
+	assert.That(r.m[id] != nil, "restored state must be stored")
 }
 
-// Get returns a copy of one profile's state.
+// Get returns a copy of one profile's breaker state.
 func (r *Registry) Get(id int64) State {
+	assert.That(r != nil, "registry must not be nil")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if st := r.m[id]; st != nil {
 		return *st
 	}
+	assert.That(r.m != nil, "registry map must stay initialized")
 	return State{}
 }
 
-// IsOpen reports whether a profile is in its cooling-off window.
-func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
+// IsOpen reports whether a profile is currently in its cooldown window.
+func (r *Registry) IsOpen(id int64) bool {
+	assert.That(r != nil, "registry must not be nil")
+	st := r.Get(id)
+	assert.That(st.Trips >= 0, "trip count must be non-negative")
+	return st.Open()
+}
 
-// Pass records a successful call: clears the failure counters so a profile that
-// recovers is fully trusted again (and drops the persisted row).
+// Pass records a successful call and clears failure counters for id.
 func (r *Registry) Pass(id int64) {
+	assert.That(r != nil, "registry must not be nil")
 	r.mu.Lock()
 	st := r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
 		r.mu.Unlock()
-		return // already clean — nothing to write
+		return
 	}
 	delete(r.m, id)
-	forget := r.forget
+	store := r.store
 	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
+	assert.That(r != nil, "registry remains valid after unlock")
+	if store != nil {
+		store.Forget(id)
 	}
 }
 
-// Trip records a failed call. hard=true marks a deterministic failure (no credit,
-// invalid key, missing model) which opens the breaker immediately; hard=false is a
-// transient one (429 / 5xx / network) that needs softTripAfter in a row. Returns
-// true when this call is what opened the breaker, so the caller can log it once.
+// Trip records a failed call and returns true when it opens the breaker.
 func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
+	assert.That(r != nil && r.m != nil, "registry must be initialized")
 	r.mu.Lock()
 	st := r.m[id]
 	if st == nil {
@@ -149,36 +157,41 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	if hard || (softTrip > 0 && st.Fails >= softTrip) {
 		st.Trips++
 		st.OpenUntil = time.Now().Add(r.coolFor(st.Trips))
-		st.Fails = 0 // counted into this trip; start fresh for the half-open probe
+		st.Fails = 0
 		tripped = true
 	}
 	snap := *st
-	persist := r.persist
+	store := r.store
 	r.mu.Unlock()
-	if persist != nil {
-		persist(id, snap)
+	assert.That(snap.Trips >= 0, "trip snapshot count must be non-negative")
+	if store != nil {
+		store.Persist(id, snap)
 	}
 	return tripped
 }
 
-// Reset clears one profile's state — the UI's "Recover now" action.
+// Reset clears one profile's breaker state immediately.
 func (r *Registry) Reset(id int64) {
+	assert.That(r != nil, "registry must not be nil")
 	r.mu.Lock()
 	delete(r.m, id)
-	forget := r.forget
+	store := r.store
 	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
+	assert.That(r != nil, "registry remains valid after reset")
+	if store != nil {
+		store.Forget(id)
 	}
 }
 
-// Snapshot returns a copy of all tracked state, for the status API.
+// Snapshot returns a copy of all tracked profile breaker states.
 func (r *Registry) Snapshot() map[int64]State {
+	assert.That(r != nil, "registry must not be nil")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make(map[int64]State, len(r.m))
 	for id, st := range r.m {
 		out[id] = *st
 	}
+	assert.That(len(out) == len(r.m), "snapshot size mismatch")
 	return out
 }

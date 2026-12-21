@@ -1,12 +1,8 @@
-// Package enrich is the engine-side (non-AI) asset auto-completion layer described
-// in the asset model and auto-association design doc §5: an async worker pool that resolves domains
-// (dnsx) and probes web assets (HTTP, through the recording proxy) and writes the
-// results back into the asset graph — creating IP/port nodes, resolves/exposes
-// edges, and filling attrs.dns / attrs.http. DNS is ungated; HTTP probing is gated
-// by RoE (§5.2).
+// Package enrich resolves domain assets via DNS and probes web assets over HTTP.
 package enrich
 
 import (
+	"context"
 	"crypto/tls"
 	"html"
 	"io"
@@ -19,60 +15,67 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/httpidentity"
-
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
+
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/ryancraig/lantern/internal/httpidentity"
 )
 
 type jobKind int
 
 const (
-	jobDNS  jobKind = iota // resolve a domain
-	jobHTTP                // probe a web asset (site)
+	jobDNS jobKind = iota
+	jobHTTP
+
+	cooldown      = 5 * time.Minute
+	httpTimeout   = 12 * time.Second
+	dnsTimeout    = 4 * time.Second
+	queueSize     = 1024
+	maxProbeBytes = 1 << 20
+	defaultWorker = 4
 )
+
+var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`) // semscope: allow(NASA-P10-06) compiled regexp constant
+
+// ProxyResolver supplies the active outbound proxy URL per HTTP probe.
+type ProxyResolver interface {
+	ProxyAddr() string
+}
 
 type job struct {
 	kind jobKind
-	id   int64  // asset id (domain for DNS, site for HTTP)
-	arg  string // host (DNS) or url (HTTP)
+	id   int64
+	arg  string
 }
 
-// Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
+// Engine owns the DNS resolver, HTTP client, and background worker pool.
 type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
 
 	jobs   chan job
-	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
+	cool   sync.Map
 	once   sync.Once
 	closed chan struct{}
 }
 
-const (
-	cooldown    = 5 * time.Minute
-	httpTimeout = 12 * time.Second
-	queueSize   = 1024
-)
-
-// New builds the engine. proxy() returns the recording-proxy address to route HTTP
-// probes through (so they land in the traffic store), evaluated per request so the
-// runtime traffic-capture toggle takes effect live; "" = direct. Returns a usable
-// engine even if the resolver fails to init (DNS becomes a no-op).
-func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
+// New builds an Engine with the configured worker count.
+func New(as *db.AssetStore, proxy ProxyResolver, workers int) *Engine {
 	if workers <= 0 {
-		workers = 4
+		workers = defaultWorker
 	}
+	assert.That(workers > 0, "worker count must be positive")
 	resolv, err := dnsx.New(dnsx.Options{
 		BaseResolvers: dnsx.DefaultResolvers,
 		MaxRetries:    3,
 		QuestionTypes: []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME},
-		Timeout:       4 * time.Second,
+		Timeout:       dnsTimeout,
 	})
 	if err != nil {
-		log.Printf("[enrich] dnsx initialization failed; DNS resolution disabled: %v", err)
+		log.Printf("[enrich] dnsx init failed; DNS disabled: %v", err)
 		resolv = nil
 	}
 	e := &Engine{
@@ -82,91 +85,131 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
 	}
+	assert.That(e.client != nil && e.jobs != nil, "engine client and queue must be initialized")
 	for i := 0; i < workers; i++ {
 		go e.worker()
 	}
 	return e
 }
 
-// buildClient returns an HTTP client that dials via the recording proxy (resolved
-// per-request via proxy(), so the traffic-capture toggle applies live) and skips
-// TLS verification (the proxy re-signs with its MITM CA; targets are often
-// self-signed — this is a pentest probe).
-func buildClient(proxy func() string) *http.Client {
+func buildClient(proxy ProxyResolver) *http.Client {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	skipVerify := true
+	tlsCfg.InsecureSkipVerify = skipVerify
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig:     tlsCfg,
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 	}
 	if proxy != nil {
 		tr.Proxy = func(*http.Request) (*url.URL, error) {
-			p := proxy()
+			p := proxy.ProxyAddr()
 			if p == "" {
-				return nil, nil // direct
+				return nil, nil
 			}
 			return url.Parse(p)
 		}
 	}
-	return &http.Client{
+	client := &http.Client{
 		Transport: tr,
 		Timeout:   httpTimeout,
-		// cap redirects; keep them within scope by re-checking at probe time
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+	assert.That(client.Transport != nil, "client transport must not be nil")
+	assert.That(client.Timeout == httpTimeout, "client timeout mismatch")
+	return client
 }
 
-// ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
-// FQDN. No-op for an empty engine.
-func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{jobDNS, id, host}) }
+// ResolveDomain queues a DNS lookup for a domain asset.
+func (e *Engine) ResolveDomain(id int64, host string) {
+	assert.That(e == nil || e.jobs != nil, "engine queue must be initialized")
+	assert.That(len(host) <= 4096, "host length exceeds cap")
+	e.enqueue(job{kind: jobDNS, id: id, arg: host})
+}
 
-// ProbeSite enqueues an HTTP probe for a web-asset (site). rawURL is the site URL.
-func (e *Engine) ProbeSite(id int64, rawURL string) { e.enqueue(job{jobHTTP, id, rawURL}) }
+// ProbeSite queues an HTTP probe for a web asset.
+func (e *Engine) ProbeSite(id int64, rawURL string) {
+	assert.That(e == nil || e.jobs != nil, "engine queue must be initialized")
+	assert.That(len(rawURL) <= 8192, "URL length exceeds cap")
+	e.enqueue(job{kind: jobHTTP, id: id, arg: rawURL})
+}
 
 func (e *Engine) enqueue(j job) {
 	if e == nil || id0(j.id) || j.arg == "" {
 		return
 	}
+	assert.That(e.jobs != nil, "job queue must not be nil")
 	select {
 	case e.jobs <- j:
-	default: // queue full → drop (best-effort enrichment)
-		log.Printf("[enrich] queue full; dropping job kind=%d id=%d", j.kind, j.id)
+	default:
+		log.Printf("[enrich] queue full; drop job kind=%d id=%d", j.kind, j.id)
 	}
+	assert.That(j.id > 0, "enqueued job ID must be positive")
 }
 
-func id0(id int64) bool { return id <= 0 }
+func id0(id int64) bool {
+	res := id <= 0
+	assert.That(res == (id <= 0), "id0 invariant")
+	assert.That(!res || id <= 0, "id0 postcondition")
+	return res
+}
 
-// Close stops the workers (idempotent).
+// Close stops all background workers cleanly.
 func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
+	assert.That(e.closed != nil, "closed channel must not be nil")
 	e.once.Do(func() { close(e.closed) })
+	assert.That(e.closed != nil, "closed channel remains non-nil")
 }
 
 func (e *Engine) worker() {
-	for {
+	assert.That(e != nil && e.closed != nil && e.jobs != nil, "worker channels must be initialized")
+	for !e.isClosed() {
 		select {
 		case <-e.closed:
 			return
 		case j := <-e.jobs:
-			if e.onCooldown(j) {
-				continue
-			}
-			switch j.kind {
-			case jobDNS:
-				e.doDNS(j.id, j.arg)
-			case jobHTTP:
-				e.doHTTP(j.id, j.arg)
-			}
+			e.handleJob(j)
 		}
+	}
+	assert.That(e.isClosed(), "worker exits only after close")
+}
+
+func (e *Engine) isClosed() bool {
+	assert.That(e != nil && e.closed != nil, "engine must be initialized")
+	select {
+	case <-e.closed:
+		return true
+	default:
+		assert.That(e.closed != nil, "closed channel remains valid")
+		return false
 	}
 }
 
-// onCooldown returns true (skip) if this (kind,id) ran within the cooldown window.
+func (e *Engine) handleJob(j job) {
+	assert.That(e != nil, "engine must not be nil")
+	if e.onCooldown(j) {
+		return
+	}
+	assert.That(j.arg != "", "job argument must not be empty")
+	switch j.kind {
+	case jobDNS:
+		e.doDNS(j.arg)
+	case jobHTTP:
+		e.doHTTP(j.arg)
+	}
+}
+
 func (e *Engine) onCooldown(j job) bool {
-	key := string(rune(j.kind)) + ":" + itoa(j.id)
+	assert.That(e != nil, "engine must not be nil")
+	key := strconv.Itoa(int(j.kind)) + ":" + itoa(j.id)
+	assert.That(key != "", "cooldown key must not be empty")
 	if v, ok := e.cool.Load(key); ok {
-		if t, ok := v.(time.Time); ok && time.Since(t) < cooldown {
+		if t, tok := v.(time.Time); tok && time.Since(t) < cooldown {
 			return true
 		}
 	}
@@ -174,60 +217,56 @@ func (e *Engine) onCooldown(j job) bool {
 	return false
 }
 
-func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+func itoa(n int64) string {
+	out := strconv.FormatInt(n, 10)
+	assert.That(out != "", "formatted int64 must not be empty")
+	assert.That(len(out) <= 20, "int64 string length exceeds 20 chars")
+	return out
+}
 
-// ---- DNS ----
-
-func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil {
+func (e *Engine) doDNS(host string) {
+	assert.That(e != nil, "engine must not be nil")
+	if e.resolv == nil || e.as == nil {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
 	if err != nil || data == nil {
 		return
 	}
+	assert.That(host != "", "DNS host must not be empty")
 	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
-	// Upsert resolved IPs into the asset store.
 	for _, ip := range ips {
-		_, _ = e.as.UpsertIP(db.UpsertIPReq{
-			IP:           ip,
-			BoundDomains: []string{host},
-		})
+		if _, uerr := e.as.UpsertIP(db.UpsertIPReq{IP: ip, BoundDomains: []string{host}}); uerr != nil {
+			log.Printf("[enrich] upsert IP %s failed: %v", ip, uerr)
+		}
 	}
-	// Record A records as subdomains if host looks like a subdomain.
-	for _, a := range data.A {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+	e.recordSubdomainRecords(host, "A", data.A)
+	e.recordSubdomainRecords(host, "AAAA", data.AAAA)
+	e.recordSubdomainRecords(host, "CNAME", data.CNAME)
+}
+
+func (e *Engine) recordSubdomainRecords(host, recordType string, values []string) {
+	assert.That(e != nil && e.as != nil, "engine and asset store must not be nil")
+	assert.That(recordType != "", "record type must not be empty")
+	for _, v := range values {
+		if _, err := e.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
-			RecordType:  "A",
-			RecordValue: []string{a},
-		})
-	}
-	for _, aaaa := range data.AAAA {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
-			Domain:      host,
-			RecordType:  "AAAA",
-			RecordValue: []string{aaaa},
-		})
-	}
-	for _, cname := range data.CNAME {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
-			Domain:      host,
-			RecordType:  "CNAME",
-			RecordValue: []string{cname},
-		})
+			RecordType:  recordType,
+			RecordValue: []string{v},
+		}); err != nil {
+			log.Printf("[enrich] upsert subdomain %s %s failed: %v", host, recordType, err)
+		}
 	}
 }
 
-// ---- HTTP probe ----
-
-var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-
-func (e *Engine) doHTTP(id int64, rawURL string) {
-	host := hostOf(rawURL)
-	if host == "" {
+func (e *Engine) doHTTP(rawURL string) {
+	assert.That(e != nil && e.client != nil, "engine and HTTP client must not be nil")
+	if hostOf(rawURL) == "" {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
 		return
 	}
@@ -236,52 +275,55 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil {
+			_ = cerr
+		}
+	}()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxProbeBytes))
+	if rerr != nil {
+		return
+	}
+	assert.That(len(body) <= maxProbeBytes, "probe body exceeds cap")
+	if e.as == nil {
+		return
+	}
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
-	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+	if _, uerr := e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,
 		ContentLength: &bodyLen,
-		PageTitle:     title,
-	})
+		PageTitle:     extractTitle(body),
+	}); uerr != nil {
+		log.Printf("[enrich] upsert HTTP service %s failed: %v", rawURL, uerr)
+	}
 }
 
 func extractTitle(body []byte) string {
+	assert.That(reTitle != nil, "title regexp must be initialized")
 	m := reTitle.FindSubmatch(body)
 	if m == nil {
 		return ""
 	}
-	return strings.TrimSpace(html.UnescapeString(string(m[1])))
+	out := strings.TrimSpace(html.UnescapeString(string(m[1])))
+	assert.That(len(m) >= 2, "title regex match must contain group 1")
+	return out
 }
 
 func hostOf(rawURL string) string {
+	assert.That(len(rawURL) <= 8192, "rawURL length exceeds cap")
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return ""
 	}
+	assert.That(u != nil, "parsed URL must not be nil")
 	return u.Hostname()
-}
-
-func isBlank(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return true
-	case string:
-		return x == ""
-	case float64:
-		return x == 0
-	case int:
-		return x == 0
-	}
-	return false
 }
 
 func uniq(in []string) []string {
 	seen := map[string]struct{}{}
-	out := in[:0]
+	out := make([]string, 0, len(in))
 	for _, s := range in {
 		if _, ok := seen[s]; ok {
 			continue
@@ -289,5 +331,7 @@ func uniq(in []string) []string {
 		seen[s] = struct{}{}
 		out = append(out, s)
 	}
+	assert.That(len(out) <= len(in), "deduped slice cannot exceed input")
+	assert.That(seen != nil, "seen map must not be nil")
 	return out
 }

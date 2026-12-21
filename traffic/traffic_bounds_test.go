@@ -18,7 +18,7 @@ func TestBlobRangeHandlesMaxInt64WithoutOverflow(t *testing.T) {
 	hash := hex.EncodeToString(sum[:])
 
 	blobDir := filepath.Join(dir, "_blobs", "sha256", hash[:2])
-	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+	if err := os.MkdirAll(blobDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(blobDir, hash+".bin"), payload, 0o600); err != nil {

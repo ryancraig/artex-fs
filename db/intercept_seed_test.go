@@ -5,14 +5,14 @@ import (
 	"testing"
 )
 
-// The built-in "Delete endpoint paths" rule matches against the whole tool_input JSON
-// string, so the cases are given directly in JSON form, identical to the subject the Interceptor actually receives.
+// The built-in "Delete endpoint paths" rule matches the tool_input JSON string.
+// The test supplies raw JSON strings identical to the Interceptor input.
 func TestDeleteEndpointPathPattern(t *testing.T) {
 	re := regexp.MustCompile(deleteEndpointPathPattern)
 
 	hit := []string{
-		`{"command":"curl -s 'http://t.com/api/user/delete?id=1'"}`,    // GET hitting a delete endpoint
-		`{"command":"curl -X POST http://t.com/admin/delete -d id=1"}`, // POST hitting a delete endpoint
+		`{"command":"curl -s 'http://t.com/api/user/delete?id=1'"}`,    // GET to a delete endpoint
+		`{"command":"curl -X POST http://t.com/admin/delete -d id=1"}`, // POST to a delete endpoint
 		`{"command":"curl 'http://t.com/api/deleteAll'"}`,
 		`{"command":"curl 'http://t.com/api/delete_user?id=1'"}`,
 		`{"command":"curl 'http://t.com/api/delete-user?id=1'"}`,
@@ -28,7 +28,7 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		}
 	}
 
-	// The verb must be followed by a separator, so read-only paths like /delivery and /details are not blocked by mistake.
+	// Require a separator after the verb so /delivery and /details pass.
 	miss := []string{
 		`{"command":"curl 'http://t.com/api/delivery?id=1'"}`,
 		`{"command":"curl 'http://t.com/order/details'"}`,

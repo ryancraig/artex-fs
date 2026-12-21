@@ -1,22 +1,26 @@
 package db
 
-import "fmt"
+import (
+	"fmt"
 
-// DiscardOpenIntent compensates a follow-up creation when task admission fails.
-// The task execution gate must still be held by the caller, so the intent cannot
-// be claimed between this check and deletion. Edges and anchors cascade with the
-// node; activity is deleted explicitly because its node FK otherwise becomes NULL.
+	"github.com/ryancraig/lantern/internal/assert"
+)
+
+// DiscardOpenIntent removes an unclaimed intent and its activity when a task cannot start.
 func (s *ExplorationStore) DiscardOpenIntent(id int64) error {
-	tx, err := s.db.Begin()
+	assert.That(s != nil, "store must not be nil")
+	assert.That(s.db != nil, "store DB must not be nil")
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	tx, err := s.db.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-
-	if _, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, id); err != nil {
-		return err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if _, delErr := txExecBG(tx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, id); delErr != nil {
+		return delErr
 	}
-	res, err := tx.Exec(`DELETE FROM exploration_nodes
+	res, err := txExecBG(tx, `DELETE FROM exploration_nodes
 		WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='open'`, id, s.expID)
 	if err != nil {
 		return err

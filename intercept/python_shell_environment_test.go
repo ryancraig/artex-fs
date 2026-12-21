@@ -7,21 +7,31 @@ import (
 	"testing"
 )
 
-func TestPythonPrecedingShellEffectsWithoutExecution(t *testing.T) {
-	root := t.TempDir()
+func writeTestExecFixture(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mode := os.FileMode(0o600) | 0o100
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupPythonEnvTestFixture(t *testing.T) (root, cwd, sentinel string) {
+	t.Helper()
+	root = t.TempDir()
 	bin := filepath.Join(root, "bin")
 	lib := filepath.Join(root, "lib", "python3.12")
-	cwd := filepath.Join(root, "work")
+	cwd = filepath.Join(root, "work")
 	for _, p := range []string{bin, lib, cwd} {
-		if err := os.MkdirAll(p, 0700); err != nil {
+		if err := os.MkdirAll(p, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	python := filepath.Join(bin, "python3.12")
-	if err := os.WriteFile(python, []byte("\x7fELF fixture metadata"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(lib, "one.py"), []byte("KNOWN=1\n"), 0600); err != nil {
+	writeTestExecFixture(t, python, []byte("\x7fELF fixture metadata"))
+	if err := os.WriteFile(filepath.Join(lib, "one.py"), []byte("KNOWN=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(python, filepath.Join(bin, "python3")); err != nil {
@@ -31,20 +41,25 @@ func TestPythonPrecedingShellEffectsWithoutExecution(t *testing.T) {
 	for _, k := range []string{"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSAFEPATH"} {
 		t.Setenv(k, "")
 	}
-	write := func(name, content string) {
+	sentinel = filepath.Join(root, "must-not-exist")
+	writeEnv := func(name, content string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(cwd, name), []byte(content), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("tokens.env", "TOKEN=literal\nexport TOKEN\n")
-	write("harmful.env", "export PYTHONPATH=/unexpected\n")
-	write("shadow.env", "python3(){ echo shadowed; }\n")
-	write("nested.env", "source tokens.env\n")
-	write("func.env", "H(){ printf '%s' token; }; H\n")
-	write("hidden.env", "bash missing.sh\n")
-	sentinel := filepath.Join(root, "must-not-exist")
-	write("read-only-proof.env", "TOKEN=literal\nprintf '%s' proof > "+sentinel+"\n")
+	writeEnv("tokens.env", "TOKEN=literal\nexport TOKEN\n")
+	writeEnv("harmful.env", "export PYTHONPATH=/unexpected\n")
+	writeEnv("shadow.env", "python3(){ echo shadowed; }\n")
+	writeEnv("nested.env", "source tokens.env\n")
+	writeEnv("func.env", "H(){ printf '%s' token; }; H\n")
+	writeEnv("hidden.env", "bash missing.sh\n")
+	writeEnv("read-only-proof.env", "TOKEN=literal\nprintf '%s' proof > "+sentinel+"\n")
+	return root, cwd, sentinel
+}
+
+func TestPythonPrecedingShellEffectsWithoutExecution(t *testing.T) {
+	_, cwd, sentinel := setupPythonEnvTestFixture(t)
 	tests := []struct{ name, prefix, status string }{
 		{"helper_function", "H(){ curl -s https://example.test; }; H; ", "complete"},
 		{"unused_dangerous_function", "H(){ export PATH=/unknown; }; ", "complete"},
@@ -90,7 +105,9 @@ func TestPythonPrecedingShellEffectsWithoutExecution(t *testing.T) {
 			}
 		})
 	}
-	write("too-large.env", strings.Repeat("x", maxReviewScriptBytes+1))
+	if err := os.WriteFile(filepath.Join(cwd, "too-large.env"), []byte(strings.Repeat("x", maxReviewScriptBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	large := reviewCommandForTest(t, cwd, "source too-large.env; python3 -m one")
 	if large.ScriptCaptureStatus != "incomplete" || !large.Scripts[0].Truncated {
 		t.Fatalf("oversized frozen source lost its truncation marker: %+v", large)

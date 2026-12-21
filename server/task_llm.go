@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -597,27 +597,27 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
-	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
-	wk.SetNonStreaming(workerRuntime.nonStreaming) // follows the streaming switch of the task's currently active profile (read every round)
-	wk.SetMaxTokens(workerRuntime.maxTokens)       // likewise, the output cap also follows the currently active profile
-	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // experimental: noa context compaction (platform-level switch, read every run)
+	wk.SetCompactionWindowResolver(taskRuntimeCompactionWindow{r: workerRuntime})
+	wk.SetNonStreaming(taskRuntimeNonStreaming{r: workerRuntime})
+	wk.SetMaxTokens(taskRuntimeMaxTokens{r: workerRuntime})
+	wk.SetNoaEnabled(managerNoaEnabled{m: s.m})
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	wk.SetProxyProvider(s.m.ProxyAddr)
+	wk.SetProxyProvider(managerProxyAddr{m: s.m})
 	wk.SetWebSearch(s.webSearchFor("worker"))
-	wk.SetConstraintInject(s.constraintInjectWorker) // inject operation constraints into the worker (configurable, default on)
+	wk.SetConstraintInject(constraintInjectResolver{s: s, worker: true})
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
-	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
-	pl.SetNonStreaming(plannerRuntime.nonStreaming)
-	pl.SetMaxTokens(plannerRuntime.maxTokens)
-	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
-	pl.SetKillWork(s.engine.KillWork)
-	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetCompactionWindowResolver(taskRuntimeCompactionWindow{r: plannerRuntime})
+	pl.SetNonStreaming(taskRuntimeNonStreaming{r: plannerRuntime})
+	pl.SetMaxTokens(taskRuntimeMaxTokens{r: plannerRuntime})
+	pl.SetNoaEnabled(managerNoaEnabled{m: s.m})
+	pl.SetKillWork(engineWorkController{e: s.engine})
+	pl.SetSteerWork(engineWorkController{e: s.engine})
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	pl.SetProxyProvider(s.m.ProxyAddr)
+	pl.SetProxyProvider(managerProxyAddr{m: s.m})
 	pl.SetWebSearch(s.webSearchFor("planner"))
-	pl.SetConstraintInject(s.constraintInjectPlanner) // inject operation constraints into the planner (configurable, default on)
+	pl.SetConstraintInject(constraintInjectResolver{s: s, worker: false})
 	// cold-digest §7: background compaction of cold nodes. This per-task planner (agentsForTask) is
 	// what the engine actually drives through the authoritative resolver, so the Compactor must be
 	// wired here. It uses the task-routed planner provider (§4: same model as the agent, resolved
@@ -625,14 +625,14 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
-	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
-	main.SetNonStreaming(mainRuntime.nonStreaming)
-	main.SetMaxTokens(mainRuntime.maxTokens)
-	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
+	main.SetCompactionWindowResolver(taskRuntimeCompactionWindow{r: mainRuntime})
+	main.SetNonStreaming(taskRuntimeNonStreaming{r: mainRuntime})
+	main.SetMaxTokens(taskRuntimeMaxTokens{r: mainRuntime})
+	main.SetNoaEnabled(managerNoaEnabled{m: s.m})
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	main.SetProxyProvider(s.m.ProxyAddr)
+	main.SetProxyProvider(managerProxyAddr{m: s.m})
 	main.SetWebSearch(s.webSearchFor("mainagent"))
-	main.SetSteerWork(s.engine.SteerWork) // steer_work: a human steers a running work in real time
+	main.SetSteerWork(engineWorkController{e: s.engine})
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main, pinnedWorkers: map[int64]*agent.Worker{},
@@ -671,15 +671,15 @@ func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, err
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	worker := agent.NewWorker(runtime, cfg.Model, s.m.dir, tx, runtime.CompactionWindow(), s.agentMaxTurns("worker"))
 	worker.SetFindingRecorder(s.evidenceStore())
-	worker.SetCompactionWindowResolver(runtime.CompactionWindow)
-	worker.SetNonStreaming(runtime.nonStreaming)
-	worker.SetMaxTokens(runtime.maxTokens)
-	worker.SetNoaEnabled(s.m.NoaCompactionEnabled)
+	worker.SetCompactionWindowResolver(taskRuntimeCompactionWindow{r: runtime})
+	worker.SetNonStreaming(taskRuntimeNonStreaming{r: runtime})
+	worker.SetMaxTokens(taskRuntimeMaxTokens{r: runtime})
+	worker.SetNoaEnabled(managerNoaEnabled{m: s.m})
 	worker.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	worker.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	worker.SetProxyProvider(s.m.ProxyAddr)
+	worker.SetProxyProvider(managerProxyAddr{m: s.m})
 	worker.SetWebSearch(s.webSearchFor("worker"))
-	worker.SetConstraintInject(s.constraintInjectWorker)
+	worker.SetConstraintInject(constraintInjectResolver{s: s, worker: true})
 	bundle.pinnedWorkers[id] = worker
 	return worker, nil
 }

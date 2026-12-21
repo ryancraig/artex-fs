@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -179,7 +179,16 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req mcpRPCRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if v, verr := s.schemaValidator(); verr == nil {
+		if err := v.Verify("#MCPRPCRequest", body, &req); err != nil {
+			if !json.Valid(body) {
+				writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
+				return
+			}
+			writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, err.Error())
+			return
+		}
+	} else if err := json.Unmarshal(body, &req); err != nil {
 		writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
 		return
 	}
@@ -207,7 +216,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		writeMCPResult(w, req.ID, map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "artex", "title": "ARTEX", "version": BuildVersion},
+			"serverInfo":      map[string]any{"name": "lantern", "title": "Lantern", "version": BuildVersion},
 			"instructions":    mcpInstructions,
 		})
 	case "ping":

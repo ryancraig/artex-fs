@@ -11,7 +11,7 @@ func TestTaskPinOrderingAndRename(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	suffix := time.Now().UnixNano()
 	first, err := d.CreateTask(fmt.Sprintf("task-pin-first-%d", suffix), "goal", nil, 0, 0)
@@ -20,12 +20,12 @@ func TestTaskPinOrderingAndRename(t *testing.T) {
 	}
 	second, err := d.CreateTask(fmt.Sprintf("task-pin-second-%d", suffix), "goal", nil, 0, 0)
 	if err != nil {
-		_ = d.DeleteTask(first.ID)
+		cleanupDeleteTask(d, first.ID)
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = d.DeleteTask(first.ID)
-		_ = d.DeleteTask(second.ID)
+		cleanupDeleteTask(d, first.ID)
+		cleanupDeleteTask(d, second.ID)
 	}()
 
 	pinned := true
@@ -73,7 +73,7 @@ func TestDeleteConversationsReturnsExistingIDs(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	first, err := d.CreateConversation("mainagent", "batch-delete-first", nil)
 	if err != nil {
@@ -81,12 +81,12 @@ func TestDeleteConversationsReturnsExistingIDs(t *testing.T) {
 	}
 	second, err := d.CreateConversation("mainagent", "batch-delete-second", nil)
 	if err != nil {
-		_ = d.DeleteConversation(first.ID)
+		cleanupDeleteConversation(d, first.ID)
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = d.DeleteConversation(first.ID)
-		_ = d.DeleteConversation(second.ID)
+		cleanupDeleteConversation(d, first.ID)
+		cleanupDeleteConversation(d, second.ID)
 	}()
 
 	missing := int64(1<<62 - 1)
@@ -108,20 +108,20 @@ func TestTaskPatchWorkerCountPersistsAndValidates(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTask("worker count patch", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = d.DeleteTask(task.ID) }()
+	defer func() { cleanupDeleteTask(d, task.ID) }()
 	for _, count := range []int{1, MaxTaskWorkerCount, 0, 4} {
-		updated, err := d.UpdateTask(task.ID, TaskPatch{WorkerCount: &count})
-		if err != nil || updated == nil || updated.WorkerCount != count {
-			t.Fatalf("patch worker_count=%d task=%+v err=%v", count, updated, err)
+		updated, updErr := d.UpdateTask(task.ID, TaskPatch{WorkerCount: &count})
+		if updErr != nil || updated == nil || updated.WorkerCount != count {
+			t.Fatalf("patch worker_count=%d task=%+v err=%v", count, updated, updErr)
 		}
-		persisted, err := d.GetTask(task.ID)
-		if err != nil || persisted == nil || persisted.WorkerCount != count {
-			t.Fatalf("read worker_count=%d task=%+v err=%v", count, persisted, err)
+		persisted, getErr := d.GetTask(task.ID)
+		if getErr != nil || persisted == nil || persisted.WorkerCount != count {
+			t.Fatalf("read worker_count=%d task=%+v err=%v", count, persisted, getErr)
 		}
 	}
 	name := "renamed without worker override"

@@ -59,7 +59,7 @@ func TestEvaluateAssetGate(t *testing.T) {
 	block := []AssetInterceptRule{rule("fuzzy_domain", ".gov.cn", true)}
 	allow := []AssetInterceptRule{rule("fuzzy_domain", "example.com", true)}
 
-	// 1. Matches a block rule → reject (the intercept reason takes precedence).
+	// 1. A block rule match rejects the asset with the block reason.
 	if d := EvaluateAssetGate(block, allow, []string{"www.gov.cn"}, nil, nil); d.Allowed {
 		t.Fatal("a block-rule match should be rejected")
 	}
@@ -89,7 +89,7 @@ func TestEvaluateAssetGate(t *testing.T) {
 		t.Fatal("should be allowed when the whole whitelist is disabled")
 	}
 
-	// 6. Block takes precedence over allow: the same target matches both block and allow → reject.
+	// 6. Block beats allow when a target matches both rules.
 	if d := EvaluateAssetGate(
 		[]AssetInterceptRule{rule("fuzzy_domain", ".gov.cn", true)},
 		[]AssetInterceptRule{rule("fuzzy_domain", ".gov.cn", true)},
@@ -100,7 +100,7 @@ func TestEvaluateAssetGate(t *testing.T) {
 }
 
 func TestAssetInterceptCandidates(t *testing.T) {
-	// A URL-only service asset: the host should be split out into the domain candidates and thus be matched by fuzzy_domain.
+	// Extract the host from a URL-only service into domain candidates so fuzzy_domain matches it.
 	a := &Asset{Type: "service", URL: "https://portal.beijing.gov.cn:8443/app"}
 	domains, _, urls := a.interceptCandidates()
 	if len(urls) != 1 || urls[0] != a.URL {
@@ -120,7 +120,7 @@ func TestAssetInterceptCandidates(t *testing.T) {
 		t.Fatalf("a URL-only government service asset should be matched by fuzzy_domain, rule=%+v", r)
 	}
 
-	// When the URL host is an IP it should go into the IP candidates and be matchable by CIDR.
+	// Place an IP URL host into IP candidates so CIDR rules match it.
 	b := &Asset{Type: "service", URL: "http://10.1.2.3/x"}
 	_, ips, _ := b.interceptCandidates()
 	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {

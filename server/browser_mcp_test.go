@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 func TestEnsureBrowserMCPArgs(t *testing.T) {
@@ -43,31 +43,33 @@ func TestEnsureBrowserMCPArgs(t *testing.T) {
 	}
 }
 
-func TestResolveStdioMCPCommand(t *testing.T) {
-	orig := lookPath
-	t.Cleanup(func() { lookPath = orig })
+type stubPathLookup struct {
+	bins map[string]string
+}
 
-	lookPath = func(file string) (string, error) {
-		if file == "playwright-mcp" {
-			return "/usr/local/bin/playwright-mcp", nil
-		}
-		return "", errors.New("not found")
+func (s stubPathLookup) LookPath(file string) (string, error) {
+	if path, ok := s.bins[file]; ok {
+		return path, nil
 	}
-	cmd, args := resolveStdioMCPCommand("npx", []string{"-y", "@playwright/mcp", "--browser", "chromium", "--headless"})
+	return "", errors.New("not found")
+}
+
+func TestResolveStdioMCPCommand(t *testing.T) {
+	found := stubPathLookup{bins: map[string]string{"playwright-mcp": "/usr/local/bin/playwright-mcp"}}
+	cmd, args := resolveStdioMCPCommandWith("npx", []string{"-y", "@playwright/mcp", "--browser", "chromium", "--headless"}, found)
 	if cmd != "/usr/local/bin/playwright-mcp" || !reflect.DeepEqual(args, []string{"--browser", "chromium", "--headless"}) {
 		t.Fatalf("container path: got (%q, %v)", cmd, args)
 	}
 
-	lookPath = func(string) (string, error) { return "", errors.New("not found") }
-	cmd, args = resolveStdioMCPCommand("npx", []string{"@playwright/mcp", "--browser", "chromium"})
-	// Without a local binary the configured command is left alone: no auto-confirm
-	// flag is injected, so an unpinned package is never fetched without a prompt.
+	missing := stubPathLookup{}
+	cmd, args = resolveStdioMCPCommandWith("npx", []string{"@playwright/mcp", "--browser", "chromium"}, missing)
+	// Without a local binary, the command stays unchanged so npx does not add -y.
 	if cmd != "npx" || !reflect.DeepEqual(args, []string{"@playwright/mcp", "--browser", "chromium"}) {
 		t.Fatalf("npx fallback: got (%q, %v)", cmd, args)
 	}
 
-	// Unrelated npx packages and non-npx commands pass through unchanged.
-	cmd, args = resolveStdioMCPCommand("npx", []string{"some-other-mcp", "--flag"})
+	// Unrelated npx packages pass through with no change.
+	cmd, args = resolveStdioMCPCommandWith("npx", []string{"some-other-mcp", "--flag"}, missing)
 	if cmd != "npx" || !reflect.DeepEqual(args, []string{"some-other-mcp", "--flag"}) {
 		t.Fatalf("other npx package modified: got (%q, %v)", cmd, args)
 	}

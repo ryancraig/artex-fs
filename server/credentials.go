@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/llmrec"
+	"github.com/ryancraig/lantern/traffic"
 	"github.com/Autumn-27/norma/transcript"
 )
 
@@ -34,7 +34,7 @@ func (s *Server) seedCredentialProcessor() {
 		if err != nil {
 			return
 		}
-		if err = s.m.pg.SeedPromptIfEmpty(a.ID, agent.CredentialProcessorPrompt); err != nil {
+		if err = s.m.pg.SeedPromptIfEmpty(a.ID, agent.CredentialProcessorPrompt()); err != nil {
 			return
 		}
 		_ = s.m.pg.SetAgentMaxTurns(db.CredentialAgentKey, 1)
@@ -134,7 +134,7 @@ func (s *Server) processCredentialJob(parent context.Context, item *db.Intellige
 				result.State = "error"
 				result.Error = "no model is available; select a model for the credential processor in the Agent settings, or activate a global model and retry"
 			} else {
-				prompt := agent.CredentialProcessorPrompt
+				prompt := agent.CredentialProcessorPrompt()
 				if a, err := s.m.pg.GetAgentByKey(db.CredentialAgentKey); err == nil && a != nil {
 					if p, err := s.m.pg.CurrentPrompt(a.ID); err == nil && strings.TrimSpace(p) != "" {
 						prompt = p
@@ -327,37 +327,10 @@ func (s *Server) matchCredentialTraffic(ctx context.Context, item *db.Intelligen
 		seen[id] = true
 		inspected++
 		// Reads only captured data. No network requests or authentication attempts.
-		_ = s.m.traffic.ReadEvidence(ctx, []string{id}, func(e traffic.EvidenceExchange) error {
-			if !matchesCredentialHost(e.URL, hosts) {
-				return nil
-			}
-			req, err := io.ReadAll(io.LimitReader(e.Request, 128<<10))
-			if err != nil {
-				return err
-			}
-			resp, err := io.ReadAll(io.LimitReader(e.Response, 128<<10))
-			if err != nil {
-				return err
-			}
-			head := func(s string) string {
-				if len(s) > 8192 {
-					return s[:8192]
-				}
-				return s
-			}
-			for _, side := range []struct{ name, raw string }{{"request", head(e.ReqHead) + "\n" + string(req)}, {"response", head(e.RespHead) + "\n" + string(resp)}} {
-				matches := []int{}
-				for i, a := range accounts {
-					if credentialMatches(side.raw, a) {
-						matches = append(matches, i)
-					}
-				}
-				if len(matches) > 0 {
-					bound = append(bound, db.CredentialTraffic{ID: e.ID, URL: e.URL, Method: e.Method, Status: e.Status, Side: side.name, Excerpt: credentialExcerpt(side.raw, accounts), Accounts: matches})
-					break
-				}
-			}
-			return nil
+		_ = s.m.traffic.ReadEvidence(ctx, []string{id}, &credentialEvidenceConsumer{
+			hosts:    hosts,
+			accounts: accounts,
+			bound:    &bound,
 		})
 	}
 	for _, id := range credentialTrafficIDs.FindAllString(item.Evidence, 8) {
@@ -481,4 +454,43 @@ func (s *Server) credentialTrafficDetail(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"reference": ref, "req": req, "resp": resp, "unavailable": false})
+}
+
+type credentialEvidenceConsumer struct {
+	hosts    map[string]bool
+	accounts []db.CredentialAccount
+	bound    *[]db.CredentialTraffic
+}
+
+func (c *credentialEvidenceConsumer) Consume(e traffic.EvidenceExchange) error {
+	if !matchesCredentialHost(e.URL, c.hosts) {
+		return nil
+	}
+	req, err := io.ReadAll(io.LimitReader(e.Request, 128<<10))
+	if err != nil {
+		return err
+	}
+	resp, err := io.ReadAll(io.LimitReader(e.Response, 128<<10))
+	if err != nil {
+		return err
+	}
+	head := func(s string) string {
+		if len(s) > 8192 {
+			return s[:8192]
+		}
+		return s
+	}
+	for _, side := range []struct{ name, raw string }{{"request", head(e.ReqHead) + "\n" + string(req)}, {"response", head(e.RespHead) + "\n" + string(resp)}} {
+		matches := []int{}
+		for i, a := range c.accounts {
+			if credentialMatches(side.raw, a) {
+				matches = append(matches, i)
+			}
+		}
+		if len(matches) > 0 {
+			*c.bound = append(*c.bound, db.CredentialTraffic{ID: e.ID, URL: e.URL, Method: e.Method, Status: e.Status, Side: side.name, Excerpt: credentialExcerpt(side.raw, c.accounts), Accounts: matches})
+			break
+		}
+	}
+	return nil
 }

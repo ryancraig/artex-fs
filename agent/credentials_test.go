@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/ryancraig/lantern/db"
 )
 
 type credentialFixtureProvider struct {
@@ -31,7 +31,7 @@ func TestCredentialStructuredParsingAndExactValues(t *testing.T) {
 	if !ok || len(got) != 3 || got[0].Password != "p@ss:<>Word!" {
 		t.Fatalf("parse: %+v %v", got, ok)
 	}
-	// There must be no cross-pairing between nested independent objects.
+	// Independent nested objects must not mix fields across accounts.
 	if _, ok = ParseCredentialJSON(`{"a":{"username":"a"},"b":{"password":"password"}}`); !ok {
 		t.Fatal("explicit password-only credential must be preserved")
 	}

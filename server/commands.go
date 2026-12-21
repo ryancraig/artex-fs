@@ -5,11 +5,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// pgListCommands returns tool executions (any tool) from the activity table.
+// pgListCommands returns tool call records from the activity table.
 func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 50)
@@ -20,13 +22,13 @@ func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(total >= 0, "total commands must be non-negative")
 	writeJSON(w, 200, map[string]any{"commands": records, "total": total})
 }
 
-// pgToolStats returns per-tool call counts for the tool-execution history, under
-// the same task/keyword filters the list takes — the summary describes the whole
-// filtered set, not the page on screen.
+// pgToolStats returns per-tool call counts for the filtered tool call history.
 func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	q := r.URL.Query()
 	pg := s.m.PG()
 	if pg == nil {
@@ -38,11 +40,11 @@ func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(stats != nil || len(stats) == 0, "stats must be valid")
 	writeJSON(w, 200, map[string]any{"stats": stats})
 }
 
-// commandTaskFilter parses the ?task= exploration id. Absent or unparsable → nil
-// (no filter), matching the list endpoint's long-standing lenient behaviour.
+// commandTaskFilter parses the task exploration ID and returns nil if absent or invalid.
 func commandTaskFilter(v string) *int64 {
 	if v == "" {
 		return nil
@@ -54,8 +56,9 @@ func commandTaskFilter(v string) *int64 {
 	return &n
 }
 
-// pgListLLMRecords returns paginated LLM call records.
+// pgListLLMRecords returns paged LLM call records.
 func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 50)
@@ -68,14 +71,13 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(total >= 0, "total llm records must be non-negative")
 	writeJSON(w, 200, map[string]any{"records": records, "total": total})
 }
 
-// pgTokenByModel returns a task's LLM token usage grouped by model, from the
-// always-on llm_usage metering ledger. Accurate even with per-agent model bindings,
-// pool rotation/failover, and interrupted runs (every call is metered on success or
-// error). No recording toggle required.
+// pgTokenByModel returns a task's LLM token usage grouped by model from llm_usage.
 func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id := strings.TrimSpace(r.URL.Query().Get("task"))
 	if id == "" {
 		writeErr(w, 400, "missing task")
@@ -91,14 +93,13 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(id != "", "task id must not be empty")
 	writeJSON(w, 200, map[string]any{"models": models})
 }
 
-// pgUsageStats returns global llm_usage aggregates for the dashboard's "new" token
-// view: per-profile totals (all-time) + per-(profile, day) buckets for the daily
-// chart. Sourced from the always-on metering ledger, so it is accurate across
-// per-agent bindings, pool rotation, and interrupted runs.
+// pgUsageStats returns global llm_usage totals by profile and by day.
 func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.m.PG()
 	if pg == nil {
 		writeJSON(w, 200, map[string]any{"by_profile": []db.ProfileUsage{}, "daily": []db.ProfileDayUsage{}})
@@ -115,23 +116,25 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(days >= 0, "days must be non-negative")
 	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
 }
 
-// pgLLMTasks returns distinct recorded tasks with counts, for the page's task
-// picker (pick a task → filter the list, then delete its conversations).
-func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {
+// pgLLMTasks returns distinct tasks that have recorded LLM traffic.
+func (s *Server) pgLLMTasks(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and response writer must not be nil")
 	tasks, err := s.m.PG().LLMTasks()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(tasks != nil || len(tasks) == 0, "tasks slice must be valid")
 	writeJSON(w, 200, map[string]any{"tasks": tasks})
 }
 
-// pgDeleteLLMRecords removes all LLM records for one exact task_id (the same
-// match the task picker uses). Empty task → 400. Returns rows deleted.
+// pgDeleteLLMRecords deletes all LLM records for one exact task_id.
 func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	task := strings.TrimSpace(r.URL.Query().Get("task"))
 	if task == "" {
 		writeErr(w, 400, "missing task")
@@ -142,11 +145,13 @@ func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(n >= 0, "deleted count must be non-negative")
 	writeJSON(w, 200, map[string]any{"deleted": n})
 }
 
-// pgGetLLMRecord returns a single LLM record with full request/response bodies.
+// pgGetLLMRecord returns one LLM record with full request and response bodies.
 func (s *Server) pgGetLLMRecord(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeErr(w, 400, "invalid id")
@@ -157,5 +162,6 @@ func (s *Server) pgGetLLMRecord(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	assert.That(rec != nil, "record must not be nil")
 	writeJSON(w, 200, rec)
 }

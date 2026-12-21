@@ -2,27 +2,25 @@ package agent
 
 import (
 	"context"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/guard"
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/ryancraig/lantern/internal/toolguard"
 )
 
-// ChatAgent is the generic, task-independent conversational runner behind the chat
-// page. It generalizes MainAgent.Chat: any agent (built-in OR a custom one, by
-// key) can be chatted with, multi-turn history resumed from the transcript. It is
-// a PURE ASSISTANT — base tools are the SDK DefaultTools (Bash/Read/Write/Edit/
-// LS/Glob/Grep) plus whatever skills/MCP the key is made visible; NO pentest
-// graph/task context is injected (that stays exclusive to MainAgent).
+// ChatAgent runs task-independent conversations for any built-in or custom agent key.
 type ChatAgent struct {
 	prov           llm.Provider
 	model          string
@@ -30,166 +28,206 @@ type ChatAgent struct {
 	tx             *transcript.Store
 	window         int
 	proxyAddr      string
-	proxyAddrFn    func() string
+	proxyAddrFn    StringResolver
 	proxyCACert    string
 	webSearch      WebSearchOpts
-	guard          *guard.Guard // optional; nil disables intercept hooks for chat
-	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	guard          *guard.Guard
+	nonStreamingFn BoolResolver
+	noaEnabledFn   BoolResolver
+	maxTokensFn    IntResolver
 }
 
+// NewChatAgent builds a ChatAgent backed by prov and workDir.
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
-	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
+	c := &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
+	assert.That(c != nil, "chat agent must not be nil")
+	assert.That(c.window == window, "chat agent window mismatch")
+	return c
 }
 
-// SetNonStreaming wires a resolver deciding whether chat runs use the
-// non-streaming model path (true = non-streaming). nil/unset = streaming.
-func (c *ChatAgent) SetNonStreaming(fn func() bool) { c.nonStreamingFn = fn }
+// SetNonStreaming configures the non-streaming toggle for chat runs.
+func (c *ChatAgent) SetNonStreaming(r BoolResolver) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.nonStreamingFn = r
+	assert.That(c.nonStreamingFn == r, "chat non-streaming resolver mismatch")
+}
 
-func (c *ChatAgent) nonStreaming() bool { return c.nonStreamingFn != nil && c.nonStreamingFn() }
+func (c *ChatAgent) nonStreaming() bool {
+	assert.That(c != nil, "chat agent must not be nil")
+	return c.nonStreamingFn != nil && c.nonStreamingFn.Enabled()
+}
 
-// SetNoaEnabled wires a resolver deciding whether chat runs use the experimental
-// noa context-compression mechanism. nil/unset = off (built-in compaction). Read
-// per run so the settings toggle takes effect without rebuilding the agent.
-func (c *ChatAgent) SetNoaEnabled(fn func() bool) { c.noaEnabledFn = fn }
+// SetNoaEnabled configures the noa context compact toggle for chat runs.
+func (c *ChatAgent) SetNoaEnabled(r BoolResolver) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.noaEnabledFn = r
+	assert.That(c.noaEnabledFn == r, "chat noa resolver mismatch")
+}
 
-// SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
-// send no cap and let the endpoint decide. Read per run, like nonStreaming.
-func (c *ChatAgent) SetMaxTokens(fn func() int) { c.maxTokensFn = fn }
+// SetMaxTokens configures the per-reply output token cap resolver.
+func (c *ChatAgent) SetMaxTokens(r IntResolver) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.maxTokensFn = r
+	assert.That(c.maxTokensFn == r, "chat max tokens resolver mismatch")
+}
 
 func (c *ChatAgent) maxTokens() int {
+	assert.That(c != nil, "chat agent must not be nil")
 	if c.maxTokensFn == nil {
 		return 0
 	}
-	return c.maxTokensFn()
+	return c.maxTokensFn.Value()
 }
 
-// SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
-// CA cert it trusts (empty addr = direct). Kept for parity with the other agents.
-func (c *ChatAgent) SetProxy(addr, caCert string)      { c.proxyAddr, c.proxyCACert = addr, caCert }
-func (c *ChatAgent) SetProxyProvider(fn func() string) { c.proxyAddrFn = fn }
+// SetProxy sets the traffic proxy address and CA certificate path.
+func (c *ChatAgent) SetProxy(addr, caCert string) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.proxyAddr, c.proxyCACert = addr, caCert
+	assert.That(c.proxyAddr == addr && c.proxyCACert == caCert, "chat proxy config mismatch")
+}
 
-// SetWebSearch selects the web_search backend for the chat agent (off by default).
-func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
+// SetProxyProvider sets a dynamic resolver for the proxy address.
+func (c *ChatAgent) SetProxyProvider(r StringResolver) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.proxyAddrFn = r
+	assert.That(c.proxyAddrFn == r, "chat proxy resolver mismatch")
+}
 
-// SetGuard attaches a guard (with user-configured intercept rules) to this chat
-// agent. Must be called before Chat; safe to call multiple times.
-func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
+// SetWebSearch sets web search backend options for chat runs.
+func (c *ChatAgent) SetWebSearch(o WebSearchOpts) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.webSearch = o
+	assert.That(c.webSearch == o, "chat web search config mismatch")
+}
 
-// chatWorkDirSpec returns a working-directory notice appended to every chat
-// agent's system prompt. Mirrors artifactSpec but without pentest-specific
-// wording ("payload", "captured response bodies") that would be odd in a general assistant.
+// SetGuard attaches a command guard for chat tool hooks.
+func (c *ChatAgent) SetGuard(g *guard.Guard) {
+	assert.That(c != nil, "chat agent must not be nil")
+	c.guard = g
+	assert.That(c.guard == g, "chat guard mismatch")
+}
+
 func chatWorkDirSpec(workDir string) string {
-	return "\n\n**File output rules**: when you need to write files, always write them to the working directory " + workDir + " (this is the default CWD; relative paths land here, and you may also use this absolute path) — do not write to /tmp or any other absolute path."
+	assert.That(workDir != "", "chat working directory must not be empty")
+	out := "\n\n**File output rules**: when you need to write files, always write them to the working directory " + workDir + " (this is the default CWD; relative paths land here, and you may also use this absolute path) — do not write to /tmp or any other absolute path."
+	assert.That(strings.Contains(out, workDir), "chat work dir spec must reference workDir")
+	return out
 }
 
-// chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
-// no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
-func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+func chatSystem(ctx context.Context, agentKey, dataDir, workDir string) string {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(workDir != "", "chat work dir must not be empty")
+	out := renderSystem(ctx, agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+	assert.That(out != "", "rendered chat system prompt must not be empty")
+	return out
 }
 
-// chatVars carries the runtime variables a custom agent's prompt may reference.
-// DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
-// universal ones; any other {{.X}} fails to render and falls back to
-// DefaultAssistantPrompt.
 type chatVars struct{ DataDir, Now string }
 
-// Chat runs ONE turn of a conversation with the agent identified by agentKey,
-// resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
-// budget (0 = unlimited). maxDuration is the wall-clock run budget per turn
-// (0 = unlimited); the timer resets each time Chat is called, so a new user
-// message always starts a fresh countdown. webSearch gates network search for
-// THIS agent (the global backend/key still come from the chat agent's config,
-// but each agent decides on/off). emit receives each execution step (thinking /
-// tool_use / tool_result / text / result), tagged with the agent key as the
-// worker lane.
-func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
-	// gate the global web-search opts by this agent's own flag.
+type workerTaggedEmitter struct {
+	worker string
+	inner  ActivityEmitter
+}
+
+func (e workerTaggedEmitter) Emit(r db.Activity) {
+	if e.inner == nil {
+		return
+	}
+	r.Worker = e.worker
+	assert.That(r.Worker == e.worker, "tagged activity worker mismatch")
+	e.inner.Emit(r)
+}
+
+// Chat executes one turn for agentKey and resumes prior history from sessionID.
+func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit ActivityEmitter) (string, error) {
+	assert.That(c != nil, "chat agent must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
+	if err := os.MkdirAll(sessionWorkDir, 0o750); err != nil {
+		log.Printf("[chat] create session dir %s: %v", sessionWorkDir, err)
+	}
+	tmpDir := ensureTmpDir(sessionWorkDir)
+	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
+	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, WorkDir: sessionWorkDir, TmpDir: tmpDir})
+	base := wrapLocalFileTools(guardedDefaultTools(), sessionWorkDir, "")
+	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
+	defer cleanup.Cleanup()
+
+	opts := c.buildChatOptions(ctx, agentKey, sessionID, sessionWorkDir, tmpDir, maxTurns, maxDuration, webSearch, tools, def)
+	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID)
+	ctx = attachSideCapture(ctx, &opts)
+	s := newAgentSession(opts)
+	defer func() {
+		if closeErr := s.Close(); closeErr != nil {
+			log.Printf("[chat] close session %s: %v", sessionID, closeErr)
+		}
+	}()
+	if c.tx != nil {
+		if resumeErr := s.Resume(sessionID); resumeErr != nil {
+			log.Printf("[chat] resume session %s: %v", sessionID, resumeErr)
+		}
+	}
+	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	var tagged ActivityEmitter
+	if emit != nil {
+		tagged = workerTaggedEmitter{worker: agentKey, inner: emit}
+	}
+	text, _, err := captureRunSession(ctx, s, message, tagged)
+	return text, err
+}
+
+func (c *ChatAgent) buildChatOptions(ctx context.Context, agentKey, sessionID, sessionWorkDir, tmpDir string, maxTurns int, maxDuration time.Duration, webSearch bool, tools []actool.CoreTool, def DeferredInfo) agentcore.Options {
+	assert.That(c != nil, "chat agent must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
 	ws := c.webSearch
 	if !webSearch {
 		ws.Enabled = false
 	}
-
-	// Per-session working directory: <workDir>/sessions/<sessionID>/
-	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
-	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
-	_ = os.MkdirAll(sessionWorkDir, 0o755)
-	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
-
-	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
-	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
-	// have no tools-table rows, so they always pass through.
-	tmpDir := ensureTmpDir(sessionWorkDir)
-	base := wrapLocalFileTools(guardedDefaultTools(), sessionWorkDir, "")
-	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, WorkDir: sessionWorkDir, TmpDir: tmpDir})
-	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
-	defer cleanup()
-
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
-	proxyAddr := c.proxyAddr
-	if c.proxyAddrFn != nil {
-		proxyAddr = c.proxyAddrFn()
-	}
+	system, boundary := deferredSystem(chatSystem(ctx, agentKey, c.workDir, sessionWorkDir), def)
+	proxyAddr := c.resolveProxyAddr()
 	opts := agentcore.Options{
-		Provider:        c.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           append(tools, deepSeekTools(ws)...),
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // goes through the recording proxy so it is logged; loads the proxy CA to verify MITM-re-signed HTTPS certs
-		WebFetchProxy:   proxyAddr,
-		WebFetchCACert:  c.proxyCACert,
-		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
-		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
+		Provider:           c.prov,
+		SystemPrompt:       system,
+		DynamicBoundary:    boundary,
+		Tools:              append(tools, deepSeekTools(ws)...),
+		DeferredTools:      def.Deferred,
+		UnlockSet:          def.Unlock,
+		PermissionMode:     permission.ModeBypass,
+		EnableWebFetch:     true,
+		WebFetchProxy:      proxyAddr,
+		WebFetchCACert:     c.proxyCACert,
 		EnableWebSearch:    ws.Enabled && ws.Backend != "deepseek",
 		WebSearchBackend:   ws.Backend,
 		BraveSearchAPIKey:  ws.BraveKey,
 		TavilySearchAPIKey: ws.TavilyKey,
 		WebSearchProxy:     ws.Proxy,
-		BashEnv:            append(proxyEnv(proxyAddr, c.proxyCACert), toolguard.TempEnvForDir(tmpDir)...), // Bash subcommands use the proxy, trust its CA, and stay in this session's .tmp dir
+		BashEnv:            append(proxyEnv(proxyAddr, c.proxyCACert), toolguard.TempEnvForDir(tmpDir)...),
 		WorkingDir:         sessionWorkDir,
 		MaxTurns:           maxTurns,
 		MaxDuration:        maxDuration,
 		Compaction:         compactionConfig(c.window),
 		Todos:              actool.NewTodoStore(),
-		// large tool output spills to cmd-output/ under the session dir.
-		// The truncation limit uses the SDK default (tool.Capture's 30000 characters).
-		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
-		// Hitting the budget (turns) → the SDK runs wrap-up: output a one-sentence summary. The prompt and the wrap-up turn count are editable in the admin UI per agent key
-		// (each custom agent has its own; empty/0 uses the generic default: 10 turns).
-		Settlement:   wrapupSettlement(agentKey, nil),
-		NonStreaming: c.nonStreaming(), // uses Provider.Complete when the profile selects non-streaming
-		MaxTokens:    c.maxTokens(),    // 0 = send no cap; the server-side default decides
+		ToolOutputDir:      filepath.Join(sessionWorkDir, "cmd-output"),
+		Settlement:         wrapupSettlement(ctx, agentKey, nil),
+		NonStreaming:       c.nonStreaming(),
+		MaxTokens:          c.maxTokens(),
 	}
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()
 	}
-	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
+	if c.tx != nil {
 		opts.Transcript = c.tx
 		opts.SessionID = sessionID
 	}
-	// Experimental: when enabled, noa takes over context compression (archives are kept persistently under <workDir>/noa/<SessionID>).
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
-	ctx = attachSideCapture(ctx, &opts)
-	s := newAgentSession(opts)
-	defer s.Close()
-	// reload prior conversation so the agent has context across turns (each Chat is
-	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
-	if c.tx != nil {
-		_ = s.Resume(sessionID)
+	assert.That(len(opts.SystemPrompt) > 0, "chat system prompt must not be empty")
+	assert.That(opts.WorkingDir == sessionWorkDir, "chat working dir mismatch")
+	return opts
+}
+
+func (c *ChatAgent) resolveProxyAddr() string {
+	assert.That(c != nil, "chat agent must not be nil")
+	if c.proxyAddrFn != nil {
+		return c.proxyAddrFn.Value()
 	}
-	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
-	// revealed tools stay callable across the fresh session.
-	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
-		if emit != nil {
-			r.Worker = agentKey
-			emit(r)
-		}
-	})
-	return text, err
+	return c.proxyAddr
 }

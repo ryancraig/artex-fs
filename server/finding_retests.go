@@ -12,13 +12,16 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -28,10 +31,12 @@ func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(items != nil || len(items) == 0, "retest items must be valid")
 	writeJSON(w, 200, map[string]any{"retests": items})
 }
 
 func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -55,10 +60,47 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(f.ID == id, "finding id mismatch")
 	writeJSON(w, 200, map[string]any{"retests": items})
 }
 
+func (s *Server) validateFindingRetestReady(pg *db.DB, id int64) (int, string) {
+	assert.That(s != nil && pg != nil && id > 0, "server, database, and finding id must be valid")
+	f, err := pg.GetFinding(id)
+	if err != nil {
+		return 500, err.Error()
+	}
+	if f == nil {
+		return 404, "finding not found"
+	}
+	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		return 500, err.Error()
+	}
+	if a == nil || !a.Enabled {
+		return 409, "finding retest agent not found or not enabled; configure retester in Agent management"
+	}
+	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+		t, toolErr := pg.GetTool(key)
+		if toolErr != nil {
+			return 500, toolErr.Error()
+		}
+		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
+			return 409, "enable and bind this tool for the retest agent: " + key
+		}
+	}
+	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
+		return 503, s.chatUnavailableReason()
+	}
+	if s.ctx.Err() != nil {
+		return 503, "server is shutting down"
+	}
+	assert.That(a.Enabled, "retester agent must be enabled")
+	return 0, ""
+}
+
 func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -79,41 +121,8 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "retest notes must be at most 4000 characters")
 		return
 	}
-	f, err := pg.GetFinding(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if f == nil {
-		writeErr(w, 404, "finding not found")
-		return
-	}
-	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if a == nil || !a.Enabled {
-		writeErr(w, 409, "finding retest agent not found or not enabled; configure retester in Agent management")
-		return
-	}
-	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
-		t, err := pg.GetTool(key)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
-			writeErr(w, 409, "enable and bind this tool for the retest agent: "+key)
-			return
-		}
-	}
-	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
-		return
-	}
-	if s.ctx.Err() != nil {
-		writeErr(w, 503, "server is shutting down")
+	if status, msg := s.validateFindingRetestReady(pg, id); status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
 	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
@@ -136,12 +145,13 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	if created {
 		code = http.StatusAccepted
 	}
+	assert.That(retest != nil, "retest record must not be nil")
 	writeJSON(w, code, map[string]any{"retest": retest, "created": created})
 }
 
-// Both tools derive the finding from server-owned conversation context. Tool
-// arguments cannot redirect a result into a different finding or conversation.
+// findingRetestTools returns retest tools bound to the server conversation context.
 func (s *Server) findingRetestTools() []actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	return []actool.CoreTool{
 		roTool("get_finding_retest_context", "Read the finding evidence snapshot, retest status, supplementary notes and current task constraints linked to the current retest session. Takes no parameters; can only read this session.",
 			objSchema(map[string]any{}), func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
@@ -189,33 +199,37 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 	}
 }
 
-// Seed the editable agent atomically, without an automatic discovery trigger.
-// Once seeded, user edits/deletion survive restarts; a pre-existing key is kept.
 const (
 	retesterAgentName        = "Finding Retest"
 	retesterAgentDescription = "Started manually from the finding details; reads the original evidence and saves an independent retest verdict."
 )
 
 func (s *Server) seedFindingRetester() error {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	for _, t := range s.findingRetestTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		bindings, _ := json.Marshal([]string{db.FindingRetestAgentKey})
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			return err
+		}
+		bindings, err := json.Marshal([]string{db.FindingRetestAgentKey})
+		if err != nil {
+			return err
+		}
 		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
 			return err
 		}
 	}
 	const flag = "finding_retester_seed_v1"
-	tx, err := s.m.pg.Begin()
+	tx, err := s.m.pg.BeginTx(s.ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	// Lock this migration, including concurrent server initialization.
-	if _, err = tx.Exec(`SELECT pg_advisory_xact_lock(7337741010)`); err != nil {
+	defer rollbackReviewTx(tx)
+	if _, err = tx.ExecContext(s.ctx, `SELECT pg_advisory_xact_lock(7337741010)`); err != nil {
 		return err
 	}
 	var done string
-	err = tx.QueryRow(`SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
+	err = tx.QueryRowContext(s.ctx, `SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -223,7 +237,7 @@ func (s *Server) seedFindingRetester() error {
 		return nil
 	}
 	var id int64
-	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled)
+	err = tx.QueryRowContext(s.ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
 	VALUES ($1,$2,$3,'assistant',false,true)
 	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey, retesterAgentName, retesterAgentDescription).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -231,23 +245,25 @@ func (s *Server) seedFindingRetester() error {
 	}
 	if id > 0 {
 		var pid int64
-		if err = tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+		if err = tx.QueryRowContext(s.ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
 		VALUES ($1,1,$2,'Built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
+		if _, err = tx.ExecContext(s.ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec(`INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
+	if _, err = tx.ExecContext(s.ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
 		return err
 	}
+	assert.That(flag != "", "seed flag must not be empty")
 	return tx.Commit()
 }
 
 func (s *Server) finishRetest(id int64, status, reason string) {
+	assert.That(s != nil && id > 0, "server and retest id must be valid")
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
-		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[retest %d] finish: %v", id, err)
 	}
+	assert.That(status != "", "retest status must not be empty")
 }

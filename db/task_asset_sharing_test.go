@@ -8,28 +8,28 @@ import (
 
 func TestTaskAssetSharingOffAllowsManualAssociations(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTask("manual assets while sharing off", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 	if task.ShareGlobalAssets {
 		t.Fatal("task must default to sharing off")
 	}
 	var ids []int64
-	defer func() { _, _ = assets.DeleteByIDs(ids) }()
+	defer func() { cleanupDeleteAssets(assets, ids...) }()
 	for _, name := range []string{"selected", "unrelated"} {
-		id, err := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("manual-sharing-%d-%s.invalid", task.ID, name)})
-		if err != nil {
-			t.Fatal(err)
+		id, upErr := assets.UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("manual-sharing-%d-%s.invalid", task.ID, name)})
+		if upErr != nil {
+			t.Fatal(upErr)
 		}
 		ids = append(ids, id)
 	}
-	if got, err := assets.GetByIDsInScope(task.ID, ids); err != nil || len(got) != 0 {
-		t.Fatalf("unassociated global assets must be invisible: got=%v err=%v", got, err)
+	if got, scopeErr := assets.GetByIDsInScope(task.ID, ids); scopeErr != nil || len(got) != 0 {
+		t.Fatalf("unassociated global assets must be invisible: got=%v err=%v", got, scopeErr)
 	}
-	if _, err := assets.AttachAssetsToTask(task.ID, ids[:1], "test asset explicitly selected by the user"); err != nil {
+	if _, err = assets.AttachAssetsToTask(task.ID, ids[:1], "test asset explicitly selected by the user"); err != nil {
 		t.Fatal(err)
 	}
 	got, err := assets.GetByIDsInScope(task.ID, ids)
@@ -45,31 +45,31 @@ func TestTaskAssetSharingOffAllowsManualAssociations(t *testing.T) {
 
 func TestTaskAssetSharingLegacyArchiveDefault(t *testing.T) {
 	d, _, _ := testSetup(t)
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTaskWithOptions("legacy sharing archive", "goal", TaskCreateOptions{ShareGlobalAssets: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 	var raw []byte
-	if err := d.QueryRow(`SELECT row_to_json(t) FROM tasks t WHERE id=$1`, task.ID).Scan(&raw); err != nil {
+	if err = d.queryRowBG(`SELECT row_to_json(t) FROM tasks t WHERE id=$1`, task.ID).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var row map[string]any
-	if err := json.Unmarshal(raw, &row); err != nil {
+	if err = json.Unmarshal(raw, &row); err != nil {
 		t.Fatal(err)
 	}
 	delete(row, "share_global_assets")
-	tx, err := d.Begin()
+	tx, err := d.beginBG()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	if err := restoreTaskStub(tx, row, task.ID, 0); err != nil {
 		t.Fatal(err)
 	}
 	var enabled bool
-	if err := tx.QueryRow(`SELECT share_global_assets FROM tasks WHERE id=$1`, task.ID).Scan(&enabled); err != nil {
+	if err := txQueryRowBG(tx, `SELECT share_global_assets FROM tasks WHERE id=$1`, task.ID).Scan(&enabled); err != nil {
 		t.Fatal(err)
 	}
 	if enabled {
@@ -79,22 +79,22 @@ func TestTaskAssetSharingLegacyArchiveDefault(t *testing.T) {
 
 func TestIsolatedTaskAgentCannotAttachForeignCompanyScope(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTask("isolated company scope", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 	otherID, _, err := companies.UpsertCompany(fmt.Sprintf("isolated-foreign-%d", task.ID), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer companies.DeleteCompany(otherID)
+	defer cleanupDeleteCompany(companies, otherID)
 
 	if _, err := assets.AddAgentScope(task.ID, "company", fmt.Sprint(otherID), "agent guess", "agent"); err == nil {
 		t.Fatal("agent must not attach an unlinked company while share_global_assets is off")
 	}
-	// Operator manual attachment still works, and once linked an agent re-add is accepted.
+	// Manual attach still works, and once linked an agent re-add succeeds.
 	if _, err := assets.AddAgentScope(task.ID, "company", fmt.Sprint(otherID), "operator link", "manual"); err != nil {
 		t.Fatalf("manual company link failed: %v", err)
 	}

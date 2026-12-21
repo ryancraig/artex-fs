@@ -10,8 +10,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
+
+type testReviewerFunc func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
+
+func (f testReviewerFunc) Review(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error) {
+	return f(ctx, profileID, prompt, input)
+}
 
 func retryTestInterceptor(t *testing.T, settings map[string]string) *Interceptor {
 	t.Helper()
@@ -19,12 +25,16 @@ func retryTestInterceptor(t *testing.T, settings map[string]string) *Interceptor
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
-	if _, err := d.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)`); err != nil {
+	t.Cleanup(func() {
+		if closeErr := d.Close(); closeErr != nil {
+			t.Errorf("close test sqlite db: %v", closeErr)
+		}
+	})
+	if _, err := d.ExecContext(t.Context(), `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	for key, value := range settings {
-		if _, err := d.Exec(`INSERT INTO settings(key,value) VALUES (?,?)`, key, value); err != nil {
+		if _, err := d.ExecContext(t.Context(), `INSERT INTO settings(key,value) VALUES (?,?)`, key, value); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -92,58 +102,63 @@ func TestJudgeRetriesBeforeApplyingFailurePolicy(t *testing.T) {
 		{"exhaust_deny", "deny", "allow", 9, 3, "deny", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			settings := map[string]string{
-				settingJudgeEnabled: "true", settingJudgeRetryCount: "2", settingJudgeRetryIntervalMS: "0",
-			}
-			if tc.failAction != "" {
-				settings[settingJudgeFailAction] = tc.failAction
-			}
-			i := retryTestInterceptor(t, settings)
-			calls := 0
-			var first ReviewInput
-			i.SetReviewer(func(ctx context.Context, id int64, prompt string, input ReviewInput) (Decision, error) {
-				calls++
-				if ctx.Err() != nil || prompt == "" {
-					t.Fatal("invalid request context")
-				}
-				if calls == 1 {
-					first = input
-				} else if !reflect.DeepEqual(input, first) {
-					t.Fatal("review input changed on retry")
-				}
-				out := Decision{Action: tc.verdict, ProfileID: 42, Message: "review result"}
-				if calls <= tc.failures {
-					return out, errors.New("temporary model failure")
-				}
-				return out, nil
-			})
-			got, ok := i.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"echo ok"}`))
-			if !ok || calls != tc.wantCalls || got.Action != tc.wantAction || got.ModelFallback != tc.wantFallback || got.ProfileID != 42 {
-				t.Fatalf("calls=%d decision=%+v ok=%v", calls, got, ok)
-			}
-			if got.RuleID != 0 || len(got.ModelInput) == 0 || got.ModelInputDigest == "" || got.ConfigDigest == "" {
-				t.Fatalf("missing audit data: %+v", got)
-			}
-			if got.Action == "ask" && (!got.TimeoutEnabled || got.TimeoutSeconds != 300 || got.TimeoutAction != "deny") {
-				t.Fatal("human approval timeout lost")
-			}
-			if tc.wantFallback && !strings.Contains(got.Message, "temporary model failure") {
-				t.Fatal("last failure lost")
-			}
+			runJudgeRetryPolicyCase(t, tc.failAction, tc.verdict, tc.failures, tc.wantCalls, tc.wantAction, tc.wantFallback)
 		})
+	}
+}
+
+func runJudgeRetryPolicyCase(t *testing.T, failAction, verdict string, failures, wantCalls int, wantAction string, wantFallback bool) {
+	t.Helper()
+	settings := map[string]string{
+		settingJudgeEnabled: "true", settingJudgeRetryCount: "2", settingJudgeRetryIntervalMS: "0",
+	}
+	if failAction != "" {
+		settings[settingJudgeFailAction] = failAction
+	}
+	i := retryTestInterceptor(t, settings)
+	calls := 0
+	var first ReviewInput
+	i.SetReviewer(testReviewerFunc(func(ctx context.Context, _ int64, prompt string, input ReviewInput) (Decision, error) {
+		calls++
+		if ctx.Err() != nil || prompt == "" {
+			t.Fatal("invalid request context")
+		}
+		if calls == 1 {
+			first = input
+		} else if !reflect.DeepEqual(input, first) {
+			t.Fatal("review input changed on retry")
+		}
+		out := Decision{Action: verdict, ProfileID: 42, Message: "review result"}
+		if calls <= failures {
+			return out, errors.New("temporary model failure")
+		}
+		return out, nil
+	}))
+	got, ok := i.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"echo ok"}`))
+	if !ok || calls != wantCalls || got.Action != wantAction || got.ModelFallback != wantFallback || got.ProfileID != 42 {
+		t.Fatalf("calls=%d decision=%+v ok=%v", calls, got, ok)
+	}
+	if got.RuleID != 0 || len(got.ModelInput) == 0 || got.ModelInputDigest == "" || got.ConfigDigest == "" {
+		t.Fatalf("missing audit data: %+v", got)
+	}
+	if got.Action == "ask" && (!got.TimeoutEnabled || got.TimeoutSeconds != 300 || got.TimeoutAction != "deny") {
+		t.Fatal("human approval timeout lost")
+	}
+	if wantFallback && !strings.Contains(got.Message, "temporary model failure") {
+		t.Fatal("last failure lost")
 	}
 }
 
 func TestJudgeRetriesInvalidVerdict(t *testing.T) {
 	for _, invalid := range []string{"", "invalid"} {
 		calls := 0
-		out, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 1}, func(context.Context, int64, string, ReviewInput) (Decision, error) {
+		out, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 1}, testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 			calls++
 			if calls == 1 {
 				return Decision{Action: invalid}, nil
 			}
 			return Decision{Action: "deny"}, nil
-		}, ReviewInput{})
+		}), ReviewInput{})
 		if err != nil || out.Action != "deny" || calls != 2 {
 			t.Fatalf("calls=%d out=%+v err=%v", calls, out, err)
 		}
@@ -168,10 +183,10 @@ func TestJudgeDefaultRetriesAndExplicitDisable(t *testing.T) {
 			}
 			i := retryTestInterceptor(t, settings)
 			calls := 0
-			i.SetReviewer(func(context.Context, int64, string, ReviewInput) (Decision, error) {
+			i.SetReviewer(testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 				calls++
 				return Decision{}, errors.New("failed")
-			})
+			}))
 			got, _ := i.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"echo ok"}`))
 			if calls != tc.wantCalls || got.Action != "deny" || !got.ModelFallback {
 				t.Fatalf("calls=%d out=%+v", calls, got)
@@ -183,7 +198,7 @@ func TestJudgeDefaultRetriesAndExplicitDisable(t *testing.T) {
 func TestJudgeRetryTimeoutGetsFreshContext(t *testing.T) {
 	calls := 0
 	var previous context.Context
-	out, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 1, TimeoutSeconds: 1}, func(ctx context.Context, _ int64, _ string, _ ReviewInput) (Decision, error) {
+	out, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 1, TimeoutSeconds: 1}, testReviewerFunc(func(ctx context.Context, _ int64, _ string, _ ReviewInput) (Decision, error) {
 		calls++
 		if calls == 1 {
 			previous = ctx
@@ -197,7 +212,7 @@ func TestJudgeRetryTimeoutGetsFreshContext(t *testing.T) {
 			t.Fatal("retry has no fresh timeout")
 		}
 		return Decision{Action: "allow"}, nil
-	}, ReviewInput{})
+	}), ReviewInput{})
 	if calls != 2 || err != nil || out.Action != "allow" {
 		t.Fatalf("calls=%d out=%+v err=%v", calls, out, err)
 	}
@@ -213,11 +228,11 @@ func TestJudgeRetryCancellationInterruptsWait(t *testing.T) {
 	done := make(chan error, 1)
 	calls := 0
 	go func() {
-		_, err := reviewWithRetry(ctx, JudgeConfig{RetryCount: 20, RetryIntervalMS: 3600000}, func(context.Context, int64, string, ReviewInput) (Decision, error) {
+		_, err := reviewWithRetry(ctx, JudgeConfig{RetryCount: 20, RetryIntervalMS: 3600000}, testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 			calls++
 			close(started)
 			return Decision{}, errors.New("failed")
-		}, ReviewInput{})
+		}), ReviewInput{})
 		done <- err
 	}()
 	<-started
@@ -235,18 +250,18 @@ func TestJudgeRetryCancellationInterruptsWait(t *testing.T) {
 func TestJudgeRetryDoesNotCallCanceledOrDisabledReviewer(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := reviewWithRetry(ctx, JudgeConfig{RetryCount: 2}, func(context.Context, int64, string, ReviewInput) (Decision, error) {
+	_, err := reviewWithRetry(ctx, JudgeConfig{RetryCount: 2}, testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 		t.Fatal("called after cancellation")
 		return Decision{}, nil
-	}, ReviewInput{})
+	}), ReviewInput{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	i := retryTestInterceptor(t, nil)
-	i.SetReviewer(func(context.Context, int64, string, ReviewInput) (Decision, error) {
+	i.SetReviewer(testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 		t.Fatal("called disabled reviewer")
 		return Decision{}, nil
-	})
+	}))
 	if _, ok := i.Judge(t.Context(), "Bash", json.RawMessage(`{}`)); ok {
 		t.Fatal("disabled judge returned verdict")
 	}
@@ -255,7 +270,7 @@ func TestJudgeRetryDoesNotCallCanceledOrDisabledReviewer(t *testing.T) {
 func TestJudgeRetryWaitsBetweenFailures(t *testing.T) {
 	var first time.Time
 	calls := 0
-	_, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 1, RetryIntervalMS: 20}, func(context.Context, int64, string, ReviewInput) (Decision, error) {
+	_, err := reviewWithRetry(t.Context(), JudgeConfig{RetryCount: 1, RetryIntervalMS: 20}, testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 		calls++
 		if calls == 1 {
 			first = time.Now()
@@ -265,7 +280,7 @@ func TestJudgeRetryWaitsBetweenFailures(t *testing.T) {
 			t.Fatal("retry skipped configured interval")
 		}
 		return Decision{Action: "allow"}, nil
-	}, ReviewInput{})
+	}), ReviewInput{})
 	if err != nil || calls != 2 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}
@@ -273,10 +288,10 @@ func TestJudgeRetryWaitsBetweenFailures(t *testing.T) {
 
 func TestJudgeInvalidArgumentsDoNotCallReviewer(t *testing.T) {
 	i := retryTestInterceptor(t, map[string]string{settingJudgeEnabled: "true", settingJudgeRetryCount: "2"})
-	i.SetReviewer(func(context.Context, int64, string, ReviewInput) (Decision, error) {
+	i.SetReviewer(testReviewerFunc(func(context.Context, int64, string, ReviewInput) (Decision, error) {
 		t.Fatal("invalid input must go straight to human review")
 		return Decision{}, nil
-	})
+	}))
 	got, ok := i.Judge(t.Context(), "Bash", json.RawMessage(`{broken`))
 	if !ok || got.Action != "ask" || !got.ModelFallback {
 		t.Fatalf("out=%+v ok=%v", got, ok)

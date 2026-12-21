@@ -170,14 +170,14 @@ CGO_ENABLED=0 go build \
   -o artex ./cmd/artex
 ```
 
-Run `./artex -addr 127.0.0.1:8787 -proxy 127.0.0.1:8788` with `ARTEX_PG_DSN` pointing at PostgreSQL. The bare binary does not bundle Node, Playwright, Chromium, or recon CLI tools — use `Dockerfile.safe` for full runtime capability.
+Run `./artex -addr 127.0.0.1:8787 -proxy 127.0.0.1:8788` with `LANTERN_PG_DSN` pointing at PostgreSQL. The bare binary does not bundle Node, Playwright, Chromium, or recon CLI tools — use `Dockerfile.safe` for full runtime capability.
 
 ## Key Capabilities
 
 - **Autonomous multi-agent orchestration:** A Goals agent structures objectives, an event-driven Planner maintains the exploration graph, and concurrent Workers (live-scalable 1–50 across a multi-model pool) execute intents. A Main Conversation Agent lets operators steer, pause, resume, or re-steer closed tasks in place.
 - **Full offensive toolchain:** Shell and file tools with per-command resource guards, Playwright MCP/CLI + bundled Chromium, preinstalled locked `api-recon` runtime, custom Python tools, DNS/network recon, and raw SYN scans with `nmap`.
 - **Traffic capture, Repeater & identity diffing:** Embedded MITM recording proxy with SQLite FTS5 trigram search, a Burp-style Repeater preserving raw request targets, and `diff_identity` for deterministic BOLA/IDOR comparison across recorded exchanges.
-- **Out-of-band callback fabric (OAST):** Opt-in loopback HTTP callback listener (`ARTEX_OAST=1`) exposing `oast_token` and `oast_poll` for blind SSRF, XXE, and OOB injection confirmation.
+- **Out-of-band callback fabric (OAST):** Opt-in loopback HTTP callback listener (`LANTERN_OAST=1`) exposing `oast_token` and `oast_poll` for blind SSRF, XXE, and OOB injection confirmation.
 - **Evidence-backed findings, cases & retests:** Findings retain task/asset lineage, bound HTTP traffic, reproduction screenshots, AI auto-merge into unified cases, remarks/editing, IM/email/webhook notifications, and a dedicated retest workflow (`reproduced`, `fixed`, `inconclusive`).
 - **Task intelligence & isolation:** Automatic per-task credential/lead recording, per-task asset isolation by default (`share_global_assets = false`), topology visualization, task file browser, calendar schedules, proxy pool with failover, and one-click backup/restore.
 - **Operational & external controls:** Admin JWT auth, optional HTTP Basic Auth gate, optional scoped `/mcp` server (off by default), configurable command/asset intercept rules, optional LLM/Jev judge approvals, and fast Brotli/gzip + ETag static UI delivery.
@@ -263,7 +263,7 @@ Run local Go checks:
 
 ```bash
 go vet ./...
-ARTEX_PG_DSN=postgres://user:pass@127.0.0.1:5432/artex_test?sslmode=disable go test ./...
+LANTERN_PG_DSN=postgres://user:pass@127.0.0.1:5432/artex_test?sslmode=disable go test ./...
 ```
 
 ## Documentation
@@ -276,7 +276,7 @@ ARTEX_PG_DSN=postgres://user:pass@127.0.0.1:5432/artex_test?sslmode=disable go t
 | [`audit/artex-v0.3.15-audit.md`](audit/artex-v0.3.15-audit.md) | Initial `v0.3.15` source audit and November 2026 implant analysis |
 | [`docs/oast.md`](docs/oast.md) | Configuring and using the opt-in HTTP OAST callback fabric |
 | [`docs/vulnerability-traffic-evidence.md`](docs/vulnerability-traffic-evidence.md) | How recorded HTTP evidence binds to findings and exports |
-| [`HTTP_USER_AGENT.md`](HTTP_USER_AGENT.md) | Outbound HTTP User-Agent randomization and `ARTEX_HTTP_USER_AGENT` override |
+| [`HTTP_USER_AGENT.md`](HTTP_USER_AGENT.md) | Outbound HTTP User-Agent randomization and `LANTERN_HTTP_USER_AGENT` override |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release-by-release changelog |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, testing requirements, and gatekeeper invariants |
 | [`llms.txt`](llms.txt) | Concise repository index for AI coding assistants and LLMs |

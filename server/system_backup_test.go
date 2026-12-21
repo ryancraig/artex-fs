@@ -6,7 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	pgdb "github.com/Autumn-27/artex/db"
+	pgdb "github.com/ryancraig/lantern/db"
 	"io"
 	"net/http/httptest"
 	"net/url"
@@ -59,7 +59,7 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	targetDSN := scratchDSN(t, base, "artex_backup_dst_"+suffix)
 
 	sourceDir, sourceSkills := t.TempDir(), t.TempDir()
-	t.Setenv("ARTEX_PG_DSN", sourceDSN)
+	t.Setenv("LANTERN_PG_DSN", sourceDSN)
 	source, err := NewManager(sourceDir, "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
@@ -87,8 +87,8 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	for _, method := range []string{"HEAD", "GET"} {
 		blocked := httptest.NewRecorder()
 		exporter.backupExport(blocked, httptest.NewRequest(method, "/api/system/backup/export", nil))
-		if blocked.Code != 409 || blocked.Header().Get("X-Artex-Error-Code") != "backup_active_tasks" {
-			t.Fatalf("%s with active task: status=%d header=%q body=%s", method, blocked.Code, blocked.Header().Get("X-Artex-Error-Code"), blocked.Body.String())
+		if blocked.Code != 409 || blocked.Header().Get("X-Lantern-Error-Code") != "backup_active_tasks" {
+			t.Fatalf("%s with active task: status=%d header=%q body=%s", method, blocked.Code, blocked.Header().Get("X-Lantern-Error-Code"), blocked.Body.String())
 		}
 	}
 	if _, err := source.pg.Exec(`UPDATE tasks SET paused=true, pause_reason='paused_by_user' WHERE id=$1`, task.ID); err != nil {
@@ -108,7 +108,7 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	}
 
 	targetDir, targetSkills := t.TempDir(), t.TempDir()
-	t.Setenv("ARTEX_PG_DSN", targetDSN)
+	t.Setenv("LANTERN_PG_DSN", targetDSN)
 	target, err := NewManager(targetDir, "")
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	// A load that fails midway must leave the database exactly as it was.
 	broken := []pgdb.RestoreTable{{
 		BackupTable: pgdb.BackupTable{Name: "settings", Columns: []string{"key", "value"}, Rows: 2},
-		Open:        func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("only\tone\n")), nil },
+		Opener:      testBytesTableOpener{data: []byte("only\tone\n")},
 	}}
 	if err := restored.RestoreTables(context.Background(), broken, pgdb.PathPrefixMove{}); err == nil {
 		t.Fatal("row-count mismatch was accepted")
@@ -315,21 +315,9 @@ func TestBackupRestoreWindowsPathsAndPausesUnpausedTasks(t *testing.T) {
 		}
 	}
 
-	var dumped []pgdb.RestoreTable
-	err = src.DumpTables(context.Background(), func(table pgdb.BackupTable, copyTo func(io.Writer) (int64, error)) error {
-		var buf bytes.Buffer
-		rows, err := copyTo(&buf)
-		if err != nil {
-			return err
-		}
-		table.Rows = rows
-		raw := buf.Bytes()
-		dumped = append(dumped, pgdb.RestoreTable{
-			BackupTable: table,
-			Open:        func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil },
-		})
-		return nil
-	})
+	collector := &testBackupCollector{}
+	err = src.DumpTables(context.Background(), collector)
+	dumped := collector.tables
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,4 +414,31 @@ func TestApplyPendingRestoreFailsFastOnFileInstallError(t *testing.T) {
 	if _, statErr := os.Stat(pending); !os.IsNotExist(statErr) {
 		t.Fatalf("pending dir should be removed after completion: %v", statErr)
 	}
+}
+
+type testBytesTableOpener struct {
+	data []byte
+}
+
+func (o testBytesTableOpener) Open() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(o.data)), nil
+}
+
+type testBackupCollector struct {
+	tables []pgdb.RestoreTable
+}
+
+func (c *testBackupCollector) EmitTable(table pgdb.BackupTable, copier pgdb.TableCopier) error {
+	var buf bytes.Buffer
+	rows, err := copier.CopyTo(&buf)
+	if err != nil {
+		return err
+	}
+	table.Rows = rows
+	raw := append([]byte(nil), buf.Bytes()...)
+	c.tables = append(c.tables, pgdb.RestoreTable{
+		BackupTable: table,
+		Opener:      testBytesTableOpener{data: raw},
+	})
+	return nil
 }

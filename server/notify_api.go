@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/notify"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/alerts"
 )
 
 // This file is the HTTP API of the notification feature. All routes are mounted behind requireAuth (see Handler()),
@@ -17,9 +17,9 @@ import (
 
 // notifyChannelDTO is the external representation of a channel.
 //
-// Config is the **masked** configuration: credential fields are replaced with values starting with notify.MaskedPrefix.
+// Config is the **masked** configuration: credential fields are replaced with values starting with alerts.MaskedPrefix.
 // When the frontend submits a masked value back unchanged it means "this field was not modified", and the server keeps
-// the value stored in the database accordingly (see notify.MergeConfig).
+// the value stored in the database accordingly (see alerts.MergeConfig).
 type notifyChannelDTO struct {
 	ID         int64          `json:"id"`
 	Name       string         `json:"name"`
@@ -27,12 +27,12 @@ type notifyChannelDTO struct {
 	Enabled    bool           `json:"enabled"`
 	Mode       string         `json:"mode"`
 	Config     map[string]any `json:"config"`
-	Filter     notify.Filter  `json:"filter"`
+	Filter     alerts.Filter  `json:"filter"`
 	RatePerMin int            `json:"rate_per_min"`
 	CreatedAt  time.Time      `json:"created_at"`
 	UpdatedAt  time.Time      `json:"updated_at"`
 	// SecretKeys tells the frontend which fields are credentials, so it can render password inputs and the "leave empty to keep" hint.
-	// Declared by the channel itself (notify.Channel.SecretKeys); the frontend does not hard-code channel knowledge.
+	// Declared by the channel itself (alerts.Channel.SecretKeys); the frontend does not hard-code channel knowledge.
 	SecretKeys []string `json:"secret_keys"`
 }
 
@@ -65,7 +65,7 @@ func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
 		cfg = map[string]any{}
 	}
 	secrets := []string{}
-	if c, ok := notify.Get(ch.Kind); ok {
+	if c, ok := alerts.Get(ch.Kind); ok {
 		secrets = c.SecretKeys()
 	}
 	return notifyChannelDTO{
@@ -74,8 +74,8 @@ func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
 		Kind:       ch.Kind,
 		Enabled:    ch.IsEnabled(),
 		Mode:       ch.Mode,
-		Config:     notify.MaskConfig(ch.Kind, cfg),
-		Filter:     notify.ParseFilter(ch.Filter),
+		Config:     alerts.MaskConfig(ch.Kind, cfg),
+		Filter:     alerts.ParseFilter(ch.Filter),
 		RatePerMin: ch.RatePerMin,
 		CreatedAt:  ch.CreatedAt,
 		UpdatedAt:  ch.UpdatedAt,
@@ -116,9 +116,9 @@ func (s *Server) notifyMeta(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	kinds := make([]map[string]any, 0, len(notify.Kinds()))
-	for _, k := range notify.Kinds() {
-		ch, _ := notify.Get(k)
+	kinds := make([]map[string]any, 0, len(alerts.Kinds()))
+	for _, k := range alerts.Kinds() {
+		ch, _ := alerts.Get(k)
 		kinds = append(kinds, map[string]any{
 			"kind":                 k,
 			"default_rate_per_min": ch.DefaultRatePerMin(),
@@ -171,7 +171,7 @@ type notifyChannelRequest struct {
 	Enabled    *bool          `json:"enabled"`
 	Mode       *string        `json:"mode"`
 	Config     map[string]any `json:"config"`
-	Filter     *notify.Filter `json:"filter"`
+	Filter     *alerts.Filter `json:"filter"`
 	RatePerMin *int           `json:"rate_per_min"`
 }
 
@@ -185,8 +185,8 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "request body is not valid JSON: "+err.Error())
 		return
 	}
-	if req.Kind == nil || !notify.ValidKind(*req.Kind) {
-		writeErr(w, 400, fmt.Sprintf("invalid channel type; valid options: %s", strings.Join(notify.Kinds(), " / ")))
+	if req.Kind == nil || !alerts.ValidKind(*req.Kind) {
+		writeErr(w, 400, fmt.Sprintf("invalid channel type; valid options: %s", strings.Join(alerts.Kinds(), " / ")))
 		return
 	}
 	name := ""
@@ -197,7 +197,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing channel name")
 		return
 	}
-	channel, _ := notify.Get(*req.Kind)
+	channel, _ := alerts.Get(*req.Kind)
 	if err := channel.Validate(req.Config); err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -231,9 +231,9 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		ch.RatePerMin = channel.DefaultRatePerMin()
 	}
 	if req.Filter != nil {
-		// Validate the restricted-value filter fields (such as min_severity) on write. See notify.Filter.Validate:
+		// Validate the restricted-value filter fields (such as min_severity) on write. See alerts.Filter.Validate:
 		// a typo in the threshold makes the filter fail silently into "send everything", so it must be stopped at the entry point.
-		if err := req.Filter.Validate(); err != nil {
+		if err := req.Filter.Verify(); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
@@ -275,13 +275,13 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	// kind may be changed, but changing the type means the whole set of credential fields is replaced and cannot be merged with the old config.
 	kind := current.Kind
 	if req.Kind != nil {
-		if !notify.ValidKind(*req.Kind) {
-			writeErr(w, 400, fmt.Sprintf("invalid channel type; valid options: %s", strings.Join(notify.Kinds(), " / ")))
+		if !alerts.ValidKind(*req.Kind) {
+			writeErr(w, 400, fmt.Sprintf("invalid channel type; valid options: %s", strings.Join(alerts.Kinds(), " / ")))
 			return
 		}
 		kind = *req.Kind
 	}
-	channel, _ := notify.Get(kind)
+	channel, _ := alerts.Get(kind)
 
 	var stored map[string]any
 	if kind == current.Kind {
@@ -294,7 +294,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	// PrepareConfigUpdate is used instead of a bare MergeConfig: when the destination address changes, the operator must
 	// restate the credential fields, otherwise "change only the address, keep the credentials" would send the real stored credentials to the new address.
-	merged, err := notify.PrepareConfigUpdate(kind, stored, req.Config)
+	merged, err := alerts.PrepareConfigUpdate(kind, stored, req.Config)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -339,7 +339,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		ch.RatePerMin = *req.RatePerMin
 	}
 	if req.Filter != nil {
-		if err := req.Filter.Validate(); err != nil {
+		if err := req.Filter.Verify(); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
@@ -411,7 +411,7 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 		notifyChannelLookupErr(w, err)
 		return
 	}
-	channel, ok := notify.Get(ch.Kind)
+	channel, ok := alerts.Get(ch.Kind)
 	if !ok {
 		writeErr(w, 400, fmt.Sprintf("channel type %q is not registered", ch.Kind))
 		return
@@ -441,9 +441,9 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 
 // notifyTestMessage builds the test message. The content is deliberately recognizable as a test at a glance:
 // whoever receives it must not mistake it for a real finding.
-func notifyTestMessage(baseURL string) notify.Message {
-	return notify.Message{
-		Items: []notify.Item{{
+func notifyTestMessage(baseURL string) alerts.Message {
+	return alerts.Message{
+		Items: []alerts.Item{{
 			FindingID: 0,
 			Name:      "Test message · channel configuration OK",
 			VulnClass: "Connectivity test",

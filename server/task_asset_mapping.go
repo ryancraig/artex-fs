@@ -6,29 +6,57 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// taskAssetMapping starts a visible topology-mapping conversation for the task.
-// The asset relationship graph remains sourced directly from the database and
-// does not depend on this conversation. The conversation is the audit trail for
-// the two human-readable reports (asset relationships + network topology).
-func (s *Server) taskAssetMapping(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
-	if !ok {
-		writeErr(w, http.StatusNotFound, "task not found")
-		return
+func (s *Server) buildAssetMappingGraphSnapshot(taskID, expID int64) string {
+	assert.That(s != nil && s.m != nil, "server manager must not be nil")
+	as := s.m.Assets()
+	if as == nil {
+		return ""
 	}
-	if s.m.pg == nil || s.chatAgentRef() == nil {
-		writeErr(w, http.StatusServiceUnavailable, s.chatUnavailableReason())
-		return
+	graph, err := as.BuildCoverageGraph(taskID, expID)
+	if err != nil {
+		return ""
 	}
-	if agentInfo, err := s.m.pg.GetAgentByKey("asset_mapper"); err != nil || agentInfo == nil || !agentInfo.Enabled {
-		writeErr(w, http.StatusServiceUnavailable, "the network topology mapping Agent is not enabled")
-		return
+	type nodeSample struct {
+		Key, Kind, Label, Domain, IP, Zone, ZoneReason string
+		Port                                           int
+		Tested, InScope                                bool
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	message := fmt.Sprintf(`Map the network topology of task #%d again and output two mutually independent results in the same session.
+	counts := map[string]int{}
+	sample := make([]nodeSample, 0, 60)
+	for _, node := range graph.Nodes {
+		counts[node.Kind]++
+		if len(sample) < 60 {
+			sample = append(sample, nodeSample{
+				Key: node.Key, Kind: node.Kind, Label: node.Label, Domain: node.Domain,
+				IP: node.IP, Port: node.Port, Tested: node.Tested, InScope: node.InScope,
+				Zone: node.Zone, ZoneReason: node.ZoneReason,
+			})
+		}
+	}
+	edges := graph.Edges
+	truncatedEdges := len(edges) > 80
+	if truncatedEdges {
+		edges = edges[:80]
+	}
+	snapshot, marshalErr := json.Marshal(map[string]any{
+		"nodes_total": len(graph.Nodes), "edges_total": len(graph.Edges),
+		"counts_by_kind": counts, "node_sample": sample, "edge_sample": edges,
+		"truncated": len(graph.Nodes) > len(sample) || truncatedEdges,
+	})
+	if marshalErr != nil {
+		return ""
+	}
+	assert.That(len(snapshot) > 0, "marshaled snapshot must not be empty")
+	return "\n\nBelow is the real summary of the task asset graph the page has just read; explain based only on the summary and the task scope, and avoid mistaking global assets for this task's assets. Do not fill in unlisted nodes one by one:\n" + string(snapshot)
+}
+
+func assetMappingBasePrompt(taskID int64) string {
+	assert.That(taskID >= 0, "task id must be non-negative")
+	prompt := fmt.Sprintf(`Map the network topology of task #%d again and output two mutually independent results in the same session.
 
 The three zones are a hard constraint on this task's topology, not layout that can be ignored:
 - internet (internet zone): public root domains, subdomains, public IPs and external entry points.
@@ -46,38 +74,32 @@ The output must use exactly the two headings below and must not be merged into o
 - Show only connections backed by real asset evidence; label database nodes with the database type when it can be identified.
 
 Both results may use only the real asset data of the current task and its directly linked tasks; do not probe the target, do not modify the asset store, and do not describe connections without evidence as verified paths.`, taskID)
-	if as := s.m.Assets(); as != nil {
-		if graph, err := as.BuildCoverageGraph(taskID, t.ExpID); err == nil {
-			type nodeSample struct {
-				Key, Kind, Label, Domain, IP, Zone, ZoneReason string
-				Port                                           int
-				Tested, InScope                                bool
-			}
-			counts := map[string]int{}
-			sample := make([]nodeSample, 0, 60)
-			for _, node := range graph.Nodes {
-				counts[node.Kind]++
-				if len(sample) < 60 {
-					sample = append(sample, nodeSample{
-						Key: node.Key, Kind: node.Kind, Label: node.Label, Domain: node.Domain,
-						IP: node.IP, Port: node.Port, Tested: node.Tested, InScope: node.InScope,
-						Zone: node.Zone, ZoneReason: node.ZoneReason,
-					})
-				}
-			}
-			edges := graph.Edges
-			truncatedEdges := len(edges) > 80
-			if truncatedEdges {
-				edges = edges[:80]
-			}
-			snapshot, _ := json.Marshal(map[string]any{
-				"nodes_total": len(graph.Nodes), "edges_total": len(graph.Edges),
-				"counts_by_kind": counts, "node_sample": sample, "edge_sample": edges,
-				"truncated": len(graph.Nodes) > len(sample) || truncatedEdges,
-			})
-			message += "\n\nBelow is the real summary of the task asset graph the page has just read; explain based only on the summary and the task scope, and avoid mistaking global assets for this task's assets. Do not fill in unlisted nodes one by one:\n" + string(snapshot)
-		}
+	assert.That(prompt != "", "asset mapping prompt must not be empty")
+	return prompt
+}
+
+// taskAssetMapping starts a topology-mapping conversation for the task.
+func (s *Server) taskAssetMapping(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
 	}
+	if s.m.pg == nil || s.chatAgentRef() == nil {
+		writeErr(w, http.StatusServiceUnavailable, s.chatUnavailableReason())
+		return
+	}
+	if agentInfo, err := s.m.pg.GetAgentByKey("asset_mapper"); err != nil || agentInfo == nil || !agentInfo.Enabled {
+		writeErr(w, http.StatusServiceUnavailable, "the network topology mapping Agent is not enabled")
+		return
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad task id")
+		return
+	}
+	message := assetMappingBasePrompt(taskID) + s.buildAssetMappingGraphSnapshot(taskID, t.ExpID)
 	title := fmt.Sprintf("Asset and network mapping · task #%d", taskID)
 	conversation, err := s.m.pg.CreateConversation("asset_mapper", title, nil)
 	if err != nil || conversation == nil {
@@ -95,12 +117,14 @@ Both results may use only the real asset data of the current task and its direct
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
 	s.runConversation(conversation, message, busyKey, message)
+	assert.That(conversation.ID > 0, "conversation id must be positive")
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status": "accepted", "agent_key": "asset_mapper", "conversation_id": conversation.ID,
 	})
 }
 
 func (s *Server) taskAssetMappingStatus(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
@@ -121,13 +145,12 @@ func (s *Server) taskAssetMappingStatus(w http.ResponseWriter, r *http.Request) 
 		s.chatMu.Lock()
 		running := s.chatBusy[busyKey]
 		s.chatMu.Unlock()
-		// A completed conversation is historical evidence, not an active run.
-		// Keep looking so a newer run is not hidden by an older one, and avoid
-		// making the client poll a completed conversation after page reload.
+		// A completed conversation is historical data, not an active run.
 		if running {
 			writeJSON(w, http.StatusOK, map[string]any{"running": true, "conversation_id": conversation.ID})
 			return
 		}
 	}
+	assert.That(t.ID != "", "task id must not be empty")
 	writeJSON(w, http.StatusOK, map[string]any{"running": false})
 }

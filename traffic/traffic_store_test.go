@@ -47,29 +47,28 @@ func newFlow(host, method, path string, reqBody, respBody []byte, opts ...flowOp
 	return f
 }
 
-func openTraffic(t *testing.T) (*Traffic, string) {
+func openTraffic(t *testing.T) (tr *Traffic, dir string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir = t.TempDir()
 	tr, err := Open(dir, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { tr.Close() })
+	mustCloseTraffic(t, tr)
 	return tr, dir
 }
 
 func onlyExchangeID(t *testing.T, tr *Traffic) string {
 	t.Helper()
 	var id string
-	if err := tr.DB().QueryRow(`SELECT id FROM exchanges`).Scan(&id); err != nil {
+	if err := tr.DB().QueryRowContext(t.Context(), `SELECT id FROM exchanges`).Scan(&id); err != nil {
 		t.Fatalf("read exchange id: %v", err)
 	}
 	return id
 }
 
-// TestRecordKeepsBodiesInIndex is the core of the storage change: a recorded
-// exchange produces no per-request directory at all, and its bodies are served
-// back out of SQLite.
+// TestRecordKeepsBodiesInIndex verifies that record stores bodies in SQLite
+// without per-request directories on disk.
 func TestRecordKeepsBodiesInIndex(t *testing.T) {
 	tr, dir := openTraffic(t)
 
@@ -77,7 +76,7 @@ func TestRecordKeepsBodiesInIndex(t *testing.T) {
 		[]byte(`{"user":"admin","password":"P@ssw0rd"}`),
 		[]byte(`{"token":"abc123","note":"内网测试账号"}`)))
 
-	// The URL-mirroring tree is gone: no host directory, no nested path segments.
+	// The store writes no host directory or nested path segments.
 	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !os.IsNotExist(err) {
 		t.Fatalf("record still creates a host directory on disk (stat err=%v)", err)
 	}
@@ -108,9 +107,7 @@ func TestRecordKeepsBodiesInIndex(t *testing.T) {
 	}
 }
 
-// TestFullTextSearchMatchesBodies covers what the trigram index buys over the
-// previous URL-only search: arbitrary substrings and CJK, across request and
-// response bodies.
+// TestFullTextSearchMatchesBodies checks trigram search on request and response bodies.
 func TestFullTextSearchMatchesBodies(t *testing.T) {
 	tr, _ := openTraffic(t)
 	if !tr.fts {
@@ -133,7 +130,7 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 	if n := hits("password"); n != 1 {
 		t.Fatalf("searching password hit %d rows, want 1", n)
 	}
-	// Substring inside a token — the default unicode61 tokenizer cannot do this.
+	// Match partial text inside a token with the trigram tokenizer.
 	if n := hits("ssw0r"); n != 1 {
 		t.Fatalf("searching substring ssw0r hit %d rows, want 1", n)
 	}
@@ -144,15 +141,14 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 		t.Fatalf("unrelated keyword hit %d rows, want 0", n)
 	}
 
-	// Too-short terms are reported, not silently treated as "no match".
+	// Query reports an explicit error for terms shorter than three characters.
 	if _, err := tr.query(host, "", "ab", 0, 10); err == nil {
 		t.Fatal("a two-character body keyword should return an explicit error")
 	}
 }
 
-// TestLargeBodySpillsButStaysSearchable is the case that motivated indexing from
-// memory: the body lives in the blob store, only a preview is inline, and the
-// part past the preview is still findable.
+// TestLargeBodySpillsButStaysSearchable verifies that large bodies spill to blobs
+// while FTS indexes the full text from memory.
 func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	tr, dir := openTraffic(t)
 	if !tr.fts {
@@ -169,7 +165,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 
 	// Stored under a single bucket level, named by hash.
 	var hash string
-	if err := tr.DB().QueryRow(`SELECT resp_blob FROM exchange_bodies`).Scan(&hash); err != nil {
+	if err := tr.DB().QueryRowContext(t.Context(), `SELECT resp_blob FROM exchange_bodies`).Scan(&hash); err != nil {
 		t.Fatal(err)
 	}
 	if len(hash) != 64 {
@@ -184,10 +180,10 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatalf("blob size %d, want %d", st.Size(), len(big))
 	}
 
-	// The reference is registered, which is what GC consults.
+	// Register the blob reference so GC keeps the file.
 	var refs int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM blob_refs WHERE hash=?`, hash).Scan(&refs); err != nil {
-		t.Fatal(err)
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM blob_refs WHERE hash=?`, hash).Scan(&refs); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if refs != 1 {
 		t.Fatalf("blob_refs row count %d, want 1", refs)
@@ -211,7 +207,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 		t.Fatalf("inline content is %d bytes, far above the preview limit", len(resp))
 	}
 
-	// Searchable despite living on disk — the index was fed from memory.
+	// FTS finds the marker from memory even when the body spills to disk.
 	rows, err := tr.query(host, "", marker, 0, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -236,8 +232,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	}
 }
 
-// TestBinaryBodyStaysOutOfIndex keeps the index spend on things worth searching:
-// binary payloads contribute nothing but a type tag.
+// TestBinaryBodyStaysOutOfIndex verifies that FTS skips binary payloads and emits a type tag.
 func TestBinaryBodyStaysOutOfIndex(t *testing.T) {
 	tr, _ := openTraffic(t)
 	if !tr.fts {
@@ -265,24 +260,23 @@ func TestBinaryBodyStaysOutOfIndex(t *testing.T) {
 	}
 }
 
-// TestGetFallsBackToLegacyTree keeps pre-migration captures readable: their rows
-// carry a path and their bodies are still .http files on disk.
+// TestGetFallsBackToLegacyTree verifies that Get reads legacy .http files on disk.
 func TestGetFallsBackToLegacyTree(t *testing.T) {
 	tr, dir := openTraffic(t)
 	const host = "old.example.com"
 	const id = "1-0001"
 	rel := filepath.Join(host, "GET", id)
 	exDir := filepath.Join(dir, rel)
-	if err := os.MkdirAll(exDir, 0o755); err != nil {
+	if err := os.MkdirAll(exDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(exDir, "request.http"), []byte("GET / HTTP/1.1\nHost: old.example.com\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(exDir, "request.http"), []byte("GET / HTTP/1.1\nHost: old.example.com\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(exDir, "response.http"), []byte("HTTP 200\n\nlegacy body"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(exDir, "response.http"), []byte("HTTP 200\n\nlegacy body"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	if _, err := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 11, rel); err != nil {
 		t.Fatal(err)
 	}
@@ -299,9 +293,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200
 	}
 }
 
-// TestGCCollectsBlobsAndEmptyBuckets covers both halves of the collector: the
-// reference lookup now comes from blob_refs, and emptied buckets are removed
-// instead of accumulating forever.
+// TestGCCollectsBlobsAndEmptyBuckets verifies that gcBlobs checks blob_refs and
+// deletes empty bucket directories.
 func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 	tr, dir := openTraffic(t)
 	const host = "dump.example.com"
@@ -309,7 +302,7 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 	tr.record(newFlow(host, "GET", "/big.bin", nil, big, withRespType("application/sql")))
 
 	var hash string
-	if err := tr.DB().QueryRow(`SELECT resp_blob FROM exchange_bodies`).Scan(&hash); err != nil {
+	if err := tr.DB().QueryRowContext(t.Context(), `SELECT resp_blob FROM exchange_bodies`).Scan(&hash); err != nil {
 		t.Fatal(err)
 	}
 	bucket := filepath.Join(dir, "_blobs", "sha256", hash[:2])
@@ -332,7 +325,7 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 		`SELECT COUNT(*) FROM blob_refs`,
 	} {
 		var c int
-		if err := tr.DB().QueryRow(q).Scan(&c); err != nil {
+		if err := tr.DB().QueryRowContext(t.Context(), q).Scan(&c); err != nil {
 			t.Fatal(err)
 		}
 		if c != 0 {
@@ -341,7 +334,7 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 	}
 	if tr.fts {
 		var c int
-		if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts WHERE ex_fts MATCH ?`, ftsQuote("AAAA")).Scan(&c); err != nil {
+		if err := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM ex_fts WHERE ex_fts MATCH ?`, ftsQuote("AAAA")).Scan(&c); err != nil {
 			t.Fatal(err)
 		}
 		if c != 0 {
@@ -350,8 +343,8 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 	}
 }
 
-// TestPageSearchesBodies checks the UI-facing search box picks up the full-text
-// index too, not just metadata columns.
+// TestPageSearchesBodies checks that Page searches full-text body content
+// and metadata columns.
 func TestPageSearchesBodies(t *testing.T) {
 	tr, _ := openTraffic(t)
 	if !tr.fts {
@@ -367,15 +360,14 @@ func TestPageSearchesBodies(t *testing.T) {
 	if total != 1 || len(rows) != 1 {
 		t.Fatalf("body keyword hit total=%d rows=%d, want 1/1", total, len(rows))
 	}
-	// Metadata matching still works alongside it.
+	// Metadata match still works alongside body search.
 	if _, total, err := tr.Page(PageQuery{Query: "health", RespMin: -1, RespMax: -1}, 0, 100); err != nil || total != 1 {
 		t.Fatalf("URL keyword total=%d err=%v, want 1", total, err)
 	}
 }
 
-// TestPageFiltersAndSort covers the issue #177 additions: status-class/exact
-// filtering, response-size bounds, path (url_template) filtering, and
-// server-side sorting by resp_len.
+// TestPageFiltersAndSort covers status filters, response-size bounds, path
+// filters, and server-side resp_len sort order.
 func TestPageFiltersAndSort(t *testing.T) {
 	tr, _ := openTraffic(t)
 	status := func(code int) flowOpt { return func(f *mproxy.Flow) { f.Response.StatusCode = code } }
@@ -400,7 +392,7 @@ func TestPageFiltersAndSort(t *testing.T) {
 	if rows, _, err := tr.Page(PageQuery{Path: "/api/admin", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
 		t.Fatalf("path=/api/admin should hit 1 row, got %d rows err=%v", len(rows), err)
 	}
-	// Sort by response length, ascending then descending.
+	// Sort by response length in asc and desc order.
 	asc, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "asc"}, 0, 100)
 	if err != nil || len(asc) != 3 {
 		t.Fatalf("resp_len asc should return 3 rows, got %d rows err=%v", len(asc), err)
@@ -497,8 +489,7 @@ func TestTruncateUTF8(t *testing.T) {
 	}
 }
 
-// TestIsBinaryBody documents the classification: declared binary types, and the
-// NUL backstop for anything mislabeled.
+// TestIsBinaryBody checks binary media types and the NUL-byte fallback.
 func TestIsBinaryBody(t *testing.T) {
 	cases := []struct {
 		ct   string
@@ -521,8 +512,7 @@ func TestIsBinaryBody(t *testing.T) {
 	}
 }
 
-// TestRecordConcurrent exercises the write path under contention: ids stay
-// unique and every exchange lands in all three tables.
+// TestRecordConcurrent checks concurrent writes keep IDs unique across all tables.
 func TestRecordConcurrent(t *testing.T) {
 	tr, _ := openTraffic(t)
 	const n = 50
@@ -535,10 +525,10 @@ func TestRecordConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 	var exchanges, bodies int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&exchanges); err != nil {
+	if err := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges`).Scan(&exchanges); err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchange_bodies`).Scan(&bodies); err != nil {
+	if err := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchange_bodies`).Scan(&bodies); err != nil {
 		t.Fatal(err)
 	}
 	if exchanges != n || bodies != n {

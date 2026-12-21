@@ -14,11 +14,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/intercept/jev"
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/guard"
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/intercept/jev"
+	"github.com/ryancraig/lantern/llmrec"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -37,48 +37,55 @@ func (s *Server) chatGuard() *guard.Guard {
 // resolves the configured judge profile (0 → active/default), builds a provider,
 // runs a one-shot JSON classification with an explanation for every verdict.
 func (s *Server) wireInterceptReviewer() {
-	s.m.interceptor.SetReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
-		if profileID == 0 {
-			if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
-				profileID = p.ID
-			}
+	s.m.interceptor.SetReviewer(serverInterceptReviewer{server: s})
+}
+
+type serverInterceptReviewer struct {
+	server *Server
+}
+
+func (r serverInterceptReviewer) Review(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
+	s := r.server
+	if profileID == 0 {
+		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
+			profileID = p.ID
 		}
-		if profileID == 0 {
-			return intercept.Decision{}, fmt.Errorf("no usable judge model configured")
+	}
+	if profileID == 0 {
+		return intercept.Decision{}, fmt.Errorf("no usable judge model configured")
+	}
+	profile, err := s.m.pg.ProfileByID(profileID)
+	if err != nil || profile == nil {
+		return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
+	}
+	if profile.Format == "jev" {
+		if strings.TrimSpace(profile.APIKey) == "" {
+			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("no API key is set for the Jev judge model")
 		}
-		profile, err := s.m.pg.ProfileByID(profileID)
-		if err != nil || profile == nil {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
-		}
-		if profile.Format == "jev" {
-			if strings.TrimSpace(profile.APIKey) == "" {
-				return intercept.Decision{ProfileID: profileID}, fmt.Errorf("no API key is set for the Jev judge model")
-			}
-			ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
-			started := time.Now()
-			decision, usage, reviewErr := (jev.Config{
-				BaseURL: profile.BaseURL, APIKey: profile.APIKey, Model: profile.Model, Proxy: profile.Proxy,
-			}).ReviewWithUsage(ctx, input, prompt, s.m.interceptor.GetJudgeConfig().ConfidenceThreshold, profileID)
-			s.recordJevJudgeUsage(ctx, profile, usage, started, reviewErr)
-			return decision, reviewErr
-		}
-		prov, _, ok := s.providerForProfile(profileID)
-		if !ok {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
-		}
-		// Tag this call's usage as the "judge" lane so the config page can report
-		// how much the fallback approval has spent, separate from model profiles.
 		ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
-		text, err := reviewCompletion(ctx, prov, prompt, input)
-		if err != nil {
-			return intercept.Decision{ProfileID: profileID}, err
-		}
-		v := intercept.ParseVerdict(text)
-		if v.Action == "" {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("invalid model verdict format: it must include the verdict, the actual operation, the consequence if successful and the matched rule")
-		}
-		return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
-	})
+		started := time.Now()
+		decision, usage, reviewErr := (jev.Config{
+			BaseURL: profile.BaseURL, APIKey: profile.APIKey, Model: profile.Model, Proxy: profile.Proxy,
+		}).ReviewWithUsage(ctx, input, prompt, s.m.interceptor.GetJudgeConfig().ConfidenceThreshold, profileID)
+		s.recordJevJudgeUsage(ctx, profile, usage, started, reviewErr)
+		return decision, reviewErr
+	}
+	prov, _, ok := s.providerForProfile(profileID)
+	if !ok {
+		return intercept.Decision{ProfileID: profileID}, fmt.Errorf("judge model profile %d is unavailable", profileID)
+	}
+	// Tag this call's usage as the "judge" lane so the config page can report
+	// how much the fallback approval has spent, separate from model profiles.
+	ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
+	text, err := reviewCompletion(ctx, prov, prompt, input)
+	if err != nil {
+		return intercept.Decision{ProfileID: profileID}, err
+	}
+	v := intercept.ParseVerdict(text)
+	if v.Action == "" {
+		return intercept.Decision{ProfileID: profileID}, fmt.Errorf("invalid model verdict format: it must include the verdict, the actual operation, the consequence if successful and the matched rule")
+	}
+	return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
 }
 
 func (s *Server) recordJevJudgeUsage(ctx context.Context, profile *db.LLMProfile, usage jev.Usage, started time.Time, callErr error) {

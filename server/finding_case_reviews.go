@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
-	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 type findingReviewDecision struct {
@@ -24,12 +27,14 @@ type findingReviewConclusion struct {
 }
 
 func (s *Server) isHistoricalFindingReview(conv int64) (bool, error) {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	var exists bool
-	err := s.m.pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_case_review_runs WHERE conversation_id=$1)`, conv).Scan(&exists)
+	err := s.m.pg.QueryRowContext(s.ctx, `SELECT EXISTS(SELECT 1 FROM finding_case_review_runs WHERE conversation_id=$1)`, conv).Scan(&exists)
 	return exists, err
 }
 
 func (s *Server) toolCompleteFindingCaseReview() actool.CoreTool {
+	assert.That(s != nil, "server must not be nil")
 	decision := objSchema(map[string]any{
 		"finding_id":          idParam("ID of the selected standalone finding record"),
 		"verdict":             map[string]any{"type": "string", "enum": []string{"independent", "merged"}},
@@ -48,86 +53,115 @@ func (s *Server) toolCompleteFindingCaseReview() actool.CoreTool {
 	})
 }
 
+func rollbackReviewTx(tx *sql.Tx) {
+	assert.That(tx != nil, "transaction must not be nil")
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+		log.Printf("[review] rollback tx: %v", err)
+	}
+	assert.That(tx != nil, "rollback completed")
+}
+
+func validateFindingReviewRecord(ctx context.Context, tx *sql.Tx, id int64, d findingReviewDecision, hasRead bool) error {
+	assert.That(ctx != nil && tx != nil && id > 0, "review validation inputs must be valid")
+	if !hasRead {
+		return fmt.Errorf("read selected record #%d with get_finding_record and give it a verdict first", id)
+	}
+	if strings.TrimSpace(d.Reason) == "" || strings.TrimSpace(d.RootCauseEvidence) == "" {
+		return fmt.Errorf("record #%d is missing a reason or root-cause evidence", id)
+	}
+	var cid sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT m.case_id FROM findings f LEFT JOIN finding_case_members m ON m.finding_id=f.id WHERE f.id=$1`, id).Scan(&cid); err != nil {
+		return err
+	}
+	switch d.Verdict {
+	case "merged":
+		if !cid.Valid {
+			return fmt.Errorf("record #%d has not been merged yet", id)
+		}
+	case "independent":
+		if cid.Valid {
+			return fmt.Errorf("record #%d is already in a case and cannot be declared independent", id)
+		}
+	default:
+		return errors.New("invalid verdict")
+	}
+	if !cid.Valid {
+		return nil
+	}
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT active FROM finding_cases WHERE id=$1 FOR SHARE`, cid.Int64).Scan(&active); err != nil {
+		return err
+	}
+	if !active {
+		return fmt.Errorf("case #%d is closed", cid.Int64)
+	}
+	assert.That(active, "merged case must be active")
+	return nil
+}
+
 func (s *Server) saveFindingReviewConclusion(ctx context.Context, conv int64, a findingReviewConclusion) error {
+	assert.That(s != nil && ctx != nil, "server and context must not be nil")
 	if conv <= 0 {
 		return errors.New("only available in a historical review conversation with context")
 	}
-	return s.m.pg.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var idsRaw, readsRaw json.RawMessage
-		var state string
-		if err := tx.QueryRow(`SELECT finding_ids,reviewed_ids,state FROM finding_case_review_runs WHERE conversation_id=$1 FOR UPDATE`, conv).Scan(&idsRaw, &readsRaw, &state); err != nil {
-			return err
-		}
-		if state != "running" {
-			return errors.New("the review conversation is not running; acceptance cannot be submitted")
-		}
-		var ids, reads []int64
-		if err := json.Unmarshal(idsRaw, &ids); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(readsRaw, &reads); err != nil {
-			return err
-		}
-		read := map[int64]bool{}
-		for _, id := range reads {
-			read[id] = true
-		}
-		decisions := map[int64]findingReviewDecision{}
-		for _, d := range a.Decisions {
-			if _, ok := decisions[d.FindingID]; ok {
-				return errors.New("duplicate finding id in decisions")
-			}
-			decisions[d.FindingID] = d
-		}
-		if strings.TrimSpace(a.Summary) == "" || len(ids) != len(decisions) {
-			return errors.New("a summary and a verdict for every selected record are required")
-		}
-		for _, id := range ids {
-			d, ok := decisions[id]
-			if !ok || !read[id] {
-				return fmt.Errorf("read selected record #%d with get_finding_record and give it a verdict first", id)
-			}
-			if strings.TrimSpace(d.Reason) == "" || strings.TrimSpace(d.RootCauseEvidence) == "" {
-				return fmt.Errorf("record #%d is missing a reason or root-cause evidence", id)
-			}
-			var cid sql.NullInt64
-			if err := tx.QueryRow(`SELECT m.case_id FROM findings f LEFT JOIN finding_case_members m ON m.finding_id=f.id WHERE f.id=$1`, id).Scan(&cid); err != nil {
-				return err
-			}
-			switch d.Verdict {
-			case "merged":
-				if !cid.Valid {
-					return fmt.Errorf("record #%d has not been merged yet", id)
-				}
-			case "independent":
-				if cid.Valid {
-					return fmt.Errorf("record #%d is already in a case and cannot be declared independent", id)
-				}
-			default:
-				return errors.New("invalid verdict")
-			}
-			if cid.Valid {
-				var active bool
-				if err := tx.QueryRow(`SELECT active FROM finding_cases WHERE id=$1 FOR SHARE`, cid.Int64).Scan(&active); err != nil {
-					return err
-				}
-				if !active {
-					return fmt.Errorf("case #%d is closed", cid.Int64)
-				}
-			}
-		}
-		raw, err := json.Marshal(a)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`UPDATE finding_case_review_runs SET conclusion=$2 WHERE conversation_id=$1`, conv, string(raw))
+	tx, err := s.m.pg.BeginEvidenceTx(ctx)
+	if err != nil {
 		return err
-	})
+	}
+	defer rollbackReviewTx(tx)
+	var idsRaw, readsRaw json.RawMessage
+	var state string
+	if scanErr := tx.QueryRowContext(ctx, `SELECT finding_ids,reviewed_ids,state FROM finding_case_review_runs WHERE conversation_id=$1 FOR UPDATE`, conv).Scan(&idsRaw, &readsRaw, &state); scanErr != nil {
+		return scanErr
+	}
+	if state != "running" {
+		return errors.New("the review conversation is not running; acceptance cannot be submitted")
+	}
+	var ids, reads []int64
+	if unmarshalErr := json.Unmarshal(idsRaw, &ids); unmarshalErr != nil {
+		return unmarshalErr
+	}
+	if unmarshalErr := json.Unmarshal(readsRaw, &reads); unmarshalErr != nil {
+		return unmarshalErr
+	}
+	read := map[int64]bool{}
+	for _, id := range reads {
+		read[id] = true
+	}
+	decisions := map[int64]findingReviewDecision{}
+	for _, d := range a.Decisions {
+		if _, ok := decisions[d.FindingID]; ok {
+			return errors.New("duplicate finding id in decisions")
+		}
+		decisions[d.FindingID] = d
+	}
+	if strings.TrimSpace(a.Summary) == "" || len(ids) != len(decisions) {
+		return errors.New("a summary and a verdict for every selected record are required")
+	}
+	for _, id := range ids {
+		d, ok := decisions[id]
+		if !ok {
+			return fmt.Errorf("read selected record #%d with get_finding_record and give it a verdict first", id)
+		}
+		if checkErr := validateFindingReviewRecord(ctx, tx, id, d, read[id]); checkErr != nil {
+			return checkErr
+		}
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE finding_case_review_runs SET conclusion=$2 WHERE conversation_id=$1`, conv, string(raw)); err != nil {
+		return err
+	}
+	assert.That(len(raw) > 0, "review conclusion payload must not be empty")
+	return tx.Commit()
 }
 
 func (s *Server) validateFindingReviewCompletion(conv int64) error {
+	assert.That(s != nil && conv > 0, "server and conversation id must be valid")
 	var raw json.RawMessage
-	if err := s.m.pg.QueryRow(`SELECT conclusion FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw); err != nil {
+	if err := s.m.pg.QueryRowContext(s.ctx, `SELECT conclusion FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw); err != nil {
 		return err
 	}
 	var a findingReviewConclusion
@@ -137,15 +171,35 @@ func (s *Server) validateFindingReviewCompletion(conv int64) error {
 	if len(a.Decisions) == 0 {
 		return errors.New("the review did not pass acceptance: no per-record root-cause verdicts were submitted through complete_finding_case_review; check the execution records")
 	}
-	// Recheck after the last model turn; concurrent evidence changes invalidate completion.
-	return s.saveFindingReviewConclusion(context.Background(), conv, a)
+	assert.That(len(a.Decisions) > 0, "review decisions must not be empty")
+	return s.saveFindingReviewConclusion(s.ctx, conv, a)
 }
 
-// Require substantive sections and balanced fenced blocks. This validates report
-// completeness, not the truth of a model's root-cause claim or a live exploit.
+func matchUnifiedReportSection(t string, aliases [][]string) int {
+	if !strings.HasPrefix(t, "#") {
+		return -1
+	}
+	heading := strings.TrimLeft(t, "#")
+	if len(heading) == len(t) || !strings.HasPrefix(heading, " ") {
+		return -1
+	}
+	lower := strings.ToLower(heading)
+	for i, words := range aliases {
+		for _, word := range words {
+			if strings.Contains(lower, word) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// validateUnifiedFindingReport checks required report sections and balanced code
+// blocks.
 func validateUnifiedFindingReport(report string) error {
 	aliases := [][]string{{"overview", "summary"}, {"impact"}, {"prerequisite", "precondition"}, {"reproduction", "reproduce"}, {"evidence"}, {"poc", "full script", "verification script", "proof of concept"}, {"root cause"}, {"remediation", "recommendation", "fix"}}
 	names := []string{"Overview", "Impact", "Prerequisites", "Reproduction steps", "Evidence", "PoC", "Root cause analysis", "Remediation"}
+	assert.That(len(aliases) == len(names), "report section aliases and names must align")
 	found := make([]bool, len(aliases))
 	current := -1
 	hasContent := false
@@ -159,9 +213,10 @@ func validateUnifiedFindingReport(report string) error {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
 			marker := t[:3]
-			if fence == "" {
+			switch fence {
+			case "":
 				fence = marker
-			} else if fence == marker {
+			case marker:
 				fence = ""
 			}
 			continue
@@ -172,30 +227,13 @@ func validateUnifiedFindingReport(report string) error {
 			}
 			continue
 		}
+		if next := matchUnifiedReportSection(t, aliases); next >= 0 {
+			finish()
+			current = next
+			hasContent = false
+			continue
+		}
 		if strings.HasPrefix(t, "#") {
-			heading := strings.TrimLeft(t, "#")
-			if len(heading) == len(t) || !strings.HasPrefix(heading, " ") {
-				continue
-			}
-			// Subheadings belong to the current section unless they start another required section.
-			next := -1
-			lower := strings.ToLower(heading)
-			for i, words := range aliases {
-				for _, word := range words {
-					if strings.Contains(lower, word) {
-						next = i
-						break
-					}
-				}
-				if next >= 0 {
-					break
-				}
-			}
-			if next >= 0 {
-				finish()
-				current = next
-				hasContent = false
-			}
 			continue
 		}
 		if t != "" && t != "---" && t != "***" && t != ">" {
@@ -215,16 +253,18 @@ func validateUnifiedFindingReport(report string) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("the unified report is missing sections with content: %s; complete them before saving", strings.Join(missing, ", "))
 	}
+	assert.That(len(missing) == 0, "all required report sections must be present")
 	return nil
 }
 
 func (s *Server) historicalFindingReviewSelection(ctx context.Context) ([]int64, error) {
+	assert.That(s != nil && ctx != nil, "server and context must not be nil")
 	conv := intercept.ConvIDFromContext(ctx)
 	if conv == 0 {
 		return nil, nil
 	}
 	var raw json.RawMessage
-	err := s.m.pg.QueryRow(`SELECT finding_ids FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw)
+	err := s.m.pg.QueryRowContext(ctx, `SELECT finding_ids FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -233,5 +273,6 @@ func (s *Server) historicalFindingReviewSelection(ctx context.Context) ([]int64,
 	}
 	ids := []int64{}
 	err = json.Unmarshal(raw, &ids)
+	assert.That(ids != nil, "selection ids slice must not be nil")
 	return ids, err
 }

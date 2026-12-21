@@ -1,12 +1,13 @@
 package db
 
 import (
-	"context"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// DBLog is one persisted backend log row from the server_logs table.
-type DBLog struct {
+// Log holds one persisted log row from server_logs.
+type Log struct {
 	ID        int64
 	CreatedAt time.Time
 	Level     string
@@ -14,19 +15,24 @@ type DBLog struct {
 	Text      string
 }
 
-// InsertLog appends one log line and returns its auto-assigned id.
+// InsertLog inserts one log line and returns its generated ID.
 func (d *DB) InsertLog(level, tag, text string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var id int64
-	err := d.QueryRowContext(context.Background(),
+	err := d.queryRowBG(
 		"INSERT INTO server_logs(level,tag,text) VALUES($1,$2,$3) RETURNING id",
 		level, tag, text,
 	).Scan(&id)
+	assert.That(err != nil || id > 0, "inserted log ID must be positive")
 	return id, err
 }
 
-// RecentLogs returns the most recent limit rows, oldest-first.
-func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
-	rows, err := d.QueryContext(context.Background(),
+// RecentLogs returns up to limit recent rows ordered from oldest to newest.
+func (d *DB) RecentLogs(limit int) (out []*Log, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
 		  ORDER BY id DESC
@@ -34,25 +40,31 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*DBLog
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
-		l := &DBLog{}
-		if err := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text); err != nil {
-			return nil, err
+		l := &Log{}
+		if scanErr := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, l)
 	}
-	// Reverse to oldest-first
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
+	reverseLogs(out)
+	assert.That(limit < 0 || len(out) <= limit, "recent logs cannot exceed limit")
 	return out, nil
 }
 
-// ListLogsBefore returns up to limit rows with id < beforeID, oldest-first.
-func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
-	rows, err := d.QueryContext(context.Background(),
+// ListLogsBefore returns up to limit rows with id less than beforeID, oldest first.
+func (d *DB) ListLogsBefore(beforeID int64, limit int) (out []*Log, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
 		  WHERE id < $1
@@ -61,18 +73,30 @@ func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*DBLog
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
-		l := &DBLog{}
-		if err := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text); err != nil {
-			return nil, err
+		l := &Log{}
+		if scanErr := rows.Scan(&l.ID, &l.CreatedAt, &l.Level, &l.Tag, &l.Text); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, l)
 	}
-	// Reverse to oldest-first
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
+	reverseLogs(out)
+	assert.That(limit < 0 || len(out) <= limit, "paged logs cannot exceed limit")
 	return out, nil
+}
+
+func reverseLogs(items []*Log) {
+	n := len(items)
+	for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	assert.That(len(items) == n, "reversing logs must preserve length")
 }

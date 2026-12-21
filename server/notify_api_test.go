@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/notify"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/alerts"
 )
 
 // This file covers the end-to-end behaviour of notifications: finding persisted → event → fan-out → real HTTP send.
@@ -48,7 +48,7 @@ func newNotifyFixture(t *testing.T) *notifyFixture {
 	// All fake receivers in this file run on 127.0.0.1, while delivery rejects loopback addresses by default
 	// (to keep SSRF from reaching same-host services and cloud metadata). The tests turn this switch on explicitly;
 	// the "reject by default" guard is covered by ssrf_test.go in the notify package.
-	t.Setenv(notify.AllowLocalTargetsEnv, "1")
+	t.Setenv(alerts.AllowLocalTargetsEnv, "1")
 	s, _, request := trafficEvidenceServer(t)
 	pg := s.m.pg
 
@@ -231,7 +231,7 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "realtime delivery",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	f.record(t, "SQL injection", "high")
@@ -261,7 +261,7 @@ func TestNotifyChannelAPIMasksSecretsAndPreservesOnUpdate(t *testing.T) {
 	f := newNotifyFixture(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "masking case",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": "https://oapi.dingtalk.com/robot/send?access_token=abc123456", "secret": "SECabcdef123456"},
 	})
 
@@ -295,7 +295,7 @@ func TestNotifyChannelAPIMasksSecretsAndPreservesOnUpdate(t *testing.T) {
 	if mine == nil {
 		t.Fatal("newly created channel is missing from the list")
 	}
-	if !notify.IsMasked(fmt.Sprint(mine.Config["webhook"])) || !notify.IsMasked(fmt.Sprint(mine.Config["secret"])) {
+	if !alerts.IsMasked(fmt.Sprint(mine.Config["webhook"])) || !alerts.IsMasked(fmt.Sprint(mine.Config["secret"])) {
 		t.Fatalf("credential fields should be masked values: %v", mine.Config)
 	}
 	if len(mine.SecretKeys) == 0 {
@@ -348,10 +348,10 @@ func TestNotifyChannelAPICreateValidation(t *testing.T) {
 		wantSub string
 	}{
 		{"invalid type", map[string]any{"name": "x", "kind": "nope", "config": map[string]any{}}, "invalid channel type"},
-		{"missing name", map[string]any{"kind": notify.KindDingTalk, "config": map[string]any{"webhook": "https://e.com/h"}}, "missing channel name"},
-		{"missing webhook", map[string]any{"name": "x", "kind": notify.KindDingTalk, "config": map[string]any{}}, "Webhook"},
-		{"invalid webhook scheme", map[string]any{"name": "x", "kind": notify.KindDingTalk, "config": map[string]any{"webhook": "file:///etc/passwd"}}, "invalid Webhook URL"},
-		{"invalid mode", map[string]any{"name": "x", "kind": notify.KindDingTalk, "mode": "sometimes", "config": map[string]any{"webhook": "https://e.com/h"}}, "invalid delivery mode"},
+		{"missing name", map[string]any{"kind": alerts.KindDingTalk, "config": map[string]any{"webhook": "https://e.com/h"}}, "missing channel name"},
+		{"missing webhook", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "config": map[string]any{}}, "Webhook"},
+		{"invalid webhook scheme", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "config": map[string]any{"webhook": "file:///etc/passwd"}}, "invalid Webhook URL"},
+		{"invalid mode", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "mode": "sometimes", "config": map[string]any{"webhook": "https://e.com/h"}}, "invalid delivery mode"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -375,7 +375,7 @@ func TestNotifyFilterBlocksBelowThreshold(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "critical only",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 		"filter": map[string]any{"min_severity": "critical"},
 	})
@@ -401,7 +401,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "digest delivery",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"mode":   db.NotifyModeDigest,
 		"config": map[string]any{"webhook": hook.URL},
 	})
@@ -450,7 +450,7 @@ func TestNotifyDisabledChannelDoesNotSend(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":    "disabled channel",
-		"kind":    notify.KindDingTalk,
+		"kind":    alerts.KindDingTalk,
 		"enabled": false,
 		"config":  map[string]any{"webhook": hook.URL},
 	})
@@ -472,7 +472,7 @@ func TestNotifyStatusChangeDelivery(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "status-change subscription",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 		"filter": map[string]any{"on_status_change": true},
 	})
@@ -502,7 +502,7 @@ func TestNotifyStatusChangeSuppressedByDefault(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "no status-change subscription",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	finding := f.record(t, "not subscribed to changes", "high")
@@ -515,7 +515,7 @@ func TestNotifyStatusChangeSuppressedByDefault(t *testing.T) {
 	var n int
 	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id
-WHERE d.channel_id=$1 AND e.kind=$2`, chID, notify.EventFindingStatusChanged).Scan(&n); err != nil {
+WHERE d.channel_id=$1 AND e.kind=$2`, chID, alerts.EventFindingStatusChanged).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
@@ -528,7 +528,7 @@ func TestNotifyTestMessageEndpoint(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "test send",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	if r := f.request("POST", fmt.Sprintf("/api/notify/channels/%d/test", chID), ""); r.Code != 200 {
@@ -544,7 +544,7 @@ func TestNotifyTestMessageEndpoint(t *testing.T) {
 	// When the configuration is broken, the channel's original error should be returned to the user as is.
 	badID := f.createChannel(t, map[string]any{
 		"name":   "bad address",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": "http://127.0.0.1:1/hook"},
 	})
 	if r := f.request("POST", fmt.Sprintf("/api/notify/channels/%d/test", badID), ""); r.Code != 502 {
@@ -557,7 +557,7 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 	// Point at an address that is bound to fail, to produce a failed delivery.
 	chID := f.createChannel(t, map[string]any{
 		"name":   "failure retry",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": "http://127.0.0.1:1/hook"},
 	})
 	f.record(t, "delivery that will fail", "high")
@@ -639,8 +639,8 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(r.Body.Bytes(), &meta); err != nil {
 		t.Fatal(err)
 	}
-	if len(meta.Kinds) != len(notify.Kinds()) {
-		t.Fatalf("meta should list all %d channels, got %d", len(notify.Kinds()), len(meta.Kinds))
+	if len(meta.Kinds) != len(alerts.Kinds()) {
+		t.Fatalf("meta should list all %d channels, got %d", len(alerts.Kinds()), len(meta.Kinds))
 	}
 	for _, k := range meta.Kinds {
 		if len(k.SecretKeys) == 0 {
@@ -682,7 +682,7 @@ func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "back-link",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	finding := f.record(t, "finding with back-link", "high")
@@ -706,7 +706,7 @@ func TestNotifyNoDeepLinkWithoutBaseURL(t *testing.T) {
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "no back-link",
-		"kind":   notify.KindDingTalk,
+		"kind":   alerts.KindDingTalk,
 		"config": map[string]any{"webhook": hook.URL},
 	})
 	f.record(t, "finding without back-link", "high")
@@ -736,7 +736,7 @@ func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 	// Use WeCom: its markdown limit of 4096 bytes is the tightest of the six channels.
 	chID := f.createChannel(t, map[string]any{
 		"name":   "segmented digest",
-		"kind":   notify.KindWeCom,
+		"kind":   alerts.KindWeCom,
 		"mode":   db.NotifyModeDigest,
 		"config": map[string]any{"webhook": hook.URL},
 	})

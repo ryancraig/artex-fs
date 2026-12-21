@@ -20,14 +20,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/intercept/jev"
-	"github.com/Autumn-27/artex/llmpool"
-	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/artex/report"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/intercept"
+	"github.com/ryancraig/lantern/intercept/jev"
+	"github.com/ryancraig/lantern/internal/authz"
+	cueschema "github.com/ryancraig/lantern/internal/schema"
+	"github.com/ryancraig/lantern/llmpool"
+	"github.com/ryancraig/lantern/llmrec"
+	"github.com/ryancraig/lantern/report"
+	"github.com/ryancraig/lantern/traffic"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -51,8 +53,15 @@ type Server struct {
 	lastCPUAt  time.Time
 
 	skillDir  string // root directory for skill subdirectories
-	jwtKey    []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	keyDir    string // directory holding jwt.key and restore HMAC outside dataDir
+	jwtKey    []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 	basicAuth basicAuthGate
+
+	validator        *cueschema.Validator
+	authLimiter      *ipRateLimiter
+	authMode         authz.Mode
+	acpAuth          *authz.ACPAdapter
+	allowUnsafeAdmin bool
 
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.
 	mcpStoreOverride mcpStore
@@ -143,8 +152,11 @@ type Server struct {
 	proxyPoolTickMu   sync.Mutex
 	// proxyProbe is injectable for deterministic reconnect race tests. Production
 	// servers leave it nil and use probeEgress directly.
-	proxyProbe func(context.Context, string, string, []string, time.Duration) egressProbeResult
-	side       *sideQuestionState
+	proxyProbe   func(context.Context, string, string, []string, time.Duration) egressProbeResult
+	side         *sideQuestionState
+	runtimeHooks agent.RuntimeHooks
+	restart      restartSignal
+	logs         *logSinkT
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -176,12 +188,23 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, keyDir: keyDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1)}
+	if v, verr := cueschema.New(); verr != nil {
+		log.Fatalf("[schema] compile CUE contracts: %v", verr)
+	} else {
+		s.validator = v
+	}
+	if herr := s.initHardeningFromEnv(); herr != nil {
+		log.Fatalf("[auth] hardening config: %v", herr)
+	}
+	if serr := s.SeedAdminPasswordFromEnv(); serr != nil {
+		log.Fatalf("[auth] bootstrap password: %v", serr)
+	}
 	m.SetTaskControlMutex(&s.concMu)
 	s.initSideQuestions()
 	if m.pg != nil {
@@ -215,63 +238,15 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	})
 	s.engine.SetProxyFailureHandler(s.handleProxyFailure)
 	if m.traffic != nil {
-		m.traffic.SetUpstreamFailureHandler(s.handleProxyTrafficFailure)
+		m.traffic.SetUpstreamFailureHandler(serverTrafficUpstreamObserver{server: s})
 	}
 	// Wire DB-stored prompt templates into the agents (new design §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
-		agent.OpsecEnabled = func() bool { return m.pg.GetBool(settingOpsecEnabled, false) }
-		agent.PromptOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil {
-				return "", false
-			}
-			t, err := m.pg.CurrentPrompt(a.ID)
-			if err != nil || t == "" {
-				return "", false
-			}
-			if key == "reporter" && m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot) {
-				t += `
-
-[Report step screenshots are enabled]
-				When writing the report, for every HTTP page that actually appears in a reproduction step and is still reachable, capture page evidence with the browser MCP's browser_navigate and browser_take_screenshot. Navigate only to target URLs that appear in the finding's evidence; do not widen the test scope yourself. Save the screenshots to the findings/screenshots/ directory under the current working directory, with file names of the form finding-<finding_id>-step-<n>.png; after confirming that the file exists, add a Markdown image in the corresponding step, **always using the workspace-relative path**: ![Step <n> screenshot](findings/screenshots/finding-<finding_id>-step-<n>.png). Absolute paths, workspace:// and file:// are forbidden, and relative and absolute paths must not be mixed; every screenshot in the report must use this one format. When a screenshot fails, say so truthfully; do not use a placeholder image or pass off a description of a screenshot as an image.`
-			}
-			return t, true
-		}
-		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
-		agent.WrapupOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupPrompt == "" {
-				return "", false
-			}
-			return a.WrapupPrompt, true
-		}
-		// Wire DB-stored wrap-up turn budgets. 0 / missing → built-in per-agent default.
-		agent.WrapupMaxTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.WrapupMaxTurns, true
-		}
-		// Wire DB-stored TASK-TIMEOUT wrap-up prompt/turns (worker/planner). Empty/0 → default.
-		agent.WrapupTaskTimeoutOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupPrompt == "" {
-				return "", false
-			}
-			return a.TaskTimeoutWrapupPrompt, true
-		}
-		agent.WrapupTaskTimeoutTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.TaskTimeoutWrapupMaxTurns, true
-		}
-		wireAgentAugment(m.pg, s.skillDir, m.dir, s.hostTools) // assemble visible skills/MCP + traffic/orchestration host tools into the agent tool set
 		domainReg := buildDomainReg(m.Assets())
-		wireTools(m.pg, domainReg) // built-in tools table: filter by agent + override description/schema + inject defaults
+		s.runtimeHooks = newServerRuntimeHooks(m.pg, s.skillDir, m.dir, s.hostTools, domainReg, s.credentialWake)
+		s.ctx = agent.WithRuntimeHooks(s.ctx, s.runtimeHooks)
+		seedTools(m.pg)            // built-in tools table: seed catalog (first-insert only)
 		seedPrompts(m.pg)          // seed built-in agents' default prompt bodies into agent_prompts (only when empty)
 		s.seedOrchestrationTools() // seed the P2 cross-task orchestration tools into the tools table (bindable per agent)
 		if err := s.seedFindingRetester(); err != nil {
@@ -289,7 +264,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
-		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
+		s.logs = activeLogSink()
+		s.logs.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {
@@ -314,12 +290,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	if m.pg != nil {
-		agent.CredentialRecorded = func() {
-			select {
-			case s.credentialWake <- struct{}{}:
-			default:
-			}
-		}
 		s.seedCredentialProcessor()
 		go s.runCredentialProcessor()
 	}
@@ -533,7 +503,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -563,12 +533,12 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. Chat always uses the active profile.
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	s.chatAgent.SetProxyProvider(s.m.ProxyAddr)
+	s.chatAgent.SetProxyProvider(managerProxyAddr{m: s.m})
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
-	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
-	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
-	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
+	s.chatAgent.SetNonStreaming(agent.StaticBool(!cfg.Stream))
+	s.chatAgent.SetMaxTokens(agent.StaticInt(cfg.MaxTokens))
+	s.chatAgent.SetNoaEnabled(managerNoaEnabled{m: s.m}) // experimental: noa context compaction (read per run)
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmOn = true
@@ -726,7 +696,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		return nil, agent.Config{}, false
 	}
 	if profile != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m)
 		prov = bindSideProvider(prov, cfg, id, profile.Name)
 	}
 	s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg, jev: false}
@@ -767,12 +737,12 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	ca.SetProxyProvider(s.m.ProxyAddr)
+	ca.SetProxyProvider(managerProxyAddr{m: s.m})
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
-	ca.SetNonStreaming(nonStreamingResolver(cfg))
-	ca.SetMaxTokens(maxTokensResolver(cfg))
-	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
+	ca.SetNonStreaming(agent.StaticBool(!cfg.Stream))
+	ca.SetMaxTokens(agent.StaticInt(cfg.MaxTokens))
+	ca.SetNoaEnabled(managerNoaEnabled{m: s.m}) // experimental: noa context compaction (read per run)
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
 		ca = ex
@@ -826,16 +796,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
-
-	// One-click update from the UI. These go through the default JWT auth (auth.go only
-	// exempts /api/auth/* and /api/health), so these endpoints that modify the program
-	// itself naturally require login.
-	mux.HandleFunc("GET /api/update/settings", s.getUpdateSettings)
-	mux.HandleFunc("PUT /api/update/settings", s.putUpdateSettings)
-	mux.HandleFunc("GET /api/update/check", s.updateCheck)
-	mux.HandleFunc("POST /api/update/apply", s.updateApply)
-	mux.HandleFunc("POST /api/update/rollback", s.updateRollback)
-	mux.HandleFunc("GET /api/update/stream", s.updateStream)
 
 	// One-click backup / restore (data migration). A restore replaces all data and restarts, so it is likewise open only to a logged-in administrator.
 	mux.HandleFunc("GET /api/system/backup/status", s.backupStatus)
@@ -1183,13 +1143,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // cumulative token usage of the fallback approval
 
-	// /api/* goes through CORS + JWT; everything else is served by the embedded
-	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
-	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	// /api/* goes through hardened headless middleware and auth; all other non-/mcp paths return JSON 404.
+	api := s.hardenAPI(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
-	root.Handle("/", s.webuiHandler())
+	root.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeErr(w, http.StatusNotFound, "not found")
+	})
 	// /mcp sits outside the Basic Auth gate on purpose: an external MCP client has
 	// one Authorization header and it carries the access token, so it could never
 	// satisfy both. The endpoint authenticates with access tokens only.
@@ -1366,7 +1326,7 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#SetActiveTaskRequest", &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1393,12 +1353,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err != nil {
 		writeErr(w, 400, err.Error())
-		return
-	}
-	if req.Action != "pause" && req.Action != "resume" {
-		writeErr(w, 400, "action must be pause|resume")
 		return
 	}
 	result, err := s.applyTaskControl(t, req.Action)
@@ -1830,8 +1786,8 @@ type taskCreateError struct {
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#CreateTaskRequest", &req); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	t, cerr := s.createTaskFromRequest(req)
@@ -1839,6 +1795,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, cerr.Status, cerr.Msg)
 		return
 	}
+	s.auditLog("task_created", r, http.StatusCreated, t.ID)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 
@@ -2428,7 +2385,7 @@ func normFilter(v string) string {
 
 // resolveFindingAssets loads every asset anchored by the given findings, keyed by
 // id, so each finding DTO can render its assets' labels.
-func (s *Server) resolveFindingAssets(fs []*db.DBFinding) map[int64]*db.Asset {
+func (s *Server) resolveFindingAssets(fs []*db.Finding) map[int64]*db.Asset {
 	var ids []int64
 	for _, f := range fs {
 		ids = append(ids, f.AssetIDs...)
@@ -2631,6 +2588,43 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
+	case "sarif":
+		opts := report.SARIFOptions{
+			ToolVersion: BuildVersion,
+			TaskID:      strings.TrimSpace(q.Get("task_id")),
+			GeneratedAt: now,
+		}
+		if p, ok := authz.PrincipalFromContext(r.Context()); ok {
+			opts.Delegator = p.Delegator
+			opts.Actor = p.Actor
+			opts.SessionID = p.SessionID
+		}
+		sarifBytes, serr := report.FindingsSARIF(fs, opts)
+		if serr != nil {
+			writeErr(w, 500, serr.Error())
+			return
+		}
+		setDownload("application/sarif+json; charset=utf-8", "findings-"+stamp+".sarif.json")
+		_, _ = w.Write(sarifBytes)
+	case "envelope":
+		eOpts := report.EnvelopeOptions{
+			TaskID:      strings.TrimSpace(q.Get("task_id")),
+			GeneratedAt: now,
+		}
+		if p, ok := authz.PrincipalFromContext(r.Context()); ok {
+			eOpts.Attribution = &report.ActorAttribution{
+				Delegator: p.Delegator,
+				Actor:     p.Actor,
+				SessionID: p.SessionID,
+			}
+		}
+		envBytes, eerr := report.BuildPentestReport(fs, eOpts)
+		if eerr != nil {
+			writeErr(w, 500, eerr.Error())
+			return
+		}
+		setDownload("application/json; charset=utf-8", "findings-"+stamp+".report.json")
+		_, _ = w.Write(envBytes)
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}
@@ -3513,7 +3507,11 @@ func (s *Server) conversationTokens(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	limit := atoiDefault(r.URL.Query().Get("limit"), 500)
-	lines, cursor := logSink.recent(since, limit)
+	sink := s.logs
+	if sink == nil {
+		sink = activeLogSink()
+	}
+	lines, cursor := sink.recent(since, limit)
 	writeJSON(w, 200, map[string]any{"items": lines, "cursor": cursor})
 }
 
@@ -3532,7 +3530,7 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	// If no before given, return the most recent DB rows (mirrors ring restore).
 	var (
-		rows []*db.DBLog
+		rows []*db.Log
 		err  error
 	)
 	if before <= 0 {
@@ -3571,14 +3569,19 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch, unsub := logSink.subscribe()
-	defer unsub()
+	sink := s.logs
+	if sink == nil {
+		sink = activeLogSink()
+	}
+	sub := sink.subscribe()
+	defer sub.Close()
+	ch := sub.Events
 	send := func(l LogLine) {
 		b, _ := json.Marshal(l)
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	lines, cursor := logSink.recent(since, 1000)
+	lines, cursor := sink.recent(since, 1000)
 	for _, l := range lines {
 		send(l)
 	}
@@ -3645,8 +3648,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
 	// overlap by skipping channel events whose id was already replayed.
-	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
-	defer unsub()
+	sub := s.engine.Broadcaster().Subscribe(t.ID)
+	defer sub.Close()
+	ch := sub.Events
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
@@ -4668,19 +4672,21 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			// emit every step (thinking/tool_use/tool_result/text/result) so the main
 			// agent session shows its work live, like worker/planner. The final answer
 			// is the captured "result" step — no separate reply emit (would duplicate).
-			emit := func(rec db.Activity) {
-				rec.MainSeg = segPtr
-				s.engine.emitActivity(t, rec)
-			}
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-			resume := func() { s.reviveTask(t) } // set_goals adds a goal → pull the task back to running
+			cb := agent.MainChatCallbacks{
+				Emit:       mainChatEmitter{e: s.engine, t: t, seg: segPtr},
+				Notify:     taskNotifier{t: t},
+				Resume:     mainTaskResumer{s: s, t: t},
+				NotifyGoal: taskNotifier{t: t},
+				NotifyHint: taskNotifier{t: t},
+			}
 			// Append the list of uploaded attachments' ABSOLUTE paths to the message sent to the
 			// agent, which then opens the files with Read/Bash. taskDir = the agent's working dir
 			// (CWD), consistent with where chatUpload writes and with ensureRunDir.
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			_, err := ma.Chat(s.withRuntimeHooks(ctx), maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, cb)
 			s.engine.EndLLMCall(t.ID)
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "(main agent error: " + err.Error() + ")", MainSeg: segPtr})
@@ -4839,4 +4845,14 @@ func atoiDefault(s string, d int) int {
 		return n
 	}
 	return d
+}
+
+type serverTrafficUpstreamObserver struct {
+	server *Server
+}
+
+func (o serverTrafficUpstreamObserver) OnUpstreamFailure(err error) {
+	if o.server != nil {
+		o.server.handleProxyTrafficFailure(err)
+	}
 }

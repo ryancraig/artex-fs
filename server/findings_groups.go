@@ -9,7 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 const maxFindingFollowUpRunes = 4000
@@ -22,17 +23,16 @@ func findingPaginationParam(raw string, fallback, upperBound int) int {
 	if upperBound > 0 && value > upperBound {
 		value = upperBound
 	}
+	assert.That(value > 0 || fallback <= 0, "pagination value must respect fallback")
 	return value
 }
 
-// findingFilterFromQuery builds the shared findings filter from a request's
-// query string. List / groups / asset tree / export share this parser; add new filters only here.
+// findingFilterFromQuery builds the shared findings filter from query values.
 func findingFilterFromQuery(q url.Values) db.FindingFilter {
 	return db.FindingFilter{
-		Severity:  normFilter(q.Get("severity")),
-		Status:    normFilter(q.Get("status")),
-		VulnClass: normFilter(q.Get("vulnclass")),
-		// task_id (separate from the task parameter, which switches to the "by task node" branch): filters the global table by task.
+		Severity:      normFilter(q.Get("severity")),
+		Status:        normFilter(q.Get("status")),
+		VulnClass:     normFilter(q.Get("vulnclass")),
 		TaskID:        normFilter(q.Get("task_id")),
 		Query:         q.Get("q"),
 		Sort:          q.Get("sort"),
@@ -43,22 +43,21 @@ func findingFilterFromQuery(q url.Values) db.FindingFilter {
 	}
 }
 
-// findingAssetTree serves the "by asset" view's left-hand tree: every asset that
-// carries at least one matching finding, plus the ancestors needed to place it.
+// findingAssetTree serves the asset tree for all assets that match the filter.
 func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tree, err := s.m.pg.BuildFindingAssetTree(findingFilterFromQuery(r.URL.Query()))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(tree != nil, "finding asset tree must not be nil")
 	writeJSON(w, 200, tree)
 }
 
-// findingGroups serves the task-group page used by the global findings view.
-// Findings inside a group continue to use the existing flat findings endpoint,
-// preserving dashboard/export clients and giving every expanded group its own
-// independent page cursor.
+// findingGroups serves the paged task-group summary for the global findings list.
 func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	q := r.URL.Query()
 	page := findingPaginationParam(q.Get("page"), 1, 0)
 	limit := findingPaginationParam(q.Get("limit"), 10, 100)
@@ -67,9 +66,6 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// PostgreSQL owns paused/queued persistence. The live engine adds the same
-	// derived running/idle view used by task DTOs, so finding groups do not lag
-	// behind the task list while an Agent is actively executing.
 	if s.engine != nil {
 		for i := range groups {
 			if groups[i].TaskID == nil {
@@ -82,6 +78,7 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	assert.That(total >= 0 && findingTotal >= 0, "group totals must be non-negative")
 	writeJSON(w, 200, map[string]any{
 		"items":         groups,
 		"total":         total,
@@ -91,15 +88,8 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// deepenFinding creates a high-priority human Worker intent under the finding's
-// original task. The DB write validates and links the live finding node; task
-// admission then revives or queues the task through the shared concurrency path.
-func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
-	id := int64(atoiDefault(r.PathValue("id"), 0))
-	if id <= 0 {
-		writeErr(w, 400, "bad finding id")
-		return
-	}
+func decodeDeepenFindingRequest(w http.ResponseWriter, r *http.Request) (string, int, string) {
+	assert.That(w != nil && r != nil, "writer and request must not be nil")
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
 		Description string `json:"description"`
@@ -107,38 +97,58 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+			return "", http.StatusRequestEntityTooLarge, "request body too large"
 		}
-		return
+		return "", http.StatusBadRequest, "bad json: " + err.Error()
 	}
 	description := strings.TrimSpace(req.Description)
 	switch {
 	case description == "":
-		writeErr(w, 400, "description is required")
-		return
+		return "", 400, "description is required"
 	case utf8.RuneCountInString(description) > maxFindingFollowUpRunes:
-		writeErr(w, 400, fmt.Sprintf("description must be at most %d characters", maxFindingFollowUpRunes))
-		return
+		return "", 400, fmt.Sprintf("description must be at most %d characters", maxFindingFollowUpRunes)
 	}
+	assert.That(description != "", "deepen description must not be empty")
+	return description, 0, ""
+}
 
+func (s *Server) resolveFindingOriginTask(id int64) (*db.Finding, *Task, int, string) {
+	assert.That(s != nil && id > 0, "server and finding id must be valid")
 	finding, err := s.m.pg.GetFinding(id)
 	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+		return nil, nil, 500, err.Error()
 	}
 	if finding == nil {
-		writeErr(w, 404, "finding not found")
-		return
+		return nil, nil, 404, "finding not found"
 	}
 	if finding.TaskID == nil || finding.NodeID == nil {
-		writeErr(w, 409, "finding origin task or node is no longer available")
-		return
+		return nil, nil, 409, "finding origin task or node is no longer available"
 	}
 	t, ok := s.m.Task(i64s(*finding.TaskID))
 	if !ok || t == nil {
-		writeErr(w, 409, "finding origin task is no longer available")
+		return nil, nil, 409, "finding origin task is no longer available"
+	}
+	assert.That(finding.NodeID != nil && t.ID != "", "finding origin task and node must be valid")
+	return finding, t, 0, ""
+}
+
+// deepenFinding adds a high-priority follow-up worker intent under the finding's
+// source task and revives or queues the task.
+func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
+	id := int64(atoiDefault(r.PathValue("id"), 0))
+	if id <= 0 {
+		writeErr(w, 400, "bad finding id")
+		return
+	}
+	description, status, msg := decodeDeepenFindingRequest(w, r)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	finding, t, taskStatus, taskMsg := s.resolveFindingOriginTask(id)
+	if taskStatus != 0 {
+		writeErr(w, taskStatus, taskMsg)
 		return
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
@@ -170,18 +180,13 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// The audit row committed atomically with the intent. Publish that exact row;
-	// emitActivity would insert a second copy and break DB/SSE correspondence.
 	s.engine.Broadcaster().Publish(t.ID, audit)
 	s.engine.touch(t.ID)
-	// Admission can wake a Worker immediately. Report the persisted intent state
-	// observed at response time instead of always claiming it is still open. The
-	// task-level queued flag remains separate because a queued task intentionally
-	// keeps its Worker intent open until it receives a concurrency slot.
 	state := "open"
 	if current, stateErr := t.Store.GetNode(intentID); stateErr == nil && current != nil {
 		state = current.State
 	}
+	assert.That(intentID > 0, "follow-up intent id must be positive")
 	writeJSON(w, 200, map[string]any{
 		"task_id":   t.ID,
 		"intent_id": i64s(intentID),

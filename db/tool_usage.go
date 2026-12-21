@@ -1,7 +1,8 @@
 package db
 
-// ToolUsage is one catalog tool invocation. It stores attribution dimensions only:
-// tool arguments and results are deliberately excluded from the ledger.
+import "github.com/ryancraig/lantern/internal/assert"
+
+// ToolUsage records one catalog tool invocation without arguments or outputs.
 type ToolUsage struct {
 	ToolKey       string `json:"tool_key"`
 	AgentKey      string `json:"agent_key"`
@@ -11,10 +12,12 @@ type ToolUsage struct {
 	SessionID     string `json:"session_id"`
 }
 
-// InsertToolUsage appends one ledger row. Runtime callers treat metering as
-// best-effort so a statistics failure never interrupts the tool itself.
+// InsertToolUsage appends one tool usage record.
 func (d *DB) InsertToolUsage(u *ToolUsage) error {
-	_, err := d.Exec(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(u != nil, "tool usage record must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`
 INSERT INTO tool_usage(tool_key, agent_key, task_id, exploration_id, intent_id, session_id)
 VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''))`,
 		u.ToolKey, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID),
@@ -22,28 +25,33 @@ VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''))`,
 	return err
 }
 
-// ToolUsageCounts returns invocation totals keyed by catalog tool key. Entries
-// without calls are absent; API callers merge the result into the tools catalog.
-func (d *DB) ToolUsageCounts() (map[string]int, error) {
-	rows, err := d.Query(`
+// ToolUsageCounts returns total invocation counts by catalog tool key.
+func (d *DB) ToolUsageCounts() (out map[string]int, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT tool_key, COUNT(*)
 FROM tool_usage
 GROUP BY tool_key`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[string]int{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = map[string]int{}
 	for rows.Next() {
 		var key string
 		var calls int
-		if err := rows.Scan(&key, &calls); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&key, &calls); scanErr != nil {
+			return nil, scanErr
 		}
 		out[key] = calls
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
 	archived, err := d.archivedTaskAggregates()
 	if err != nil {
@@ -54,5 +62,6 @@ GROUP BY tool_key`)
 			out[key] += calls
 		}
 	}
+	assert.That(out != nil, "tool usage counts map must not be nil")
 	return out, nil
 }

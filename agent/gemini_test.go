@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/ryancraig/lantern/llmrec"
 )
 
 func TestConfigFromGeminiAndBaseURLNormalization(t *testing.T) {
@@ -60,13 +60,13 @@ func TestConfigFromGeminiAndBaseURLNormalization(t *testing.T) {
 }
 
 func TestFromEnvGemini(t *testing.T) {
-	t.Setenv("ARTEX_LLM_PROVIDER", "")
+	t.Setenv("LANTERN_LLM_PROVIDER", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GEMINI_API_KEY", "AIza-env-key")
 	t.Setenv("GOOGLE_API_KEY", "")
-	t.Setenv("ARTEX_LLM_MODEL", "")
-	t.Setenv("ARTEX_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
+	t.Setenv("LANTERN_LLM_MODEL", "")
+	t.Setenv("LANTERN_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
 
 	c, ok := FromEnv()
 	if !ok {
@@ -80,39 +80,130 @@ func TestFromEnvGemini(t *testing.T) {
 	}
 }
 
-func TestGeminiStreamThinkingToolCallsAndReplay(t *testing.T) {
-	var requests []string
-	var paths []string
+func startGeminiStreamMockServer(t *testing.T, requests, paths *[]string) *httptest.Server {
+	t.Helper()
 	turn := 0
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("x-goog-api-key") != "AIza-secret" {
 			t.Errorf("missing x-goog-api-key header: %q", r.Header.Get("x-goog-api-key"))
 		}
-		b, _ := io.ReadAll(r.Body)
-		requests = append(requests, string(b))
-		paths = append(paths, r.URL.RequestURI())
+		b, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read request body: %v", readErr)
+		}
+		*requests = append(*requests, string(b))
+		*paths = append(*paths, r.URL.RequestURI())
 		turn++
 
 		w.Header().Set("content-type", "text/event-stream")
 		if turn == 1 {
-			// Turn 1: thought delta + functionCall carrying thoughtSignature (no wire id)
+			// Turn 1 returns a thought delta and a functionCall with thoughtSignature.
 			sse := strings.Join([]string{
 				`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"checking host","thought":true}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":0,"thoughtsTokenCount":12,"cachedContentTokenCount":40}}`,
 				``,
 				`data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"id"}},"thoughtSignature":"sig-turn-1"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":8,"thoughtsTokenCount":12,"cachedContentTokenCount":40}}`,
 				``,
 			}, "\n")
-			_, _ = io.WriteString(w, sse)
+			if _, writeErr := io.WriteString(w, sse); writeErr != nil {
+				t.Errorf("write turn 1 sse: %v", writeErr)
+			}
 			return
 		}
-		// Turn 2: final text reply
-		sse := strings.Join([]string{
-			`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"uid=0(root)"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":150,"candidatesTokenCount":5,"thoughtsTokenCount":0}}`,
-			``,
-		}, "\n")
-		_, _ = io.WriteString(w, sse)
+		sse := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"uid=0(root)"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":150,"candidatesTokenCount":5,"thoughtsTokenCount":0}}` + "\n"
+		if _, writeErr := io.WriteString(w, sse); writeErr != nil {
+			t.Errorf("write turn 2 sse: %v", writeErr)
+		}
 	}))
+}
+
+func verifyGeminiTurn1WireBody(t *testing.T, raw string) {
+	t.Helper()
+	var wire1 map[string]any
+	if err := json.Unmarshal([]byte(raw), &wire1); err != nil {
+		t.Fatal(err)
+	}
+	gc := mustAsMap(t, wire1["generationConfig"])
+	if mustAsFloat64(t, gc["maxOutputTokens"]) != 2048 {
+		t.Fatalf("maxOutputTokens=%v", gc["maxOutputTokens"])
+	}
+	tc := mustAsMap(t, gc["thinkingConfig"])
+	if tc["includeThoughts"] != true || mustAsFloat64(t, tc["thinkingBudget"]) != 8192 {
+		t.Fatalf("thinkingConfig=%v", tc)
+	}
+	toolsList := mustAsSlice(t, wire1["tools"])
+	decls := mustAsSlice(t, mustAsMap(t, toolsList[0])["functionDeclarations"])
+	bashParams := mustAsMap(t, mustAsMap(t, decls[0])["parameters"])
+	if _, bad := bashParams["additionalProperties"]; bad {
+		t.Fatal("additionalProperties was not stripped")
+	}
+	if _, bad := bashParams["$schema"]; bad {
+		t.Fatal("$schema was not stripped")
+	}
+	cmdProp := mustAsMap(t, mustAsMap(t, bashParams["properties"])["command"])
+	if _, bad := cmdProp["format"]; bad {
+		t.Fatal("unsupported string format 'uri' was not stripped")
+	}
+	if reqFields := mustAsSlice(t, bashParams["required"]); len(reqFields) != 1 || reqFields[0] != "command" {
+		t.Fatalf("required=%v, want [command]", reqFields)
+	}
+	noopDecl := mustAsMap(t, decls[1])
+	if _, hasParams := noopDecl["parameters"]; hasParams {
+		t.Fatalf("zero-arg tool should omit parameters, got %v", noopDecl["parameters"])
+	}
+}
+
+func verifyGeminiTurn2Replay(t *testing.T, cfg Config, req1 llm.CompletionRequest, msg1 llm.Message, callID string, requests *[]string) {
+	t.Helper()
+	// Rebuild a fresh provider to verify signature replay across restart.
+	prov2, err := cfg.NewProvider()
+	if err != nil {
+		t.Fatalf("NewProvider 2: %v", err)
+	}
+	req2 := llm.CompletionRequest{
+		System: req1.System,
+		Messages: []llm.Message{
+			llm.UserText("who am i?"),
+			msg1,
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultText(callID, "uid=0(root)", false),
+			}},
+		},
+	}
+	acc2 := llm.NewAccumulator()
+	for ev, streamErr := range prov2.Stream(context.Background(), req2) {
+		if streamErr != nil {
+			t.Fatalf("turn 2 stream: %v", streamErr)
+		}
+		acc2.Add(ev)
+	}
+	if acc2.StopReason != "end_turn" || acc2.Message().Text() != "uid=0(root)" {
+		t.Fatalf("turn 2 stop=%q text=%q", acc2.StopReason, acc2.Message().Text())
+	}
+
+	var wire2 geminiReq
+	if err := json.Unmarshal([]byte((*requests)[1]), &wire2); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire2.Contents) != 3 {
+		t.Fatalf("contents len=%d, want 3", len(wire2.Contents))
+	}
+	modelPart := wire2.Contents[1].Parts[0]
+	if modelPart.FunctionCall == nil || modelPart.FunctionCall.Name != "bash" || modelPart.ThoughtSignature != "sig-turn-1" {
+		t.Fatalf("model turn functionCall mismatch: %+v", modelPart)
+	}
+	if modelPart.FunctionCall.ID != "" {
+		t.Fatalf("synthetic ID should not be sent on wire, got %q", modelPart.FunctionCall.ID)
+	}
+	userRespPart := wire2.Contents[2].Parts[0]
+	if userRespPart.FunctionResponse == nil || userRespPart.FunctionResponse.Name != "bash" || userRespPart.FunctionResponse.Response["output"] != "uid=0(root)" {
+		t.Fatalf("functionResponse mismatch: %+v", userRespPart)
+	}
+}
+
+func TestGeminiStreamThinkingToolCallsAndReplay(t *testing.T) {
+	var requests []string
+	var paths []string
+	srv := startGeminiStreamMockServer(t, &requests, &paths)
 	defer srv.Close()
 
 	cfg := ConfigFrom("gemini", "models/gemini-2.5-pro", srv.URL, "AIza-secret", "")
@@ -148,9 +239,9 @@ func TestGeminiStreamThinkingToolCallsAndReplay(t *testing.T) {
 
 	ctx, capt := llmrec.NewCapture(context.Background())
 	acc := llm.NewAccumulator()
-	for ev, err := range prov.Stream(ctx, req1) {
-		if err != nil {
-			t.Fatalf("turn 1 stream: %v", err)
+	for ev, streamErr := range prov.Stream(ctx, req1) {
+		if streamErr != nil {
+			t.Fatalf("turn 1 stream: %v", streamErr)
 		}
 		acc.Add(ev)
 	}
@@ -176,106 +267,36 @@ func TestGeminiStreamThinkingToolCallsAndReplay(t *testing.T) {
 		t.Fatalf("expected synthetic id, got %q", uses[0].ID)
 	}
 
-	// Verify turn 1 wire body: systemInstruction, sanitized tools, thinkingBudget for 2.5
-	var wire1 map[string]any
-	if err := json.Unmarshal([]byte(requests[0]), &wire1); err != nil {
-		t.Fatal(err)
-	}
-	gc := wire1["generationConfig"].(map[string]any)
-	if gc["maxOutputTokens"].(float64) != 2048 {
-		t.Fatalf("maxOutputTokens=%v", gc["maxOutputTokens"])
-	}
-	tc := gc["thinkingConfig"].(map[string]any)
-	if tc["includeThoughts"] != true || tc["thinkingBudget"].(float64) != 8192 {
-		t.Fatalf("thinkingConfig=%v", tc)
-	}
-	tools := wire1["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]any)
-	bashDecl := tools[0].(map[string]any)
-	bashParams := bashDecl["parameters"].(map[string]any)
-	if _, bad := bashParams["additionalProperties"]; bad {
-		t.Fatal("additionalProperties was not stripped")
-	}
-	if _, bad := bashParams["$schema"]; bad {
-		t.Fatal("$schema was not stripped")
-	}
-	cmdProp := bashParams["properties"].(map[string]any)["command"].(map[string]any)
-	if _, bad := cmdProp["format"]; bad {
-		t.Fatal("unsupported string format 'uri' was not stripped")
-	}
-	if reqFields := bashParams["required"].([]any); len(reqFields) != 1 || reqFields[0] != "command" {
-		t.Fatalf("required=%v, want [command]", reqFields)
-	}
-	noopDecl := tools[1].(map[string]any)
-	if _, hasParams := noopDecl["parameters"]; hasParams {
-		t.Fatalf("zero-arg tool should omit parameters, got %v", noopDecl["parameters"])
-	}
-
-	// Turn 2: rebuild a fresh provider (simulating restart / transcript resume) and
-	// verify thoughtSignature is still replayed via BlockThinking.Signature and
-	// functionResponse carries the matched tool name "bash".
-	prov2, err := cfg.NewProvider()
-	if err != nil {
-		t.Fatalf("NewProvider 2: %v", err)
-	}
-	req2 := llm.CompletionRequest{
-		System: req1.System,
-		Messages: []llm.Message{
-			llm.UserText("who am i?"),
-			msg1,
-			{Role: llm.RoleUser, Content: []llm.ContentBlock{
-				llm.ToolResultText(uses[0].ID, "uid=0(root)", false),
-			}},
-		},
-	}
-	acc2 := llm.NewAccumulator()
-	for ev, err := range prov2.Stream(context.Background(), req2) {
-		if err != nil {
-			t.Fatalf("turn 2 stream: %v", err)
-		}
-		acc2.Add(ev)
-	}
-	if acc2.StopReason != "end_turn" || acc2.Message().Text() != "uid=0(root)" {
-		t.Fatalf("turn 2 stop=%q text=%q", acc2.StopReason, acc2.Message().Text())
-	}
-
-	var wire2 geminiReq
-	if err := json.Unmarshal([]byte(requests[1]), &wire2); err != nil {
-		t.Fatal(err)
-	}
-	if len(wire2.Contents) != 3 {
-		t.Fatalf("contents len=%d, want 3", len(wire2.Contents))
-	}
-	modelPart := wire2.Contents[1].Parts[0]
-	if modelPart.FunctionCall == nil || modelPart.FunctionCall.Name != "bash" || modelPart.ThoughtSignature != "sig-turn-1" {
-		t.Fatalf("model turn functionCall mismatch: %+v", modelPart)
-	}
-	if modelPart.FunctionCall.ID != "" {
-		t.Fatalf("synthetic ID should not be sent on wire, got %q", modelPart.FunctionCall.ID)
-	}
-	userRespPart := wire2.Contents[2].Parts[0]
-	if userRespPart.FunctionResponse == nil || userRespPart.FunctionResponse.Name != "bash" || userRespPart.FunctionResponse.Response["output"] != "uid=0(root)" {
-		t.Fatalf("functionResponse mismatch: %+v", userRespPart)
-	}
+	verifyGeminiTurn1WireBody(t, requests[0])
+	verifyGeminiTurn2Replay(t, cfg, req1, msg1, uses[0].ID, &requests)
 }
 
-func TestGeminiCompleteAndThoughtSignatureCacheWithoutThoughtText(t *testing.T) {
-	var seen []geminiReq
+func startGeminiCompleteMockServer(t *testing.T, seen *[]geminiReq) *httptest.Server {
+	t.Helper()
 	turn := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body geminiReq
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
-		seen = append(seen, body)
+		*seen = append(*seen, body)
 		turn++
 		w.Header().Set("content-type", "application/json")
 		if turn == 1 {
-			// Gemini 3 style: functionCall carries wire id + thoughtSignature, NO thought text part.
-			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc_99","name":"lookup","args":{"k":"v"}},"thoughtSignature":"enc-sig-99"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":10}}`)
+			if _, err := io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc_99","name":"lookup","args":{"k":"v"}},"thoughtSignature":"enc-sig-99"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":10}}`); err != nil {
+				t.Errorf("write turn 1 response: %v", err)
+			}
 			return
 		}
-		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":15}}`)
+		if _, err := io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":15}}`); err != nil {
+			t.Errorf("write turn 2 response: %v", err)
+		}
 	}))
+}
+
+func TestGeminiCompleteAndThoughtSignatureCacheWithoutThoughtText(t *testing.T) {
+	var seen []geminiReq
+	srv := startGeminiCompleteMockServer(t, &seen)
 	defer srv.Close()
 
 	cfg := ConfigFrom("gemini", "gemini-3-pro", srv.URL, "AIza-test", "")
@@ -304,7 +325,7 @@ func TestGeminiCompleteAndThoughtSignatureCacheWithoutThoughtText(t *testing.T) 
 			msg1,
 			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("fc_99", "err text", true)}},
 		},
-		Thinking: "disabled", // compaction / judge override must suppress thinkingConfig
+		Thinking: "disabled",
 	})
 	if err != nil {
 		t.Fatalf("Complete 2: %v", err)
@@ -329,15 +350,18 @@ func TestGeminiTestConnectionAndQuota429(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1beta/models/gemini-2.5-flash:generateContent" {
 			w.Header().Set("content-type", "application/json")
-			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`)
+			if _, err := io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`); err != nil {
+				t.Errorf("write ok response: %v", err)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}`)
+		if _, err := io.WriteString(w, `{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}`); err != nil {
+			t.Errorf("write 429 response: %v", err)
+		}
 	}))
 	defer srv.Close()
 
-	// Non-streaming TestConnection
 	cfg := ConfigFrom("gemini", "gemini-2.5-flash", srv.URL, "AIza-test", "")
 	cfg.Stream = false
 	lat, reply, err := TestConnection(context.Background(), cfg)
@@ -348,7 +372,7 @@ func TestGeminiTestConnectionAndQuota429(t *testing.T) {
 		t.Fatalf("lat=%v reply=%q", lat, reply)
 	}
 
-	// Quota-exhausted 429 must be normalized to 402 and fail immediately without retries
+	// Transport converts quota 429 to 402 and stops without retries.
 	quotaCfg := ConfigFrom("gemini", "gemini-2.5-pro", srv.URL, "AIza-test", "")
 	quotaCfg.Retry.ConnectInterval = time.Millisecond
 	prov, err := quotaCfg.NewProvider()
@@ -384,22 +408,23 @@ func TestSanitizeGeminiSchemaEdgeCases(t *testing.T) {
 		},
 	}
 	got := sanitizeGeminiTopSchema(raw)
-	props := got["properties"].(map[string]any)
+	props := mustAsMap(t, got["properties"])
 
-	na := props["nullable_arr"].(map[string]any)
+	na := mustAsMap(t, props["nullable_arr"])
 	if na["type"] != "string" || na["nullable"] != true {
 		t.Fatalf("nullable_arr=%v", na)
 	}
-	ao := props["nullable_anyof"].(map[string]any)
+	ao := mustAsMap(t, props["nullable_anyof"])
 	if ao["type"] != "integer" || ao["format"] != "int64" || ao["nullable"] != true || ao["description"] != "opt int" {
 		t.Fatalf("nullable_anyof=%v", ao)
 	}
-	ba := props["bare_array"].(map[string]any)
+	ba := mustAsMap(t, props["bare_array"])
 	if items, ok := ba["items"].(map[string]any); !ok || items["type"] != "string" {
 		t.Fatalf("bare_array=%v", ba)
 	}
-	cf := props["const_field"].(map[string]any)
-	if cf["type"] != "string" || len(cf["enum"].([]string)) != 1 || cf["enum"].([]string)[0] != "fixed" {
+	cf := mustAsMap(t, props["const_field"])
+	enumVals, ok := cf["enum"].([]string)
+	if cf["type"] != "string" || !ok || len(enumVals) != 1 || enumVals[0] != "fixed" {
 		t.Fatalf("const_field=%v", cf)
 	}
 }

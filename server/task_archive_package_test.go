@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	pgdb "github.com/Autumn-27/artex/db"
+	pgdb "github.com/ryancraig/lantern/db"
 	"github.com/klauspost/compress/zstd"
 )
 

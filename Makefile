@@ -1,57 +1,121 @@
-IMAGE ?= failsafe-security/artex:v0.3.32-safe
-COMPOSE_BIN ?= $(shell if docker compose version >/dev/null 2>&1; then echo "docker compose"; else echo "docker-compose"; fi)
-COMPOSE ?= $(COMPOSE_BIN) --env-file .env.safe -f docker-compose.safe.yml
+# Lantern gates for GNU Make. zmake is the primary tool: the ZMakefile
+# declares the same targets in zmake syntax, and zmake reads it before this
+# file. make parity proves that the two files agree.
+#
+# make parity runs `make -n` on each target. A recipe line that holds
+# $(MAKE) runs even under -n, so no recipe calls $(MAKE). Use prerequisites.
 
-.PHONY: build up down logs ps verify shell test e2e clean
+.PHONY: help build test englishguard lint vet fix-check golangci semscope doc-lint shellcheck wiki parity vulncheck check image up down logs ps shell verify e2e clean
 
+GO ?= go
+GOLANGCI_LINT ?= golangci-lint
+SHELLCHECK ?= shellcheck
+SEMSCOPE ?= semscope
+LEXISCOPE ?= lexiscope
+OKFW ?= okfw
+ZMAKE ?= zmake
+GOVULNCHECK ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.1.4
+HELP_FILE := ZMakefile
+BIN_DIR := bin
+CMDS := $(sort $(notdir $(wildcard cmd/*)))
+IMAGE ?= infrashift/lantern:v0.1.0-dev
+COMPOSE_BIN ?= docker compose
+COMPOSE := $(COMPOSE_BIN) --env-file .env.safe -f docker-compose.safe.yml
+
+## help: list the targets
+help:
+	@grep -E '^## ' $(HELP_FILE) | sed -e 's/^## /  /'
+
+## build: compile each command in cmd/ to bin/
 build:
+	@mkdir -p $(BIN_DIR)
+	@for c in $(CMDS); do echo "build $$c"; CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags="-buildid=" -o $(BIN_DIR)/$$c ./cmd/$$c || exit 1; done
+	$(GO) build ./...
+
+## test: run the Go tests with the race detector
+test:
+	$(GO) test -race -count=1 ./...
+
+## englishguard: verify English-only shipped source
+englishguard:
+	$(GO) test -v ./internal/englishguard/...
+
+## lint: run go vet, go fix check, golangci-lint and shellcheck
+lint: vet fix-check golangci shellcheck
+
+## vet: run go vet
+vet:
+	$(GO) vet ./...
+
+## fix-check: fail if go fix -diff shows a change
+fix-check:
+	@out="$$($(GO) fix -diff ./... 2>&1)"; if [ -n "$$out" ]; then echo "$$out"; echo "go fix -diff: apply the changes with go fix ./..."; exit 1; fi; echo "go fix -diff: no changes"
+
+## golangci: run golangci-lint on clean packages
+golangci:
+	GOLANGCI_LINT="$(GOLANGCI_LINT)" scripts/lint-go.sh
+
+## semscope: check clean Go code against NASA Power of 10 rules
+semscope:
+	SEMSCOPE="$(SEMSCOPE)" scripts/lint-semscope.sh
+
+## doc-lint: check documentation and clean Go comments against ASD-STE100
+doc-lint:
+	LEXISCOPE="$(LEXISCOPE)" scripts/lint-docs.sh
+
+## shellcheck: lint repository shell scripts
+shellcheck:
+	$(SHELLCHECK) -x scripts/*.sh
+
+## wiki: validate the OKF wiki schema and conformance
+wiki:
+	$(OKFW) validate --all
+	$(OKFW) validate --okf
+
+## parity: prove that Makefile and ZMakefile agree
+parity:
+	ZMAKE_CMD="$(ZMAKE)" scripts/check-make-parity.sh
+
+## vulncheck: check dependencies against the Go vulnerability database
+vulncheck:
+	$(GOVULNCHECK) ./...
+
+## check: run every gate that does not need a container runtime
+check: build vet golangci semscope doc-lint wiki shellcheck parity englishguard
+
+## image: build the hardened container image from source
+image:
 	docker build -f Dockerfile.safe -t $(IMAGE) .
 
+## up: start the compose stack
 up:
 	$(COMPOSE) up -d --build
 
+## down: stop the compose stack
 down:
 	$(COMPOSE) down
 
+## logs: follow container logs
 logs:
-	$(COMPOSE) logs -f artex
+	$(COMPOSE) logs -f lantern
 
+## ps: list compose container status
 ps:
 	$(COMPOSE) ps
 
+## shell: open an isolated shell inside the container image
 shell:
 	docker run --rm -it --network none --entrypoint /bin/sh $(IMAGE)
 
+## verify: verify container supply chain, binary markers, and runtime tools
 verify:
-	docker run --rm --network none --shm-size=1g --entrypoint /bin/sh $(IMAGE) -c '\
-	  set -eu; \
-	  sha256sum /app/artex; \
-	  binary_strings=$$(mktemp); \
-	  trap '\''rm -f "$$binary_strings"'\'' EXIT HUP INT TERM; \
-	  strings /app/artex > "$$binary_strings"; \
-	  for m in verifyCaptcha tomicdd congdonglinux; do \
-	    if grep -q "$$m" "$$binary_strings"; then echo "FOUND: $$m"; exit 1; \
-	    else status=$$?; if [ "$$status" -ne 1 ]; then exit "$$status"; fi; \
-	      echo "absent: $$m"; fi; \
-	  done; \
-	  id; \
-	  node --version; \
-	  playwright-mcp --version; \
-	  playwright-cli --version; \
-	  node -e "const {chromium}=require(\"/usr/local/lib/node_modules/@playwright/mcp/node_modules/playwright\"); (async()=>{const b=await chromium.launch({headless:true,args:[\"--no-sandbox\"]});const p=await b.newPage();await p.setContent(\"<title>ok</title>\");if(await p.title()!==\"ok\")process.exit(1);await b.close();console.log(\"browser: ok\")})().catch(e=>{console.error(e);process.exit(1)})"; \
-	  scan_output=$$(nmap -sS -p 8787 127.0.0.1); \
-	  printf "%s\n" "$$scan_output" | tail -3; \
-	  ls -l /app/artex /app/start.sh /usr/bin/chromium'
-	docker image inspect $(IMAGE) --format 'image id: {{.Id}}'
+	scripts/verify-image.sh $(IMAGE)
 
-test:
-	go test ./...
-
-# Exercise a locally built single binary (with -tags embedui) end to end.
-# ARTEX_PG_DSN must point at an empty test database.
+## e2e: run headless binary end-to-end tests against LANTERN_PG_DSN
 e2e:
-	@test -n "$(ARTEX_PG_DSN)" || { echo "ARTEX_PG_DSN is required (empty test database)" >&2; exit 1; }
-	python3 ci/e2e_binary.py ./artex
+	@test -n "$(LANTERN_PG_DSN)" || { echo "LANTERN_PG_DSN is required (empty test database)" >&2; exit 1; }
+	python3 ci/e2e_binary.py ./$(BIN_DIR)/lantern
 
+## clean: remove build output
 clean:
-	$(COMPOSE) down -v
+	rm -rf $(BIN_DIR)

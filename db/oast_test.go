@@ -19,12 +19,12 @@ func oastDB(t *testing.T) *DB {
 
 func TestOASTTokenLifecycle(t *testing.T) {
 	d := oastDB(t)
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	token := "test" + time.Now().Format("150405000000")
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM oast_interactions WHERE token=$1`, token)
-		_, _ = d.Exec(`DELETE FROM oast_tokens WHERE token=$1`, token)
+		cleanupExec(d, `DELETE FROM oast_interactions WHERE token=$1`, token)
+		cleanupExec(d, `DELETE FROM oast_tokens WHERE token=$1`, token)
 	})
 
 	expires := time.Now().Add(time.Hour).Truncate(time.Millisecond)
@@ -50,12 +50,12 @@ func TestOASTTokenLifecycle(t *testing.T) {
 
 func TestOASTInteractionAppendAndPage(t *testing.T) {
 	d := oastDB(t)
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	token := "test" + time.Now().Format("150405000001")
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM oast_interactions WHERE token=$1`, token)
-		_, _ = d.Exec(`DELETE FROM oast_tokens WHERE token=$1`, token)
+		cleanupExec(d, `DELETE FROM oast_interactions WHERE token=$1`, token)
+		cleanupExec(d, `DELETE FROM oast_tokens WHERE token=$1`, token)
 	})
 
 	var ids []int64

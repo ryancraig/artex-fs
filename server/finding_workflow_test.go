@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -25,6 +25,10 @@ func workflowCall(t *testing.T, ctx context.Context, tool actool.CoreTool, input
 	}
 	return r.Flatten()
 }
+
+type findingNoticeCounter struct{ n int }
+
+func (c *findingNoticeCounter) NotifyFinding(int64, string) { c.n++ }
 
 func workflowTool(t *testing.T, tools []actool.CoreTool, name string) actool.CoreTool {
 	t.Helper()
@@ -95,10 +99,11 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	ts := agent.NewToolSet(task.Store, "planner")
 	ts.SetTaskID(*f.TaskID)
 	ts.SetFindingRecorder(s.evidenceStore())
-	notices := 0
-	ts.SetNotifyFinding(func(int64, string) { notices++ })
+	notices := &findingNoticeCounter{}
+	ts.SetNotifyFinding(notices)
+	ctx = s.withRuntimeHooks(ctx)
 	tools, def, cleanup := agent.AugmentTools(ctx, "planner", ts.PlannerTools())
-	defer cleanup()
+	defer cleanup.Cleanup()
 	if !strings.Contains(def.FindingGuidance, "evidence_hint_id") || !strings.Contains(def.FindingGuidance, "cancel the Worker") {
 		t.Fatal("Planner missed runtime guidance")
 	}
@@ -108,7 +113,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.SplitN(result, "\n", 2)[1]), &recorded); err != nil {
 		t.Fatal(err)
 	}
-	if recorded.FindingID == recorded.NodeID || len(recorded.Traffic.Bindings) != 3 || notices != 1 {
+	if recorded.FindingID == recorded.NodeID || len(recorded.Traffic.Bindings) != 3 || notices.n != 1 {
 		t.Fatal("bad finding/traffic result", result)
 	}
 	for i, b := range recorded.Traffic.Bindings {
@@ -152,7 +157,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	var badID int64
 	fmt.Sscanf(badHint, "hint added: %d", &badID)
 	workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "must fail", "evidence_hint_id": badID}, true)
-	if notices != 1 {
+	if notices.n != 1 {
 		t.Fatal("failed handoff notified before commit")
 	}
 	child, err := s.m.CreateTaskWithOptions("inherited handoff", "fixture", db.TaskCreateOptions{SourceTaskIDs: []int64{*f.TaskID}})
@@ -185,12 +190,12 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 		t.Fatal("disabled binding discarded finding or bound evidence", offResult)
 	}
 	workflowCall(t, ctx, report, map[string]any{"vulnclass": "TCP", "severity": "low", "summary": "no packet needed"}, false)
-	if notices != 3 {
+	if notices.n != 3 {
 		t.Fatal("optional no-packet report failed")
 	}
 	workflowCall(t, ctx, s.toolGetFindingTraffic(), map[string]any{"finding_id": recorded.FindingID}, false)
 	tools, def, closeTools := agent.AugmentTools(ctx, "planner", ts.PlannerTools())
-	defer closeTools()
+	defer closeTools.Cleanup()
 	if def.FindingGuidance != "" {
 		t.Fatal("disabled feature still injects guidance")
 	}
@@ -271,7 +276,7 @@ func TestFindingWorkflowMigrationPreservesUserConfiguration(t *testing.T) {
 func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	s, f, request := trafficEvidenceServer(t)
 	pg := s.m.pg
-	ctx := context.Background()
+	ctx := s.withRuntimeHooks(context.Background())
 	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +287,7 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	seedServerEvidenceFlow(t, s, "reporter-proof", []byte("local proof payload"))
 	seedServerEvidenceFlow(t, s, "reporter-baseline", []byte("local normal response"))
 	tools, def, cleanup := agent.AugmentTools(ctx, "reporter", nil)
-	defer cleanup()
+	defer cleanup.Cleanup()
 	if !strings.Contains(def.FindingGuidance, "Automatic traffic association before reporting") || !strings.Contains(def.FindingGuidance, "After binding succeeds, call get_finding_traffic again") {
 		t.Fatal("reporter did not receive binding workflow")
 	}
@@ -320,7 +325,7 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 		t.Fatal(r.Code, r.Body)
 	}
 	off, offDef, closeOff := agent.AugmentTools(ctx, "reporter", nil)
-	defer closeOff()
+	defer closeOff.Cleanup()
 	if offDef.FindingGuidance != "" {
 		t.Fatal("off reporter still receives auto-binding guidance")
 	}

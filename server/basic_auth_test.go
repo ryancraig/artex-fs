@@ -284,7 +284,7 @@ func TestBasicAuthGate(t *testing.T) {
 				if got := w.Header().Get("WWW-Authenticate"); (got != "") != wantChallenge {
 					t.Fatalf("browser challenge=%q, want challenge=%v", got, wantChallenge)
 				}
-				if w.Header().Get("X-Artex-Auth") != "basic" {
+				if w.Header().Get("X-Lantern-Auth") != "basic" {
 					t.Fatal("missing gate failure marker")
 				}
 			}
@@ -489,11 +489,11 @@ func TestBasicAuthPostgresLoginFlow(t *testing.T) {
 	if err := restarted.basicAuth.load(m.pg); err != nil {
 		t.Fatal(err)
 	}
-	loginBody := `{"username":"ARTEX","password":"admin-password"}`
+	loginBody := `{"username":"LANTERN","password":"admin-password"}`
 	r = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(loginBody))
 	w = httptest.NewRecorder()
 	restarted.Handler().ServeHTTP(w, r)
-	if w.Code != 401 || w.Header().Get("X-Artex-Auth") != "basic" || w.Header().Get("WWW-Authenticate") != "" {
+	if w.Code != 401 || w.Header().Get("X-Lantern-Auth") != "basic" || w.Header().Get("WWW-Authenticate") != "" {
 		t.Fatal("login must fail with a recoverable gate error after restart")
 	}
 	r = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(loginBody))
@@ -545,7 +545,7 @@ func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 			r.AddCookie(&http.Cookie{Name: basicAuthCookie, Value: expired})
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != 401 || w.Header().Get("X-Artex-Auth") != "basic" || w.Header().Get("WWW-Authenticate") != "" {
+			if w.Code != 401 || w.Header().Get("X-Lantern-Auth") != "basic" || w.Header().Get("WWW-Authenticate") != "" {
 				t.Fatalf("API must signal recovery without a browser challenge: %d %v", w.Code, w.Header())
 			}
 			if w.Header().Get("Cache-Control") != "no-store" || len(w.Result().Cookies()) != 0 {

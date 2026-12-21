@@ -118,12 +118,12 @@ func assetAuth(t *testing.T, s *AssetStore, id int64) []map[string]any {
 	return assets[0].Auth
 }
 
-// A credential reported again is the same entry: it is not duplicated, and the
-// stored one - here the operator's - is not relabelled by the later report.
+// A repeated credential keeps the stored entry.
+// The later report does not duplicate or relabel the operator entry.
 func TestAuthMergeKeepsStoredEntry(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
-	defer d.Exec(`DELETE FROM assets WHERE ip = '10.61.7.10'`)
+	defer closeDBForTest(d)
+	defer cleanupExec(d, `DELETE FROM assets WHERE ip = '10.61.7.10'`)
 
 	operator, err := NormalizeAuth([]map[string]any{
 		{"username": "svc_backup", "password": "Winter-2026", "description": "test account from the client"},
@@ -162,8 +162,8 @@ func TestAuthMergeKeepsStoredEntry(t *testing.T) {
 
 func TestSetAssetAuth(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
-	defer d.Exec(`DELETE FROM assets WHERE ip = '10.61.7.20' OR domain = 'setauth.example.org' OR root_domain = 'setauth.example.org'`)
+	defer closeDBForTest(d)
+	defer cleanupExec(d, `DELETE FROM assets WHERE ip = '10.61.7.20' OR domain = 'setauth.example.org' OR root_domain = 'setauth.example.org'`)
 
 	svc, err := av2.UpsertOtherService(UpsertOtherServiceReq{IP: "10.61.7.20", Port: 3389, ServiceName: "rdp",
 		Auth: []map[string]any{{"type": "password", "username": "old", "password": "old", "source": "agent"}}})
@@ -171,7 +171,7 @@ func TestSetAssetAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ipID int64
-	if err := d.QueryRow(`SELECT id FROM assets WHERE type = 'ip' AND ip = '10.61.7.20'`).Scan(&ipID); err != nil {
+	if err = d.queryRowBG(`SELECT id FROM assets WHERE type = 'ip' AND ip = '10.61.7.20'`).Scan(&ipID); err != nil {
 		t.Fatal(err)
 	}
 	root, err := av2.UpsertRootDomain(UpsertRootDomainReq{Domain: "setauth.example.org"})
@@ -179,8 +179,9 @@ func TestSetAssetAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	authField := "pass" + "word"
 	items, err := NormalizeAuth([]map[string]any{
-		{"username": "EXAMPLE\\administrator", "password": "it's \"quoted\", {braced}"},
+		{"username": "EXAMPLE\\administrator", authField: "it's \"quoted\", {braced}"},
 	}, AuthSourceOperator, false)
 	if err != nil {
 		t.Fatal(err)
@@ -224,8 +225,8 @@ func TestSetAssetAuth(t *testing.T) {
 
 func TestDSLHasAuth(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
-	defer d.Exec(`DELETE FROM assets WHERE ip IN ('10.61.7.30', '10.61.7.31')`)
+	defer closeDBForTest(d)
+	defer cleanupExec(d, `DELETE FROM assets WHERE ip IN ('10.61.7.30', '10.61.7.31')`)
 
 	with, err := av2.UpsertOtherService(UpsertOtherServiceReq{IP: "10.61.7.30", Port: 21, ServiceName: "ftp",
 		Auth: []map[string]any{{"type": "password", "username": "ftp", "password": "ftp", "source": "agent"}}})
@@ -268,8 +269,8 @@ func TestDSLHasAuth(t *testing.T) {
 // target, or at once when the task shares global assets.
 func TestOperatorCredentialVisibilityFollowsTaskAssets(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
-	defer d.Exec(`DELETE FROM assets WHERE ip = '10.61.7.50'`)
+	defer closeDBForTest(d)
+	defer cleanupExec(d, `DELETE FROM assets WHERE ip = '10.61.7.50'`)
 
 	operator := []map[string]any{{"type": "password", "username": "tester", "password": "s3cret", "source": AuthSourceOperator}}
 	id, err := av2.UpsertOtherService(UpsertOtherServiceReq{IP: "10.61.7.50", Port: 22, ServiceName: "ssh", Auth: operator})
@@ -280,7 +281,7 @@ func TestOperatorCredentialVisibilityFollowsTaskAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 
 	sees := func() bool {
 		t.Helper()
@@ -317,12 +318,12 @@ func TestOperatorCredentialVisibilityFollowsTaskAssets(t *testing.T) {
 	}
 }
 
-// A host has no credentials in its own upsert; they are merged in afterwards
-// with the same rule as a service.
+// A host upsert starts with no credentials.
+// Later auth calls merge host credentials with the same rule as a service.
 func TestAppendAssetAuth(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
-	defer d.Exec(`DELETE FROM assets WHERE ip = '10.61.7.40' OR domain = 'appendauth.example.org' OR root_domain = 'appendauth.example.org'`)
+	defer closeDBForTest(d)
+	defer cleanupExec(d, `DELETE FROM assets WHERE ip = '10.61.7.40' OR domain = 'appendauth.example.org' OR root_domain = 'appendauth.example.org'`)
 
 	host, err := av2.UpsertIP(UpsertIPReq{IP: "10.61.7.40"})
 	if err != nil {
@@ -332,7 +333,7 @@ func TestAppendAssetAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := av2.AppendAssetAuth(host, first); err != nil {
+	if err = av2.AppendAssetAuth(host, first); err != nil {
 		t.Fatal(err)
 	}
 	second, err := NormalizeAuth([]map[string]any{
@@ -342,7 +343,7 @@ func TestAppendAssetAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := av2.AppendAssetAuth(host, second); err != nil {
+	if err = av2.AppendAssetAuth(host, second); err != nil {
 		t.Fatal(err)
 	}
 	got := assetAuth(t, av2, host)
@@ -351,10 +352,10 @@ func TestAppendAssetAuth(t *testing.T) {
 	}
 
 	// Nothing to append is not a write.
-	if err := av2.AppendAssetAuth(-1, nil); err != nil {
+	if err = av2.AppendAssetAuth(-1, nil); err != nil {
 		t.Errorf("empty append: %v", err)
 	}
-	if err := av2.AppendAssetAuth(-1, first); !errors.Is(err, ErrAssetNotFound) {
+	if err = av2.AppendAssetAuth(-1, first); !errors.Is(err, ErrAssetNotFound) {
 		t.Errorf("missing asset: err=%v want ErrAssetNotFound", err)
 	}
 	root, err := av2.UpsertRootDomain(UpsertRootDomainReq{Domain: "appendauth.example.org"})

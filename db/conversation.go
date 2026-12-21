@@ -2,12 +2,13 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// ConvTokenSummary is one conversation's token total (sum of its kind='result'
-// rows) with its profile + created_at, used to merge conversation usage into the
-// dashboard's per-profile / daily token stats (which otherwise cover only tasks).
+// ConvTokenSummary holds summed result-row token totals for one conversation.
 type ConvTokenSummary struct {
 	LLMProfileID     *int64 `json:"llm_profile_id"`
 	CreatedAt        string `json:"created_at"`
@@ -17,10 +18,11 @@ type ConvTokenSummary struct {
 	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
-// ConversationTokenSummaries returns one row per conversation with its summed
-// result-row token usage (0 for conversations with no completed run yet).
-func (d *DB) ConversationTokenSummaries() ([]ConvTokenSummary, error) {
-	rows, err := d.Query(`
+// ConversationTokenSummaries returns one summed token row per conversation.
+func (d *DB) ConversationTokenSummaries() (out []ConvTokenSummary, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT c.llm_profile_id, c.created_at::text,
        COALESCE(sum(ca.input_tokens),0), COALESCE(sum(ca.output_tokens),0),
        COALESCE(sum(ca.cache_read_tokens),0), COALESCE(sum(ca.cache_write_tokens),0)
@@ -30,13 +32,17 @@ GROUP BY c.id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []ConvTokenSummary{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []ConvTokenSummary{}
 	for rows.Next() {
 		var s ConvTokenSummary
 		var pid sql.NullInt64
-		if err := rows.Scan(&pid, &s.CreatedAt, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens, &s.CacheWriteTokens); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&pid, &s.CreatedAt, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens, &s.CacheWriteTokens); scanErr != nil {
+			return nil, scanErr
 		}
 		if pid.Valid {
 			v := pid.Int64
@@ -44,11 +50,12 @@ GROUP BY c.id`)
 		}
 		out = append(out, s)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// Conversation is one ChatGPT-style chat thread bound to an agent key. It lives
-// independent of the pentest exploration graph — see schema.sql §I.
+// Conversation is one chat thread bound to an agent key.
 type Conversation struct {
 	ID           int64      `json:"id"`
 	AgentKey     string     `json:"agent_key"`
@@ -60,7 +67,7 @@ type Conversation struct {
 	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
-// ConversationPatch updates only the fields whose pointers are non-nil.
+// ConversationPatch holds optional title and pin updates for a conversation.
 type ConversationPatch struct {
 	Title  *string
 	Pinned *bool
@@ -69,6 +76,7 @@ type ConversationPatch struct {
 const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
+	assert.That(row != nil, "row scanner must not be nil")
 	var c Conversation
 	var pinnedAt sql.NullTime
 	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt)
@@ -79,29 +87,28 @@ func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	return c, err
 }
 
-// CreateConversation opens a new chat thread for agentKey with an initial title.
-// llmProfileID may be nil to use the globally active profile.
+// CreateConversation creates a new conversation row for agentKey.
 func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*Conversation, error) {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 
-	// Insert the child without a profile first. The new row is exclusively owned
-	// by this transaction before it takes a profile lock, matching DeleteProfile's
-	// child-row -> profile-row protocol.
-	c, err := scanConv(tx.QueryRow(`
+	c, err := scanConv(d.txQueryRow(tx, `
 INSERT INTO conversations(agent_key, title, llm_profile_id) VALUES ($1, $2, NULL)
 RETURNING `+convCols, agentKey, title))
 	if err != nil {
 		return nil, err
 	}
-	if err := lockLLMProfileForReference(tx, llmProfileID); err != nil {
-		return nil, err
+	if lockErr := lockLLMProfileForReference(d.reqCtx, tx, llmProfileID); lockErr != nil {
+		return nil, lockErr
 	}
 	if llmProfileID != nil {
-		c, err = scanConv(tx.QueryRow(`UPDATE conversations SET llm_profile_id=$2
+		c, err = scanConv(d.txQueryRow(tx, `UPDATE conversations SET llm_profile_id=$2
 WHERE id=$1 RETURNING `+convCols, c.ID, llmProfileID))
 		if err != nil {
 			return nil, err
@@ -113,54 +120,66 @@ WHERE id=$1 RETURNING `+convCols, c.ID, llmProfileID))
 	return &c, nil
 }
 
-// UpdateConversationProfile sets (or clears) the LLM profile override for a conversation.
+// UpdateConversationProfile sets or clears the LLM profile override on one conversation.
 func (d *DB) UpdateConversationProfile(id int64, llmProfileID *int64) error {
-	tx, err := d.Begin()
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 
 	var lockedID int64
-	if err := tx.QueryRow(`SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
-		if err == sql.ErrNoRows {
-			// Preserve the previous UPDATE semantics: an unknown id is a no-op.
+	if err := d.txQueryRow(tx, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return tx.Commit()
 		}
 		return err
 	}
-	if err := lockLLMProfileForReference(tx, llmProfileID); err != nil {
+	if err := lockLLMProfileForReference(d.reqCtx, tx, llmProfileID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET llm_profile_id=$2 WHERE id=$1`, id, llmProfileID); err != nil {
+	if _, err := d.txExec(tx, `UPDATE conversations SET llm_profile_id=$2 WHERE id=$1`, id, llmProfileID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// ListConversations returns all threads, most-recently-updated first.
-func (d *DB) ListConversations() ([]*Conversation, error) {
-	rows, err := d.Query(`SELECT ` + convCols + ` FROM conversations
+// ListConversations returns all conversations with pinned threads first, then newest updated.
+func (d *DB) ListConversations() (out []*Conversation, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + convCols + ` FROM conversations
 ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []*Conversation{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []*Conversation{}
 	for rows.Next() {
-		c, err := scanConv(rows)
-		if err != nil {
-			return nil, err
+		c, scanErr := scanConv(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, &c)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// GetConversation returns one thread (nil, nil if absent).
+// GetConversation returns one conversation by ID, or nil if absent.
 func (d *DB) GetConversation(id int64) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
-	if err == sql.ErrNoRows {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	c, err := scanConv(d.queryRowBG(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -169,10 +188,11 @@ func (d *DB) GetConversation(id int64) (*Conversation, error) {
 	return &c, nil
 }
 
-// UpdateConversation applies a partial title/pin mutation and returns the updated
-// row. Pinning an already-pinned conversation preserves its original pin order.
+// UpdateConversation applies title and pin fields from patch and returns the updated row.
 func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`UPDATE conversations SET
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	c, err := scanConv(d.queryRowBG(`UPDATE conversations SET
 	title = CASE WHEN $2::boolean THEN $3 ELSE title END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
@@ -181,7 +201,7 @@ func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversatio
 	END
 WHERE id=$1
 RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -190,62 +210,72 @@ RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned))
 	return &c, nil
 }
 
-// RenameConversation sets a thread's title. Kept for automatic first-message
-// titles and compatibility with existing callers.
+// RenameConversation updates the title of one conversation.
 func (d *DB) RenameConversation(id int64, title string) error {
+	assert.That(d != nil, "DB must not be nil")
 	_, err := d.UpdateConversation(id, ConversationPatch{Title: &title})
 	return err
 }
 
-// RenameConversationIfTitle updates a thread only while its title is still an
-// initial placeholder or preview. This keeps asynchronous auto-title writes
-// from overwriting a concurrent manual rename.
+// RenameConversationIfTitle updates a conversation title only if it still matches an initial placeholder.
 func (d *DB) RenameConversationIfTitle(id int64, title, initial string) error {
-	_, err := d.Exec(`UPDATE conversations SET title=$2
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE conversations SET title=$2
 WHERE id=$1 AND title IN ('', 'New conversation', '新对话', $3)`, id, title, initial)
 	return err
 }
 
-// TouchConversation bumps updated_at so the thread floats to the top of the list.
+// TouchConversation sets updated_at to the current time for one conversation.
 func (d *DB) TouchConversation(id int64) error {
-	_, err := d.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
 	return err
 }
 
-// DeleteConversation removes a thread; its activities cascade via FK.
+// DeleteConversation deletes one conversation by ID.
 func (d *DB) DeleteConversation(id int64) error {
-	_, err := d.Exec(`DELETE FROM conversations WHERE id=$1`, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`DELETE FROM conversations WHERE id=$1`, id)
 	return err
 }
 
-// DeleteConversations removes existing threads in one statement and returns the
-// ids that were actually present. Child activities and trigger runs cascade.
-func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
+// DeleteConversations deletes conversations in ids and returns the deleted IDs.
+func (d *DB) DeleteConversations(ids []int64) (deleted []int64, err error) {
+	assert.That(d != nil, "DB must not be nil")
 	if len(ids) == 0 {
 		return []int64{}, nil
 	}
-	rows, err := d.Query(`DELETE FROM conversations WHERE id=ANY($1::bigint[]) RETURNING id`, ids)
+	assert.That(len(ids) > 0, "ids must not be empty")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`DELETE FROM conversations WHERE id=ANY($1::bigint[]) RETURNING id`, ids)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	deleted := make([]int64, 0, len(ids))
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-		deleted = append(deleted, id)
+	}()
+	deleted, err = scanInt64Column(rows)
+	if err != nil {
+		return nil, err
 	}
-	return deleted, rows.Err()
+	if deleted == nil {
+		deleted = []int64{}
+	}
+	return deleted, nil
 }
 
-// AppendConvActivity records one step of a conversation (human message or an agent
-// execution step) and returns its id. Mirrors ExplorationStore.AppendActivity but
-// keyed by conversation_id. Reuses the Activity struct (NodeID is ignored here).
+// AppendConvActivity inserts one conversation activity step and returns its ID.
 func (d *DB) AppendConvActivity(convID int64, a Activity) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var id int64
-	err := d.QueryRow(`
+	err := d.queryRowBG(`
 INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11,$12)
 RETURNING id`, convID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError,
@@ -253,19 +283,10 @@ RETURNING id`, convID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool)
 	return id, err
 }
 
-// ConvActivityList returns a conversation's steps after sinceID (exclusive) with
-// the summary-only column set (detail is lazy-loaded via ConvActivityDetail).
-func (d *DB) ConvActivityList(convID, sinceID int64, limit int) ([]Activity, int64, error) {
-	if limit <= 0 {
-		limit = 500
-	}
-	const cols = `id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
-	rows, err := d.Query(`SELECT `+cols+`
-FROM conversation_activities WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMIT $3`, convID, sinceID, limit)
-	if err != nil {
-		return nil, sinceID, err
-	}
-	defer rows.Close()
+const convActivitySummaryCols = `id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
+
+func scanConvActivityRows(rows *sql.Rows, sinceID int64) ([]Activity, int64, error) {
+	assert.That(rows != nil, "SQL rows must not be nil")
 	out := []Activity{}
 	cursor := sinceID
 	for rows.Next() {
@@ -279,57 +300,66 @@ FROM conversation_activities WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMI
 		}
 		out = append(out, a)
 	}
+	assert.That(out != nil, "result collection must not be nil")
 	return out, cursor, rows.Err()
 }
 
-// ConvActivityPage returns one page for reverse (newest-first) pagination: up to
-// `limit` steps ending before id `before` (exclusive; before<=0 = the latest
-// page), returned in ASCENDING id order. hasMore reports whether still-older steps
-// exist before the returned window, so the client can stop loading earlier history
-// on scroll-up. Summary-only columns (detail is lazy-loaded via ConvActivityDetail).
-func (d *DB) ConvActivityPage(convID, before int64, limit int) ([]Activity, bool, error) {
+// ConvActivityList returns conversation steps after sinceID and the new cursor.
+func (d *DB) ConvActivityList(convID, sinceID int64, limit int) (out []Activity, cursor int64, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	if limit <= 0 {
+		limit = 500
+	}
+	assert.That(limit > 0, "query limit must be positive")
+	rows, err := d.queryBG(`SELECT `+convActivitySummaryCols+`
+FROM conversation_activities WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMIT $3`, convID, sinceID, limit)
+	if err != nil {
+		return nil, sinceID, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	return scanConvActivityRows(rows, sinceID)
+}
+
+// ConvActivityPage returns one reverse-paginated slice of conversation steps in oldest-first order.
+func (d *DB) ConvActivityPage(convID, before int64, limit int) (out []Activity, hasMore bool, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if limit <= 0 {
 		limit = 200
 	}
-	const cols = `id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
-	// fetch one extra row to detect whether older history remains before this window.
-	rows, err := d.Query(`SELECT `+cols+`
+	assert.That(limit > 0, "query limit must be positive")
+	rows, err := d.queryBG(`SELECT `+convActivitySummaryCols+`
 FROM conversation_activities
 WHERE conversation_id=$1 AND ($2 <= 0 OR id < $2)
 ORDER BY id DESC LIMIT $3`, convID, before, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
-	desc := []Activity{}
-	for rows.Next() {
-		var a Activity
-		if err := rows.Scan(&a.ID, &a.Worker, &a.Kind, &a.Tool, &a.ToolUseID, &a.IsError, &a.Summary, &a.CreatedAt,
-			&a.InputTokens, &a.OutputTokens, &a.CacheReadTokens, &a.CacheWriteTokens); err != nil {
-			return nil, false, err
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-		desc = append(desc, a)
-	}
-	if err := rows.Err(); err != nil {
+	}()
+	desc, _, err := scanConvActivityRows(rows, 0)
+	if err != nil {
 		return nil, false, err
 	}
-	hasMore := len(desc) > limit
-	if hasMore {
-		desc = desc[:limit]
-	}
-	// reverse the newest-first window into ascending id order for display.
-	out := make([]Activity, len(desc))
-	for i, a := range desc {
-		out[len(desc)-1-i] = a
-	}
+	out, hasMore = reverseActivities(desc, limit)
 	return out, hasMore, nil
 }
 
-// ConvActivityDetail lazily returns the full detail blob for one step.
+// ConvActivityDetail returns the full detail text for one conversation activity step.
 func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var s sql.NullString
-	err := d.QueryRow(`SELECT detail FROM conversation_activities WHERE id=$1 AND conversation_id=$2`, id, convID).Scan(&s)
-	if err == sql.ErrNoRows {
+	err := d.queryRowBG(`SELECT detail FROM conversation_activities WHERE id=$1 AND conversation_id=$2`, id, convID).Scan(&s)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return s.String, err

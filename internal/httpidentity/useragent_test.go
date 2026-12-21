@@ -9,6 +9,7 @@ import (
 )
 
 func TestApplyOnWire(t *testing.T) {
+	pool := userAgentPool()
 	for _, tc := range []struct{ name, value, want string }{
 		{"empty", "", ""},
 		{"configured", " Captured-UA/1.0 ", "Captured-UA/1.0"},
@@ -17,40 +18,47 @@ func TestApplyOnWire(t *testing.T) {
 		{"non-ascii", "客户端", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("ARTEX_HTTP_USER_AGENT", tc.value)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				got := r.UserAgent()
-				if tc.want == "" && !slices.Contains(userAgents[:], got) {
-					t.Errorf("default User-Agent is not a browser sample: %q", got)
-				} else if tc.want != "" && got != tc.want {
-					t.Errorf("User-Agent = %q, want %q", got, tc.want)
-				}
-				if r.Header.Get("X-Injected") != "" {
-					t.Error("header injection")
-				}
-			}))
-			defer server.Close()
-			req, err := http.NewRequest(http.MethodGet, server.URL, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			Apply(req)
-			resp, err := server.Client().Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp.Body.Close()
+			runApplyOnWireCase(t, pool, tc.value, tc.want)
 		})
 	}
 }
 
-func TestRandomUserAgentSelection(t *testing.T) {
-	if len(userAgents) != 20 {
-		t.Fatalf("pool size = %d, want 20", len(userAgents))
+func runApplyOnWireCase(t *testing.T, pool [userAgentPoolSize]string, value, want string) {
+	t.Helper()
+	t.Setenv("LANTERN_HTTP_USER_AGENT", value)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got := r.UserAgent()
+		if want == "" && !slices.Contains(pool[:], got) {
+			t.Errorf("default User-Agent is not a browser sample: %q", got)
+		} else if want != "" && got != want {
+			t.Errorf("User-Agent = %q, want %q", got, want)
+		}
+		if r.Header.Get("X-Injected") != "" {
+			t.Error("header injection")
+		}
+	}))
+	defer server.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
 	}
-	seen := make(map[string]bool, len(userAgents))
-	// Exercise every choice deterministically without a statistical/flaky test.
-	for index, want := range userAgents {
+	Apply(req)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Errorf("close body: %v", cerr)
+	}
+}
+
+func TestRandomUserAgentSelection(t *testing.T) {
+	pool := userAgentPool()
+	if len(pool) != 20 {
+		t.Fatalf("pool size = %d, want 20", len(pool))
+	}
+	seen := make(map[string]bool, len(pool))
+	for index, want := range pool {
 		if seen[want] {
 			t.Errorf("duplicate sample: %q", want)
 		}
@@ -59,7 +67,7 @@ func TestRandomUserAgentSelection(t *testing.T) {
 			t.Errorf("choice %d = %q, want %q", index, got, want)
 		}
 	}
-	if got := randomUserAgent(bytes.NewReader(nil)); got != userAgents[0] {
+	if got := randomUserAgent(bytes.NewReader(nil)); got != pool[0] {
 		t.Errorf("entropy failure fallback = %q", got)
 	}
 }

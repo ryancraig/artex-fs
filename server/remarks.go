@@ -7,20 +7,25 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
 const maxRemarkRunes = db.MaxTaskRemarkRunes
 
 func normalizeRemark(value string) (string, error) {
 	value = strings.TrimSpace(value)
-	if utf8.RuneCountInString(value) > maxRemarkRunes {
+	count := utf8.RuneCountInString(value)
+	assert.That(count >= 0, "rune count must be non-negative")
+	if count > maxRemarkRunes {
 		return "", fmt.Errorf("notes must be at most %d characters", maxRemarkRunes)
 	}
+	assert.That(count <= maxRemarkRunes, "normalized remark exceeds max runes")
 	return value, nil
 }
 
 func (s *Server) updateScheduleMetadata(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	id, err := parseScheduleID(r)
 	if err != nil || id <= 0 {
 		writeErr(w, 400, "invalid schedule id")
@@ -31,12 +36,12 @@ func (s *Server) updateScheduleMetadata(w http.ResponseWriter, r *http.Request) 
 		Name   *string `json:"name"`
 		Remark *string `json:"remark"`
 	}
-	if err := decode(r, &request); err != nil {
+	if decErr := decode(r, &request); decErr != nil {
 		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if errors.As(decErr, &tooLarge) {
 			writeErr(w, 413, "request body too large")
 		} else {
-			writeErr(w, 400, err.Error())
+			writeErr(w, 400, decErr.Error())
 		}
 		return
 	}
@@ -53,13 +58,14 @@ func (s *Server) updateScheduleMetadata(w http.ResponseWriter, r *http.Request) 
 		request.Name = &name
 	}
 	if request.Remark != nil {
-		remark, err := normalizeRemark(*request.Remark)
-		if err != nil {
-			writeErr(w, 400, err.Error())
+		remark, remErr := normalizeRemark(*request.Remark)
+		if remErr != nil {
+			writeErr(w, 400, remErr.Error())
 			return
 		}
 		request.Remark = &remark
 	}
+	assert.That(id > 0, "schedule id must be positive")
 	item, err := s.m.pg.UpdateTaskScheduleMetadata(id, db.TaskSchedulePatch{Name: request.Name, Remark: request.Remark})
 	if err != nil {
 		writeErr(w, 500, err.Error())

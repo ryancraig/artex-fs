@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/ryancraig/lantern/agent"
+	pgdb "github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/traffic"
 )
 
 const taskArchivePollInterval = 2 * time.Second
@@ -284,9 +284,23 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	return s.evidenceStore().WithInstalledSnapshots(s.ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), func() error {
-		return s.restoreTaskArchivePayload(job, &snapshot, extracted)
+	return s.evidenceStore().WithInstalledSnapshots(s.ctx, evidenceSnapshots, filepath.Join(extracted, "evidence"), taskArchiveRestoreHook{
+		server:    s,
+		job:       job,
+		snapshot:  &snapshot,
+		extracted: extracted,
 	})
+}
+
+type taskArchiveRestoreHook struct {
+	server    *Server
+	job       *pgdb.TaskArchive
+	snapshot  *pgdb.TaskArchiveSnapshot
+	extracted string
+}
+
+func (h taskArchiveRestoreHook) AfterInstall() error {
+	return h.server.restoreTaskArchivePayload(h.job, h.snapshot, h.extracted)
 }
 
 func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {

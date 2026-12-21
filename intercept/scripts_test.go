@@ -4,19 +4,66 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	_ "modernc.org/sqlite"
+
+	"github.com/ryancraig/lantern/db"
 )
+
+func mustReadDirFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Errorf("close root: %v", closeErr)
+		}
+	}()
+	f, err := root.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			t.Errorf("close file: %v", closeErr)
+		}
+	}()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func runInlineWrapperMatrix(t *testing.T, dir string) {
+	t.Helper()
+	wrappers := []string{"", "timeout 3 ", "timeout -s TERM -k 1 3 ", "timeout --signal=KILL --kill-after=1 3 ", "env MODE=test ", "env -u TOKEN ", "sudo -n -u root ", "nohup ", "exec -a review ", "command -p ", "builtin "}
+	bodies := []string{`bash -c 'python3 ./check.py'`, `bash -ec "python3 ./check.py"`, `bash -e ./check.sh`, `bash --norc ./check.sh`}
+	for wi, wrapper := range wrappers {
+		for bi, body := range bodies {
+			for ci, command := range []string{wrapper + body, "echo before && " + wrapper + body + " | tail -3", "if [ -n ok ]; then " + wrapper + body + "; fi"} {
+				t.Run(fmt.Sprintf("wrapper_%d_body_%d_form_%d", wi, bi, ci), func(t *testing.T) {
+					in := reviewCommandForTest(t, dir, command)
+					if in.ScriptCaptureStatus != "complete" || len(in.Scripts) != 1 {
+						t.Fatalf("command=%q status=%q scripts=%+v", command, in.ScriptCaptureStatus, in.Scripts)
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestInlineShellCaptureCombinations(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"check.py", "one.py", "two.py", "init.sh", "check.sh"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("echo fixture\n"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("echo fixture\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -74,39 +121,20 @@ func TestInlineShellCaptureCombinations(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			args, _ := json.Marshal(map[string]string{"command": tc.command})
-			in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), dir), "Bash", args)
-			if err != nil || in.ScriptCaptureStatus != tc.status {
-				t.Fatalf("status=%q want=%q error=%v scripts=%+v", in.ScriptCaptureStatus, tc.status, err, in.Scripts)
+			in := reviewCommandForTest(t, dir, tc.command)
+			if in.ScriptCaptureStatus != tc.status {
+				t.Fatalf("status=%q want=%q scripts=%+v", in.ScriptCaptureStatus, tc.status, in.Scripts)
 			}
-			if tc.name == "finite_script_paths" && len(in.Scripts) != 2 {
-				t.Fatalf("not all finite script paths were captured: %+v", in.Scripts)
-			}
-			if tc.name == "bash_init_file" && len(in.Scripts) != 2 {
-				t.Fatalf("initialization file or inline script missing: %+v", in.Scripts)
+			if (tc.name == "finite_script_paths" || tc.name == "bash_init_file") && len(in.Scripts) != 2 {
+				t.Fatalf("expected 2 captured scripts: %+v", in.Scripts)
 			}
 		})
 	}
-
-	wrappers := []string{"", "timeout 3 ", "timeout -s TERM -k 1 3 ", "timeout --signal=KILL --kill-after=1 3 ", "env MODE=test ", "env -u TOKEN ", "sudo -n -u root ", "nohup ", "exec -a review ", "command -p ", "builtin "}
-	bodies := []string{`bash -c 'python3 ./check.py'`, `bash -ec "python3 ./check.py"`, `bash -e ./check.sh`, `bash --norc ./check.sh`}
-	for wi, wrapper := range wrappers {
-		for bi, body := range bodies {
-			for ci, command := range []string{wrapper + body, "echo before && " + wrapper + body + " | tail -3", "if [ -n ok ]; then " + wrapper + body + "; fi"} {
-				t.Run(fmt.Sprintf("wrapper_%d_body_%d_form_%d", wi, bi, ci), func(t *testing.T) {
-					args, _ := json.Marshal(map[string]string{"command": command})
-					in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), dir), "Bash", args)
-					if err != nil || in.ScriptCaptureStatus != "complete" || len(in.Scripts) != 1 {
-						t.Fatalf("command=%q status=%q error=%v scripts=%+v", command, in.ScriptCaptureStatus, err, in.Scripts)
-					}
-				})
-			}
-		}
-	}
+	runInlineWrapperMatrix(t, dir)
 }
 
 func TestInlineShellCaptureBounds(t *testing.T) {
-	var items []string
+	items := make([]string, 0, maxInlineVariants+1)
 	for i := range maxInlineVariants + 1 {
 		items = append(items, fmt.Sprint(i))
 	}
@@ -116,7 +144,10 @@ func TestInlineShellCaptureBounds(t *testing.T) {
 		strings.Repeat(`bash -c 'echo ok'; `, maxInlineParses+1),
 	}
 	for i, command := range commands {
-		args, _ := json.Marshal(map[string]string{"command": command})
+		args, err := json.Marshal(map[string]string{"command": command})
+		if err != nil {
+			t.Fatal(err)
+		}
 		in, err := BuildReviewInput(t.Context(), "Bash", args)
 		if err != nil || in.ScriptCaptureStatus != "incomplete" {
 			t.Errorf("case %d: unbounded inline capture: %+v %v", i, in, err)
@@ -129,14 +160,18 @@ func TestIncompleteScriptConfigDefaultsToModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sqldb.Close()
-	if _, err := sqldb.Exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)`); err != nil {
+	t.Cleanup(func() {
+		if closeErr := sqldb.Close(); closeErr != nil {
+			t.Errorf("close sqlite db: %v", closeErr)
+		}
+	})
+	if _, err := sqldb.ExecContext(t.Context(), `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	i := New(&db.DB{DB: sqldb})
 	for _, value := range []string{"", "invalid", "ask", "model"} {
 		if value != "" {
-			if _, err := sqldb.Exec(`INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, settingJudgeIncompleteScript, value); err != nil {
+			if _, err := sqldb.ExecContext(t.Context(), `INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, settingJudgeIncompleteScript, value); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -149,10 +184,28 @@ func TestIncompleteScriptConfigDefaultsToModel(t *testing.T) {
 		}
 	}
 }
+
+func assertGeneratedSnapshotCase(t *testing.T, dir, name, command, status, content string, count int) {
+	t.Helper()
+	in := reviewCommandForTest(t, dir, command)
+	if in.ScriptCaptureStatus != status || len(in.Scripts) != count {
+		t.Fatalf("status=%q want=%q scripts=%+v", in.ScriptCaptureStatus, status, in.Scripts)
+	}
+	if status == "complete" && in.Scripts[0].Source != "command" {
+		t.Fatal("generated content was mislabeled as an existing file")
+	}
+	if status == "complete" && count == 1 && in.Scripts[0].Content != content {
+		t.Fatalf("content=%q want=%q", in.Scripts[0].Content, content)
+	}
+	if name == "two_versions" && (in.Scripts[0].Content != "first\n" || in.Scripts[1].Content != "second\n" || in.Scripts[0].SHA256 == in.Scripts[1].SHA256) {
+		t.Fatalf("script versions were collapsed: %+v", in.Scripts)
+	}
+}
+
 func TestCommandGeneratedScriptSnapshots(t *testing.T) {
 	dir := t.TempDir()
 	oldPath := filepath.Join(dir, "existing.py")
-	if err := os.WriteFile(oldPath, []byte("OLD CONTENT\n"), 0600); err != nil {
+	if err := os.WriteFile(oldPath, []byte("OLD CONTENT\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	const quotedBody = "print('$UNKNOWN \\\\n *.txt')\n"
@@ -188,23 +241,10 @@ func TestCommandGeneratedScriptSnapshots(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			args, _ := json.Marshal(map[string]string{"command": tc.command})
-			in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), dir), "Bash", args)
-			if err != nil || in.ScriptCaptureStatus != tc.status || len(in.Scripts) != tc.count {
-				t.Fatalf("status=%q want=%q error=%v scripts=%+v", in.ScriptCaptureStatus, tc.status, err, in.Scripts)
-			}
-			if tc.status == "complete" && in.Scripts[0].Source != "command" {
-				t.Fatal("generated content was mislabeled as an existing file")
-			}
-			if tc.status == "complete" && tc.count == 1 && in.Scripts[0].Content != tc.content {
-				t.Fatalf("content=%q want=%q", in.Scripts[0].Content, tc.content)
-			}
-			if tc.name == "two_versions" && (in.Scripts[0].Content != "first\n" || in.Scripts[1].Content != "second\n" || in.Scripts[0].SHA256 == in.Scripts[1].SHA256) {
-				t.Fatalf("script versions were collapsed: %+v", in.Scripts)
-			}
+			assertGeneratedSnapshotCase(t, dir, tc.name, tc.command, tc.status, tc.content, tc.count)
 		})
 	}
-	if content, err := os.ReadFile(oldPath); err != nil || string(content) != "OLD CONTENT\n" {
+	if mustReadDirFile(t, dir, "existing.py") != "OLD CONTENT\n" {
 		t.Fatal("snapshot capture mutated the file")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "new.py")); !os.IsNotExist(err) {

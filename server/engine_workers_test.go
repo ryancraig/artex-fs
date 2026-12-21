@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -106,7 +106,7 @@ func TestWorkerHotResizeDrainsBeforeReusingSlot(t *testing.T) {
 			providers[slot.Name] = p
 		}
 		w := agent.NewWorker(p, "fixture", workDir, nil, 0, 0)
-		w.SetNonStreaming(func() bool { return true })
+		w.SetNonStreaming(agent.StaticBool(true))
 		return w, nil
 	})
 	if err := m.SetWorkerPools([]WorkerPool{{ProfileID: profileID, Workers: 2}}); err != nil {

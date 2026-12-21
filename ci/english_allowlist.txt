@@ -15,17 +15,11 @@ server/english_defaults.go               # legacy Chinese reporter trigger text,
 server/finding_workflow.go               # legacy Chinese traffic_search description, used to detect old rows
 server/logsink.go                        # Chinese log keywords still emitted by legacy components
 server/orchestration.go                  # legacy v1 reporter trigger text, compared byte-for-byte; legacy reporter prompt marker used to detect old rows
-web/src/components/approval-records.tsx  # legacy "[模型]" prefix
-web/src/components/transcript.tsx        # legacy Chinese approval-summary regex
-web/src/lib/mock/handler.ts              # legacy "[模型]" prefix in the mock backend
 #
 # Backwards-compatible input aliases and detection of Chinese target content.
 db/company_scope.go                      # ICP filing detection ("备案")
 server/chat_mentions.go                  # legacy Chinese mention aliases ("漏洞#12" etc.)
 server/server.go                         # legacy Chinese intent/hint input aliases ("意图:" / "提示:")
-web/src/lib/chat-mentions.ts             # legacy Chinese mention tokens in saved drafts
-web/src/lib/company-scope.ts             # ICP detection ("备案")
 #
 # Deliberate matcher for Chinese target sites, not product copy.
-web/src/app/(main)/function/tasks/detail/_tabs/coverage-graph-tab.tsx  # classifies target assets as databases by service, label or page title
 skills/api-recon/scripts/preload.js      # matches Chinese login/unauthenticated copy on target sites

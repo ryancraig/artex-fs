@@ -7,18 +7,45 @@ import (
 	"time"
 )
 
+func assertManualTaskAssetsAndScopes(t *testing.T, d *DB, taskID int64, inputs []ScopeInput) {
+	t.Helper()
+	assets, err := d.Assets().QueryByTask(taskID, "", 10, 0)
+	if err != nil || len(assets) != 2 {
+		t.Fatalf("task assets=%+v err=%v", assets, err)
+	}
+	assetIDs := make([]int64, 0, len(assets))
+	for _, asset := range assets {
+		assetIDs = append(assetIDs, asset.ID)
+		if asset.TaskSource != "manual" || asset.TaskSourceSummary != manualTaskScopeSummary {
+			t.Fatalf("unexpected task asset provenance: %+v", asset)
+		}
+	}
+	t.Cleanup(func() { cleanupDeleteAssets(d.Assets(), assetIDs...) })
+	scopes, err := d.Assets().ListTaskScope(taskID)
+	if err != nil || len(scopes) != 5 {
+		t.Fatalf("task scope=%+v err=%v", scopes, err)
+	}
+	values := map[string]string{}
+	for _, scope := range scopes {
+		values[scope.Kind] = scope.Value
+	}
+	if values["icp"] != NormalizeICP(inputs[3].Value) || values["keyword"] != normalizeKeyword(inputs[4].Value) {
+		t.Fatalf("text scope not normalized: %+v", values)
+	}
+}
+
 func TestRegisterTaskAssetScopesCreatesAssetsAndPersistsTextScope(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	task, err := d.CreateTask("manual scope registration", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() { cleanupDeleteTask(d, task.ID) })
 	suffix := time.Now().UnixNano()
 	domain := fmt.Sprintf("manual-scope-%d.example.test", suffix)
 	ip := fmt.Sprintf("203.0.%d.%d", (suffix/250)%250, suffix%250+1)
@@ -37,29 +64,7 @@ func TestRegisterTaskAssetScopesCreatesAssetsAndPersistsTextScope(t *testing.T) 
 	if first.Requested != 5 || first.AssetsLinked != 2 || first.AssetsExisting != 0 || first.ScopesAdded != 5 || first.ScopesExisting != 0 {
 		t.Fatalf("unexpected first mutation: %+v", first)
 	}
-	assets, err := d.Assets().QueryByTask(task.ID, "", 10, 0)
-	if err != nil || len(assets) != 2 {
-		t.Fatalf("task assets=%+v err=%v", assets, err)
-	}
-	assetIDs := make([]int64, 0, len(assets))
-	for _, asset := range assets {
-		assetIDs = append(assetIDs, asset.ID)
-		if asset.TaskSource != "manual" || asset.TaskSourceSummary != manualTaskScopeSummary {
-			t.Fatalf("unexpected task asset provenance: %+v", asset)
-		}
-	}
-	t.Cleanup(func() { _, _ = d.Assets().DeleteByIDs(assetIDs) })
-	scopes, err := d.Assets().ListTaskScope(task.ID)
-	if err != nil || len(scopes) != 5 {
-		t.Fatalf("task scope=%+v err=%v", scopes, err)
-	}
-	values := map[string]string{}
-	for _, scope := range scopes {
-		values[scope.Kind] = scope.Value
-	}
-	if values["icp"] != NormalizeICP(inputs[3].Value) || values["keyword"] != normalizeKeyword(inputs[4].Value) {
-		t.Fatalf("text scope not normalized: %+v", values)
-	}
+	assertManualTaskAssetsAndScopes(t, d, task.ID, inputs)
 
 	second, err := d.Assets().RegisterTaskAssetScopes(task.ID, inputs)
 	if err != nil {
@@ -78,9 +83,7 @@ func TestRegisterTaskAssetScopesCreatesAssetsAndPersistsTextScope(t *testing.T) 
 		t.Fatalf("invalid CIDR error=%v", err)
 	}
 	var rollbackAssets int
-	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE type='root_domain' AND domain=$1`, rollbackDomain).Scan(&rollbackAssets); err != nil {
-		t.Fatal(err)
-	}
+	mustScan(t, d.queryRowBG(`SELECT count(*) FROM assets WHERE type='root_domain' AND domain=$1`, rollbackDomain), &rollbackAssets)
 	if rollbackAssets != 0 {
 		t.Fatalf("invalid request created %d assets", rollbackAssets)
 	}
@@ -91,18 +94,18 @@ func TestTaskAssetAttachDetachPreservesGlobalAssetAndAnchors(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	task, err := d.CreateTask("asset editing", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() { cleanupDeleteTask(d, task.ID) })
 	assetID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("manual-%d.example.test", time.Now().UnixNano())})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.Assets().DeleteByIDs([]int64{assetID}) })
+	t.Cleanup(func() { cleanupDeleteAssets(d.Assets(), assetID) })
 
 	mutation, err := d.Assets().AttachAssetsToTask(task.ID, []int64{assetID, assetID}, "authorized asset list item 3")
 	if err != nil {
@@ -131,9 +134,9 @@ func TestTaskAssetAttachDetachPreservesGlobalAssetAndAnchors(t *testing.T) {
 		t.Fatalf("detached task assets=%+v err=%v", assets, err)
 	}
 	var global, anchors, links int
-	_ = d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1`, assetID).Scan(&global)
-	_ = d.QueryRow(`SELECT count(*) FROM exploration_anchors WHERE node_id=$1 AND asset_id=$2`, intentID, assetID).Scan(&anchors)
-	_ = d.QueryRow(`SELECT count(*) FROM task_asset_links WHERE task_id=$1 AND asset_id=$2`, task.ID, assetID).Scan(&links)
+	mustScan(t, d.queryRowBG(`SELECT count(*) FROM assets WHERE id=$1`, assetID), &global)
+	mustScan(t, d.queryRowBG(`SELECT count(*) FROM exploration_anchors WHERE node_id=$1 AND asset_id=$2`, intentID, assetID), &anchors)
+	mustScan(t, d.queryRowBG(`SELECT count(*) FROM task_asset_links WHERE task_id=$1 AND asset_id=$2`, task.ID, assetID), &links)
 	if global != 1 || anchors != 1 || links != 0 {
 		t.Fatalf("global=%d anchors=%d links=%d", global, anchors, links)
 	}
@@ -144,7 +147,7 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	source, err := d.CreateTask("source assets", "goal", nil, 0, 0)
 	if err != nil {
@@ -154,7 +157,7 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(current.ID); _ = d.DeleteTask(source.ID) })
+	t.Cleanup(func() { cleanupDeleteTask(d, current.ID); cleanupDeleteTask(d, source.ID) })
 
 	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{
 		URL: fmt.Sprintf("https://intent-%d.example.test", time.Now().UnixNano()), TaskID: source.ID,
@@ -162,16 +165,16 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = d.Assets().DeleteByIDs([]int64{assetID}) })
+	t.Cleanup(func() { cleanupDeleteAssets(d.Assets(), assetID) })
 	intentID, err := d.Exploration(source.ExplorationID).AddIntent(map[string]any{"summary": "source worker"}, 5, []int64{assetID}, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Exploration(source.ExplorationID).SetNodeState(intentID, "done"); err != nil {
+	if err = d.Exploration(source.ExplorationID).SetNodeState(intentID, "done"); err != nil {
 		t.Fatal(err)
 	}
 	nodeID := intentID
-	if err := d.Assets().SetTaskAssetSource(source.ID, assetID, "agent", "recorded by a Worker via insert_assets", &nodeID); err != nil {
+	if err = d.Assets().SetTaskAssetSource(source.ID, assetID, "agent", "recorded by a Worker via insert_assets", &nodeID); err != nil {
 		t.Fatal(err)
 	}
 

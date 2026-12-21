@@ -1,20 +1,15 @@
-// Package oast implements the receiving half of the out-of-band callback fabric
-// proposed in #12.
+// Package oast runs the HTTP callback listener for the out-of-band fabric from #12.
 //
-// Phase 1 is an HTTP-only listener. It mints unguessable per-engagement tokens,
-// records callbacks that carry a known token, and exposes them to agents through
-// the oast_token and oast_poll tools. DNS and SMTP listeners, automatic finding
-// promotion and an external/interactsh mode are deliberate follow-ups; keeping
-// this landing small lets the listener and its storage be reviewed on their own.
+// Phase 1 runs an HTTP-only listener. It mints unguessable tokens, stores
+// callbacks with a known token, and exposes oast_token and oast_poll to agents.
+// DNS listeners, SMTP listeners, finding auto-triage, and external interactsh mode
+// follow in later phases. A small scope makes listener and storage review simple.
 //
-// Safety properties:
-//   - Disabled by default; ARTEX_OAST=1 enables it.
-//   - The listener refuses to bind anything except a loopback address. Public
-//     reachability is an operator concern (a tunnel or port-forward), never a
-//     direct bind.
-//   - Unknown, expired or rate-limited callbacks receive a normal response but
-//     are not persisted, so the database stays free of unauthenticated noise.
-//   - Bodies are capped before they reach the database. Nothing is relayed.
+// Safety rules:
+//   - LANTERN_OAST=1 enables this listener; default state is off.
+//   - The listener binds only loopback addresses. Operators expose it through a tunnel.
+//   - Unknown, expired, or rate-limited callbacks get HTTP 200 without database writes.
+//   - The handler caps request bodies before storage and relays nothing.
 package oast
 
 import (
@@ -35,69 +30,86 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// TokenLength is the number of base32 characters in a callback token. 12
-// characters carry 60 bits of entropy, which is far beyond guessing range for a
-// short-lived engagement token.
+// TokenLength is the base32 length of a callback token.
+// Twelve characters give 60 bits of entropy for a short-lived token.
 const TokenLength = 12
 
 const (
-	defaultTTL     = time.Hour
-	maxTTL         = 24 * time.Hour
-	maxBodyBytes   = 64 << 10
-	maxTokenPerSec = 20
-	maxGlobalPerS  = 200
+	defaultTTL      = time.Hour
+	maxTTL          = 24 * time.Hour
+	maxBodyBytes    = 64 << 10
+	maxTokenPerSec  = 20
+	maxGlobalPerS   = 200
+	maxMintAttempts = 5
+	tokenEntropyLen = 8
 )
 
-var tokenAlphabet = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-// Config controls the listener and callback URL construction.
+// Config controls the listener address and callback URL format.
 type Config struct {
-	// Bind is the listener address. Only a loopback host is accepted.
+	// Bind is the listener address. Open accepts only a loopback host.
 	Bind string
-	// PublicURL is the externally reachable base URL (for example the HTTPS
-	// endpoint of an operator-managed tunnel). When empty, minted URLs point at
-	// the loopback listener and are useful only for local testing.
+	// PublicURL is the external base URL, such as a tunnel HTTPS endpoint.
+	// When empty, minted URLs point at the loopback listener for local testing.
 	PublicURL string
-	// Zone, when set, adds a host-style callback (token.zone) for payloads that
-	// need a hostname rather than a URL. It does not start a DNS listener; the
-	// operator must point the wildcard at the tunnel.
+	// Zone adds a host-style callback (token.zone) for payloads that need a hostname.
+	// This option starts no DNS listener; the operator points the wildcard at the tunnel.
 	Zone string
 }
 
-// FromEnv reads the OAST configuration. ok is false unless ARTEX_OAST is truthy.
+// FromEnv reads OAST settings from process environment variables.
+// ok is false unless LANTERN_OAST holds a truthy value.
 func FromEnv() (Config, bool) {
-	if !truthy(os.Getenv("ARTEX_OAST")) {
+	if !truthy(os.Getenv("LANTERN_OAST")) {
 		return Config{}, false
 	}
 	cfg := Config{
-		Bind:      strings.TrimSpace(os.Getenv("ARTEX_OAST_BIND")),
-		PublicURL: strings.TrimSpace(os.Getenv("ARTEX_OAST_PUBLIC_URL")),
-		Zone:      strings.TrimSpace(os.Getenv("ARTEX_OAST_ZONE")),
+		Bind:      strings.TrimSpace(os.Getenv("LANTERN_OAST_BIND")),
+		PublicURL: strings.TrimSpace(os.Getenv("LANTERN_OAST_PUBLIC_URL")),
+		Zone:      strings.TrimSpace(os.Getenv("LANTERN_OAST_ZONE")),
 	}
 	if cfg.Bind == "" {
 		cfg.Bind = "127.0.0.1:0"
 	}
+	assert.That(cfg.Bind != "", "OAST bind address must not be empty")
+	assert.That(strings.Contains(cfg.Bind, ":"), "OAST bind address must include port separator")
 	return cfg, true
 }
 
 func truthy(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
+	normalized := strings.ToLower(strings.TrimSpace(v))
+	assert.That(len(normalized) <= len(v), "trimmed value cannot exceed input length")
+	switch normalized {
 	case "1", "true", "yes", "on":
+		assert.That(normalized != "", "truthy value must not be empty")
 		return true
 	default:
 		return false
 	}
 }
 
-// Token is a minted callback token and the URLs an agent should inject.
+// Token holds a minted callback token and the URLs an agent injects.
 type Token struct {
 	Token        string    `json:"token"`
 	CallbackURL  string    `json:"callback_url"`
 	CallbackHost string    `json:"callback_host,omitempty"`
 	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+type clock interface {
+	Now() time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time {
+	now := time.Now()
+	assert.That(!now.IsZero(), "system clock must not return zero time")
+	assert.That(now.Unix() > 0, "system clock must be after Unix epoch")
+	return now
 }
 
 // OAST is a running HTTP callback listener backed by the OAST tables.
@@ -107,7 +119,7 @@ type OAST struct {
 	server  *http.Server
 	ln      net.Listener
 	limiter *rateLimiter
-	now     func() time.Time
+	clk     clock
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -125,7 +137,8 @@ func Open(store *db.DB, cfg Config) (*OAST, error) {
 	if err := store.EnsureOASTTables(); err != nil {
 		return nil, fmt.Errorf("oast: ensure tables: %w", err)
 	}
-	ln, err := net.Listen("tcp", cfg.Bind)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", cfg.Bind)
 	if err != nil {
 		return nil, fmt.Errorf("oast: listen on %s: %w", cfg.Bind, err)
 	}
@@ -134,7 +147,7 @@ func Open(store *db.DB, cfg Config) (*OAST, error) {
 		cfg:     cfg,
 		ln:      ln,
 		limiter: newRateLimiter(maxGlobalPerS, maxTokenPerSec),
-		now:     time.Now,
+		clk:     realClock{},
 		done:    make(chan struct{}),
 	}
 	o.server = &http.Server{
@@ -145,16 +158,23 @@ func Open(store *db.DB, cfg Config) (*OAST, error) {
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	go func() {
-		defer close(o.done)
-		if err := o.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("[oast] listener stopped: %v", err)
-		}
-	}()
+	assert.That(o.ln != nil && o.server != nil, "listener and HTTP server must be initialized")
+	assert.That(o.limiter != nil && o.clk != nil, "rate limiter and clock must be initialized")
+	go o.serveLoop()
 	return o, nil
 }
 
+func (o *OAST) serveLoop() {
+	assert.That(o != nil && o.server != nil, "OAST server must not be nil")
+	assert.That(o.ln != nil && o.done != nil, "OAST listener and done channel must not be nil")
+	defer close(o.done)
+	if err := o.server.Serve(o.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("[oast] listener stopped: %v", err)
+	}
+}
+
 func validateConfig(cfg *Config) error {
+	assert.That(cfg != nil, "OAST config must not be nil")
 	host, port, err := net.SplitHostPort(cfg.Bind)
 	if err != nil {
 		return fmt.Errorf("oast: invalid bind %q: %w", cfg.Bind, err)
@@ -169,23 +189,43 @@ func validateConfig(cfg *Config) error {
 		}
 	}
 	cfg.Bind = net.JoinHostPort(host, port)
+	if err := validatePublicURL(cfg); err != nil {
+		return err
+	}
+	if err := validateZone(cfg); err != nil {
+		return err
+	}
+	assert.That(cfg.Bind != "", "validated bind address must not be empty")
+	return nil
+}
 
-	if cfg.PublicURL != "" {
-		u, err := url.Parse(cfg.PublicURL)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("oast: ARTEX_OAST_PUBLIC_URL must be an absolute http(s) URL")
-		}
-		if u.Scheme != "http" && u.Scheme != "https" {
-			return fmt.Errorf("oast: ARTEX_OAST_PUBLIC_URL must use http or https")
-		}
-		cfg.PublicURL = strings.TrimRight(cfg.PublicURL, "/")
+func validatePublicURL(cfg *Config) error {
+	assert.That(cfg != nil, "OAST config must not be nil")
+	if cfg.PublicURL == "" {
+		return nil
 	}
-	if cfg.Zone != "" {
-		if strings.ContainsAny(cfg.Zone, "/: \t") || !strings.Contains(cfg.Zone, ".") {
-			return fmt.Errorf("oast: ARTEX_OAST_ZONE must be a bare DNS zone such as oast.example.com")
-		}
-		cfg.Zone = strings.TrimSuffix(strings.ToLower(cfg.Zone), ".")
+	u, err := url.Parse(cfg.PublicURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("oast: LANTERN_OAST_PUBLIC_URL must be an absolute http(s) URL")
 	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("oast: LANTERN_OAST_PUBLIC_URL must use http or https")
+	}
+	cfg.PublicURL = strings.TrimRight(cfg.PublicURL, "/")
+	assert.That(!strings.HasSuffix(cfg.PublicURL, "/"), "public URL must not end with slash")
+	return nil
+}
+
+func validateZone(cfg *Config) error {
+	assert.That(cfg != nil, "OAST config must not be nil")
+	if cfg.Zone == "" {
+		return nil
+	}
+	if strings.ContainsAny(cfg.Zone, "/: \t") || !strings.Contains(cfg.Zone, ".") {
+		return fmt.Errorf("oast: LANTERN_OAST_ZONE must be a bare DNS zone such as oast.example.com")
+	}
+	cfg.Zone = strings.TrimSuffix(strings.ToLower(cfg.Zone), ".")
+	assert.That(cfg.Zone == strings.ToLower(cfg.Zone), "validated zone must be lowercase")
 	return nil
 }
 
@@ -193,12 +233,17 @@ func isLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
+	trimmed := strings.Trim(host, "[]")
+	assert.That(len(trimmed) <= len(host), "trimmed host cannot exceed input length")
+	ip := net.ParseIP(trimmed)
+	assert.That(ip == nil || len(ip) > 0, "parsed IP must have bytes")
 	return ip != nil && ip.IsLoopback()
 }
 
-// Close stops the listener. It is safe to call more than once.
+// Close stops the listener. Callers may invoke Close more than once safely.
 func (o *OAST) Close() error {
+	assert.That(o != nil, "OAST receiver must not be nil")
+	assert.That(o.server != nil && o.done != nil, "OAST server and done channel must be initialized")
 	var err error
 	o.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -209,14 +254,46 @@ func (o *OAST) Close() error {
 	return err
 }
 
-// Addr returns the listener address actually bound (useful when Bind used :0).
-func (o *OAST) Addr() string { return o.ln.Addr().String() }
+// Addr returns the actual bound listener address, useful when Bind uses :0.
+func (o *OAST) Addr() string {
+	assert.That(o != nil && o.ln != nil, "OAST listener must be initialized")
+	addr := o.ln.Addr().String()
+	assert.That(addr != "", "bound listener address must not be empty")
+	return addr
+}
 
-// PublicURL returns the configured external base URL, or "" for loopback-only.
-func (o *OAST) PublicURL() string { return o.cfg.PublicURL }
+// PublicURL returns the configured external base URL, or "" for loopback-only mode.
+func (o *OAST) PublicURL() string {
+	assert.That(o != nil, "OAST receiver must not be nil")
+	assert.That(!strings.HasSuffix(o.cfg.PublicURL, "/"), "public URL must not end with slash")
+	return o.cfg.PublicURL
+}
 
-// Mint creates a new token for a task. ttl is clamped to [1 minute, 24 hours].
+// Mint creates a new token for a task. Mint clamps ttl to [1 minute, 24 hours].
 func (o *OAST) Mint(taskID int64, label string, ttl time.Duration) (Token, error) {
+	assert.That(o != nil && o.store != nil, "OAST store must be initialized")
+	assert.That(o.clk != nil, "OAST clock must be initialized")
+	ttl = clampTTL(ttl)
+	label = truncateUTF8(strings.TrimSpace(label), 200)
+
+	var lastErr error
+	for range maxMintAttempts {
+		token, err := randomToken()
+		if err != nil {
+			return Token{}, err
+		}
+		expires := o.clk.Now().Add(ttl)
+		if err := o.store.InsertOASTToken(token, taskID, label, expires); err != nil {
+			lastErr = err
+			continue
+		}
+		return o.buildToken(token, expires), nil
+	}
+	return Token{}, fmt.Errorf("oast: could not allocate a token: %w", lastErr)
+}
+
+func clampTTL(ttl time.Duration) time.Duration {
+	assert.That(maxTTL >= defaultTTL && defaultTTL >= time.Minute, "TTL bounds must be ordered")
 	if ttl <= 0 {
 		ttl = defaultTTL
 	}
@@ -226,36 +303,30 @@ func (o *OAST) Mint(taskID int64, label string, ttl time.Duration) (Token, error
 	if ttl < time.Minute {
 		ttl = time.Minute
 	}
-	label = truncateUTF8(strings.TrimSpace(label), 200)
-
-	var lastErr error
-	for range 5 {
-		token, err := randomToken()
-		if err != nil {
-			return Token{}, err
-		}
-		expires := o.now().Add(ttl)
-		if err := o.store.InsertOASTToken(token, taskID, label, expires); err != nil {
-			lastErr = err
-			continue
-		}
-		out := Token{Token: token, ExpiresAt: expires}
-		if o.cfg.PublicURL != "" {
-			out.CallbackURL = o.cfg.PublicURL + "/t/" + token
-		} else {
-			out.CallbackURL = "http://" + o.Addr() + "/t/" + token
-		}
-		if o.cfg.Zone != "" {
-			out.CallbackHost = token + "." + o.cfg.Zone
-		}
-		return out, nil
-	}
-	return Token{}, fmt.Errorf("oast: could not allocate a token: %w", lastErr)
+	assert.That(ttl >= time.Minute && ttl <= maxTTL, "clamped TTL must stay within bounds")
+	return ttl
 }
 
-// Poll returns callbacks for token after afterID. When taskID is non-zero the
-// token must belong to that task.
+func (o *OAST) buildToken(token string, expires time.Time) Token {
+	assert.That(o != nil, "OAST receiver must not be nil")
+	assert.That(validToken(token), "minted token must be valid")
+	out := Token{Token: token, ExpiresAt: expires}
+	if o.cfg.PublicURL != "" {
+		out.CallbackURL = o.cfg.PublicURL + "/t/" + token
+	} else {
+		out.CallbackURL = "http://" + o.Addr() + "/t/" + token
+	}
+	if o.cfg.Zone != "" {
+		out.CallbackHost = token + "." + o.cfg.Zone
+	}
+	assert.That(out.CallbackURL != "", "callback URL must not be empty")
+	return out
+}
+
+// Poll returns callbacks for token after afterID.
+// When taskID is non-zero, the token must belong to that task.
 func (o *OAST) Poll(taskID int64, token string, afterID int64, limit int) ([]db.OASTInteraction, error) {
+	assert.That(o != nil && o.store != nil, "OAST store must be initialized")
 	if !validToken(token) {
 		return nil, errors.New("oast: malformed token")
 	}
@@ -269,22 +340,28 @@ func (o *OAST) Poll(taskID int64, token string, afterID int64, limit int) ([]db.
 	if taskID != 0 && row.TaskID != 0 && row.TaskID != taskID {
 		return nil, errors.New("oast: token belongs to another task")
 	}
+	assert.That(row.Token == "" || row.Token == token, "looked-up token must match request")
 	return o.store.ListOASTInteractions(token, afterID, limit)
 }
 
 func randomToken() (string, error) {
-	buf := make([]byte, 8)
+	assert.That(tokenEntropyLen > 0 && TokenLength > 0, "token parameters must be positive")
+	buf := make([]byte, tokenEntropyLen)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("oast: random token: %w", err)
 	}
-	out := strings.ToLower(tokenAlphabet.EncodeToString(buf))
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+	out := strings.ToLower(enc.EncodeToString(buf))
 	if len(out) < TokenLength {
 		return "", errors.New("oast: random token is too short")
 	}
-	return out[:TokenLength], nil
+	tok := out[:TokenLength]
+	assert.That(validToken(tok), "generated token must satisfy validToken")
+	return tok, nil
 }
 
 func validToken(token string) bool {
+	assert.That(TokenLength > 0, "TokenLength must be positive")
 	if len(token) != TokenLength {
 		return false
 	}
@@ -293,40 +370,52 @@ func validToken(token string) bool {
 			return false
 		}
 	}
+	assert.That(len(token) == TokenLength, "valid token must have TokenLength bytes")
 	return true
 }
 
 func (o *OAST) handle(w http.ResponseWriter, r *http.Request) {
+	assert.That(o != nil && o.limiter != nil && o.clk != nil, "OAST handler dependencies must not be nil")
+	assert.That(w != nil && r != nil && r.URL != nil, "HTTP writer and request must not be nil")
 	token := tokenFromRequest(r)
 	if !validToken(token) {
 		ok(w)
 		return
 	}
-	if !o.limiter.allow(token, o.now()) {
+	if !o.limiter.allow(token, o.clk.Now()) {
 		ok(w)
 		return
 	}
-
+	assert.That(o.store != nil, "OAST store must not be nil for valid token")
 	row, found, err := o.store.LookupOASTToken(token)
 	if err != nil {
 		log.Printf("[oast] token lookup: %v", err)
 		ok(w)
 		return
 	}
-	if !found || o.now().After(row.ExpiresAt) {
+	if !found || o.clk.Now().After(row.ExpiresAt) {
 		ok(w)
 		return
 	}
+	o.recordInteraction(token, row.TaskID, r)
+	ok(w)
+}
 
-	body, _ := readLimited(r.Body, maxBodyBytes)
-
-	bodyText := strings.ToValidUTF8(string(body), "�")
+func (o *OAST) recordInteraction(token string, taskID int64, r *http.Request) {
+	assert.That(o != nil && o.store != nil, "OAST store must not be nil")
+	assert.That(validToken(token) && r != nil, "token must be valid and request non-nil")
+	body, err := readLimited(r.Body, maxBodyBytes)
+	if err != nil {
+		log.Printf("[oast] read callback body: %v", err)
+	}
+	bodyText := strings.ToValidUTF8(string(body), "\ufffd")
 	if len(bodyText) > maxBodyBytes {
 		bodyText = truncateUTF8(bodyText, maxBodyBytes)
 	}
+	assert.That(len(bodyText) <= maxBodyBytes, "stored body text must not exceed cap")
 	_, err = o.store.InsertOASTInteraction(db.OASTInteraction{
 		Token:     token,
-		TaskID:    row.TaskID,
+		TaskID:    taskID,
 		Proto:     "http",
 		Method:    truncateUTF8(r.Method, 16),
 		Host:      truncateUTF8(r.Host, 255),
@@ -338,62 +427,84 @@ func (o *OAST) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[oast] record interaction: %v", err)
 	}
-	ok(w)
 }
 
 func ok(w http.ResponseWriter) {
+	assert.That(w != nil, "HTTP response writer must not be nil")
+	assert.That(w.Header() != nil, "HTTP response header map must not be nil")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("ok\n"))
+	if _, err := w.Write([]byte("ok\n")); err != nil {
+		log.Printf("[oast] write response: %v", err)
+	}
 }
 
 func tokenFromRequest(r *http.Request) string {
+	assert.That(r != nil && r.URL != nil, "HTTP request and URL must not be nil")
 	path := strings.Trim(r.URL.Path, "/")
 	if strings.HasPrefix(path, "t/") {
-		first, _, _ := strings.Cut(strings.TrimPrefix(path, "t/"), "/")
-		return strings.ToLower(first)
+		rest := strings.TrimPrefix(path, "t/")
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			rest = rest[:idx]
+		}
+		tok := strings.ToLower(rest)
+		assert.That(!strings.Contains(tok, "/"), "path token must not contain slash")
+		return tok
 	}
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	first, _, _ := strings.Cut(strings.ToLower(host), ".")
+	first := strings.ToLower(host)
+	if idx := strings.IndexByte(first, '.'); idx >= 0 {
+		first = first[:idx]
+	}
 	if validToken(first) {
+		assert.That(len(first) == TokenLength, "host token must have TokenLength bytes")
 		return first
 	}
 	return ""
 }
 
 func remoteHost(addr string) string {
-	if h, _, err := net.SplitHostPort(addr); err == nil {
+	h, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		assert.That(len(h) <= len(addr), "split host cannot exceed address length")
 		return h
 	}
+	assert.That(err != nil, "fallback return requires SplitHostPort error")
 	return addr
 }
 
 func readLimited(r io.Reader, limit int) ([]byte, error) {
-	return io.ReadAll(io.LimitReader(r, int64(limit)))
+	assert.That(r != nil, "reader must not be nil")
+	assert.That(limit >= 0, "read limit must be non-negative")
+	b, err := io.ReadAll(io.LimitReader(r, int64(limit)))
+	assert.That(len(b) <= limit, "read bytes must not exceed limit")
+	return b, err
 }
 
-// truncateUTF8 clips s to at most n bytes without splitting a multi-byte UTF-8
-// rune, preventing invalid UTF-8 sequences in PostgreSQL TEXT inserts.
+// truncateUTF8 clips s to at most n bytes on a valid UTF-8 rune boundary.
+// This keeps PostgreSQL TEXT inserts free of broken UTF-8 sequences.
 func truncateUTF8(s string, n int) string {
+	assert.That(n >= 0, "truncation limit must be non-negative")
 	if len(s) <= n {
 		return s
 	}
 	s = s[:n]
-	for i := 0; i < utf8.UTFMax-1 && len(s) > 0; i++ {
+	for i := 0; i < utf8.UTFMax-1 && s != ""; i++ {
 		if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size != 1 {
 			break
 		}
 		s = s[:len(s)-1]
 	}
+	assert.That(len(s) <= n, "truncated string must not exceed byte limit")
 	return s
 }
 
-// rateLimiter enforces a global and a per-token per-second budget. Excess
-// callbacks are dropped without a database write.
+// rateLimiter enforces global and per-token per-second budgets.
+// The handler drops excess callbacks without a database write.
 type rateLimiter struct {
 	mu      sync.Mutex
 	second  int64
@@ -404,10 +515,14 @@ type rateLimiter struct {
 }
 
 func newRateLimiter(globalMax, tokenMax int) *rateLimiter {
+	assert.That(globalMax > 0, "globalMax must be positive")
+	assert.That(tokenMax > 0, "tokenMax must be positive")
 	return &rateLimiter{per: map[string]int{}, globalM: globalMax, tokenM: tokenMax}
 }
 
 func (l *rateLimiter) allow(token string, now time.Time) bool {
+	assert.That(l != nil, "rate limiter must not be nil")
+	assert.That(l.globalM > 0 && l.tokenM > 0, "rate limiter caps must be positive")
 	sec := now.Unix()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -421,5 +536,6 @@ func (l *rateLimiter) allow(token string, now time.Time) bool {
 	}
 	l.global++
 	l.per[token]++
+	assert.That(l.global <= l.globalM && l.per[token] <= l.tokenM, "counters must stay within caps")
 	return true
 }

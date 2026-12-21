@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/intercept"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -65,7 +65,7 @@ func decodeCaseRequest(w http.ResponseWriter, r *http.Request, a any) bool {
 	}
 	return true
 }
-func (s *Server) caseFindingDTO(f *db.DBFinding) FindingDTO {
+func (s *Server) caseFindingDTO(f *db.Finding) FindingDTO {
 	return findingFromDB(f, s.resolveAssetIDs(f.AssetIDs))
 }
 func (s *Server) listFindingCases(w http.ResponseWriter, r *http.Request) {
@@ -99,7 +99,7 @@ func (s *Server) listFindingCases(w http.ResponseWriter, r *http.Request) {
 		if row.Case != nil {
 			c := contexts[row.Case.ID]
 			v["task_name"], v["task_description"], v["last_found_at"], v["asset_count"] = c.TaskName, c.TaskDescription, c.LastFoundAt, c.AssetCount
-			v["assets"] = append([]FindingAssetDTO{}, findingFromDB(&db.DBFinding{AssetIDs: c.AssetIDs}, assets).Assets...)
+			v["assets"] = append([]FindingAssetDTO{}, findingFromDB(&db.Finding{AssetIDs: c.AssetIDs}, assets).Assets...)
 		}
 		if row.FindingID > 0 {
 			f, err := s.m.pg.FindingCaseSummary(row.FindingID, q.Get("original_rows") == "1")

@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/intercept"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -55,16 +55,10 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAugment, oldResolve, oldPrompt := agent.ToolAugment, agent.ToolResolve, agent.PromptOverride
-	agent.ToolAugment = func(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
-		return s.findingRetestTools(), agent.DeferredInfo{}, func() {}
-	}
-	agent.ToolResolve = nil
-	agent.PromptOverride = func(string) (string, bool) { return agent.RetesterDefaultPrompt, true }
+	s.runtimeHooks = retestTestHooks{s: s}
 	t.Cleanup(func() {
 		cancel()
 		waitRetestIdle(t, s)
-		agent.ToolAugment, agent.ToolResolve, agent.PromptOverride = oldAugment, oldResolve, oldPrompt
 		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
 		_, _ = pg.DeleteFinding(fid)
 		pg.Close()
@@ -72,9 +66,22 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	return s, fid
 }
 
+type retestTestHooks struct {
+	agent.BaseRuntimeHooks
+	s *Server
+}
+
+func (h retestTestHooks) AugmentTools(context.Context, string) ([]actool.CoreTool, agent.DeferredInfo, agent.ToolCleanup) {
+	return h.s.findingRetestTools(), agent.DeferredInfo{}, agent.NoopCleanup{}
+}
+
+func (retestTestHooks) PromptOverride(string) (string, bool) {
+	return agent.RetesterDefaultPrompt, true
+}
+
 func setRetestProvider(s *Server, p retestProvider) {
 	s.chatAgent = agent.NewChatAgent(p, "test", s.m.dir, nil, 10000)
-	s.chatAgent.SetNonStreaming(func() bool { return true })
+	s.chatAgent.SetNonStreaming(agent.StaticBool(true))
 }
 
 func retestRequest(handler http.HandlerFunc, method string, id int64, body string) *httptest.ResponseRecorder {

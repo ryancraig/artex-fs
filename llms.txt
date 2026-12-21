@@ -16,9 +16,9 @@ Use this file as a concise entry point for AI agents and LLMs working with this 
 
 - [v0.3.32 Source Import Audit](audit/artex-v0.3.32-audit.md): Full diff review of `v0.3.15` → `v0.3.32`, dependency review, and FailSafe fixes.
 - [v0.3.15 Initial Audit](audit/artex-v0.3.15-audit.md): Initial source audit and November 2026 prebuilt-image backdoor indicators.
-- [Out-of-Band Callbacks (OAST)](docs/oast.md): Opt-in loopback HTTP callback listener (`ARTEX_OAST=1`), `oast_token` and `oast_poll`.
+- [Out-of-Band Callbacks (OAST)](docs/oast.md): Opt-in loopback HTTP callback listener (`LANTERN_OAST=1`), `oast_token` and `oast_poll`.
 - [Vulnerability Traffic Evidence](docs/vulnerability-traffic-evidence.md): Recording proxy evidence binding and export flow.
-- [HTTP User-Agent Policy](HTTP_USER_AGENT.md): Outbound User-Agent pool and `ARTEX_HTTP_USER_AGENT` override.
+- [HTTP User-Agent Policy](HTTP_USER_AGENT.md): Outbound User-Agent pool and `LANTERN_HTTP_USER_AGENT` override.
 
 ## Codebase Map
 

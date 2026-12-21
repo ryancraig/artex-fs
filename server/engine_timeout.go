@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 )
 
 // Task-level timeout coordinator (see the task-level timeout and wrap-up design doc, §4/§8.5).
@@ -327,7 +327,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 		return false
 	}
 	defer e.decInflight(t.ID)
-	emit := func(r db.Activity) { e.emitActivity(t, r) }
+	emit := engineActivityEmitter{e: e, t: t}
 	label := "Task timeout wrap-up"
 	if reason == db.StopReasonNoResult {
 		label = "No-result stop wrap-up"

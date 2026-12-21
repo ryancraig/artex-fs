@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/agent"
+	"github.com/ryancraig/lantern/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -424,11 +424,10 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	cancel()
 	td := t.TempDir()
 	s := New(ctx, m, td, td, td)
-	t.Cleanup(func() { agent.ToolResolve = nil })
 
-	// Verify auto gets resume_task, set_task_goals, add_task_intent via ToolResolve.
+	// Verify auto gets resume_task, set_task_goals, add_task_intent via ResolveTools.
 	hostTools, _ := s.hostTools()
-	autoTools := names(agent.ToolResolve(context.Background(), "auto", append(actool.DefaultTools(), hostTools...)))
+	autoTools := names(s.runtimeHooks.ResolveTools(context.Background(), "auto", append(actool.DefaultTools(), hostTools...)))
 	for _, want := range []string{"resume_task", "set_task_goals", "add_task_intent", "pause_task", "add_task_hint"} {
 		if _, ok := autoTools[want]; !ok {
 			t.Errorf("auto missing bound tool %q", want)
@@ -438,7 +437,7 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	// Verify mainagent gets resume_task alongside set_goals and add_intent.
 	ts := agent.NewToolSet(nil, "human")
 	mainBase := append(ts.MainAgentTools(), hostTools...)
-	mainTools := names(agent.ToolResolve(context.Background(), "mainagent", mainBase))
+	mainTools := names(s.runtimeHooks.ResolveTools(context.Background(), "mainagent", mainBase))
 	for _, want := range []string{"resume_task", "set_goals", "add_intent", "add_hint"} {
 		if _, ok := mainTools[want]; !ok {
 			t.Errorf("mainagent missing bound tool %q", want)

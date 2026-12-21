@@ -2,10 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"time"
 
-	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/ryancraig/lantern/internal/toolguard"
 )
 
 type metricValue struct {
@@ -39,18 +41,25 @@ type systemMetricsResponse struct {
 
 func toolResourceLimits() resourceLimitsInfo {
 	cfg := toolguard.FromEnv()
-	return resourceLimitsInfo{
+	info := resourceLimitsInfo{
 		ToolMemoryLimitMB:        cfg.MemoryLimitMB,
 		ToolTimeoutSeconds:       int(cfg.Timeout / time.Second),
 		ToolPidsLimit:            cfg.PidsLimit,
 		ToolCgroupAvailable:      toolguard.CgroupV2Available(),
 		ToolRSSWatchdogAvailable: cfg.RSSWatchdogAvailable(),
 	}
+	assert.That(info.ToolMemoryLimitMB >= 0, "tool memory limit must be non-negative")
+	assert.That(info.ToolTimeoutSeconds >= 0, "tool timeout must be non-negative")
+	return info
 }
 
-func (s *Server) systemMetrics(w http.ResponseWriter, r *http.Request) {
+func (s *Server) systemMetrics(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and response writer must not be nil")
 	out := systemMetricsSnapshot(s)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	assert.That(out.Scope != "", "metrics scope must not be empty")
+	if err := json.NewEncoder(w).Encode(out); err != nil {
+		log.Printf("[metrics] encode response: %v", err)
+	}
 }

@@ -1,12 +1,13 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/ryancraig/lantern/db"
 )
 
 func workerTailFor(runDir string, intent *db.Node) string {
@@ -14,12 +15,9 @@ func workerTailFor(runDir string, intent *db.Node) string {
 }
 
 func TestWorkerSystemHasNoPerIntentData(t *testing.T) {
-	orig := PromptOverride
-	PromptOverride = nil
-	t.Cleanup(func() { PromptOverride = orig })
-
-	a := workerSystem("127.0.0.1:8080", "/ca.pem", "/data")
-	b := workerSystem("127.0.0.1:8080", "/ca.pem", "/data")
+	ctx := context.Background()
+	a := workerSystem(ctx, "127.0.0.1:8080", "/ca.pem", "/data")
+	b := workerSystem(ctx, "127.0.0.1:8080", "/ca.pem", "/data")
 	if a != b {
 		t.Fatalf("worker system body not deterministic across builds")
 	}
@@ -29,16 +27,13 @@ func TestWorkerSystemHasNoPerIntentData(t *testing.T) {
 }
 
 func TestWorkerSystemPrefixStableAcrossIntents(t *testing.T) {
-	orig := PromptOverride
-	PromptOverride = nil
-	t.Cleanup(func() { PromptOverride = orig })
-
+	ctx := context.Background()
 	def := DeferredInfo{
 		FindingGuidance: "\n\nFINDING GUIDANCE",
 		Deferred:        []string{"mcp__b__x", "mcp__a__y"},
 		GlobalNames:     []string{"mcp__b__x", "mcp__a__y"},
 	}
-	base := workerSystem("127.0.0.1:8080", "/ca.pem", "/data")
+	base := workerSystem(ctx, "127.0.0.1:8080", "/ca.pem", "/data")
 	i1 := &db.Node{ID: 11, Payload: json.RawMessage(`{"summary":"probe login"}`)}
 	i2 := &db.Node{ID: 22, Payload: json.RawMessage(`{"summary":"probe upload"}`)}
 	s1, b1 := deferredSystemWithTail(base, workerTailFor("/data/tasks/1/i11", i1), def)

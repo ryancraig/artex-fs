@@ -1,27 +1,21 @@
 package agent
 
-// cold-digest §6: graph_overview folding + the restore tools.
-//
-//	coldDigestsRecent — builds the folded cold region for graph_overview:
-//	  cold_digests (flat {id, body, member_count}), newest-member first, capped.
-//	expand_digest(id)  — level-1 restore: a digest's member compact list.
-
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// digestMemberEntry builds the compact per-member view expand_digest returns —
-// same shape as recent_facts / recent_done_intents (§6.1 middle level). store is
-// the digest's OWNING store (the current task, or a read-only source task §2).
 func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[string]any {
-	n, _ := store.GetNode(id)
-	if n == nil {
+	assert.That(t != nil, "tool set must not be nil")
+	assert.That(store != nil, "exploration store must not be nil")
+	n, err := store.GetNode(id)
+	if err != nil || n == nil {
 		return map[string]any{"id": id, "missing": true}
 	}
 	m := compactNode(n)
@@ -32,17 +26,14 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 			m["confidence"] = c
 		}
 	}
+	assert.That(m != nil, "digest member entry must not be nil")
 	return m
 }
 
-// coldDigestsRecent returns a store's active digests as flat bodies for
-// graph_overview, ordered by the recency of their freshest member (max member id ≈
-// latest cooled node — a digest near the live frontier is likelier relevant), and
-// capped at `cap`. Overflow digest ids are returned separately (moreIDs) so they
-// stay reachable via expand_digest even when not shown inline — cold_digests is the
-// only exit for folded cold nodes. Shared by the current task overview and the
-// read-only related-task overview (§2 cross-task reuse).
-func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]any, moreIDs []int64) {
+// coldDigestsRecent returns active digests ordered by latest member ID up to limit.
+func coldDigestsRecent(store *db.ExplorationStore, limit int) (shown []map[string]any, moreIDs []int64) {
+	assert.That(store != nil, "exploration store must not be nil")
+	assert.That(limit >= 0, "digest limit must be non-negative")
 	ads, err := store.ActiveDigests()
 	if err != nil || len(ads) == 0 {
 		return nil, nil
@@ -50,15 +41,20 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 	type dg struct {
 		id        int64
 		entry     map[string]any
-		freshness int64 // max member id (ids are monotonic ≈ creation time)
+		freshness int64
 	}
 	items := make([]dg, 0, len(ads))
 	for _, d := range ads {
 		var p struct {
 			Body string `json:"body"`
 		}
-		_ = json.Unmarshal(d.Payload, &p)
-		ms, _ := store.DigestMembers(d.ID) // sorted asc → last = freshest
+		if unmarshalErr := json.Unmarshal(d.Payload, &p); unmarshalErr != nil {
+			p.Body = ""
+		}
+		ms, memErr := store.DigestMembers(d.ID)
+		if memErr != nil {
+			ms = nil
+		}
 		var fresh int64
 		if len(ms) > 0 {
 			fresh = ms[len(ms)-1]
@@ -71,54 +67,67 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].freshness > items[j].freshness })
 	for i, it := range items {
-		if i < cap {
+		if i < limit {
 			shown = append(shown, it.entry)
 		} else {
 			moreIDs = append(moreIDs, it.id)
 		}
 	}
+	assert.That(len(shown)+len(moreIDs) == len(items), "digest split must preserve item count")
 	return shown, moreIDs
 }
 
-// hiddenMembersFor returns a predicate telling whether a member is hidden (folded
-// into an active digest AND still cold) in the given store — so a source task's
-// overview folds exactly the way that task folds itself (§2 cross-task: "whatever display logic the
-// current task uses, the linked task uses too"). A revived (now hot) covered member is NOT
-// hidden (§6 render-time revival check). Returns a never-hidden predicate when the
-// store has no digests.
-func hiddenMembersFor(store *db.ExplorationStore) func(int64) bool {
-	covered, err := store.CoveredMembers()
-	if err != nil || len(covered) == 0 {
-		return func(int64) bool { return false }
-	}
-	var hot map[int64]bool
-	if cg, _, err := loadColdGraph(store); err == nil {
-		hot = cg.hotSet()
-	}
-	return func(id int64) bool { _, c := covered[id]; return c && !hot[id] }
+type hiddenMembersSet struct {
+	covered map[int64]int64
+	hot     map[int64]bool
 }
 
-// resolveDigest finds a digest node by id in the current task, else in a direct
-// source task (read-only, §2). Returns the node, its owning store, and the source
-// task id (0 = current task).
+func (h hiddenMembersSet) IsHidden(id int64) bool {
+	if len(h.covered) == 0 {
+		return false
+	}
+	_, c := h.covered[id]
+	return c && !h.hot[id]
+}
+
+// hiddenMembersFor returns a set that marks cold nodes covered by an active digest.
+func hiddenMembersFor(store *db.ExplorationStore) hiddenMembersSet {
+	assert.That(store != nil, "exploration store must not be nil")
+	covered, err := store.CoveredMembers()
+	if err != nil || len(covered) == 0 {
+		return hiddenMembersSet{}
+	}
+	var hot map[int64]bool
+	if cg, _, loadErr := loadColdGraph(store); loadErr == nil {
+		hot = cg.hotSet()
+	}
+	out := hiddenMembersSet{covered: covered, hot: hot}
+	assert.That(len(out.covered) == len(covered), "hidden members set must store covered map")
+	return out
+}
+
 func (t *ToolSet) resolveDigest(id int64) (*db.Node, *db.ExplorationStore, int64) {
-	if n, _ := t.ts.GetNode(id); n != nil && n.Kind == db.KindDigest {
+	assert.That(t != nil, "tool set must not be nil")
+	assert.That(t.ts != nil, "exploration store must not be nil")
+	if n, err := t.ts.GetNode(id); err == nil && n != nil && n.Kind == db.KindDigest {
 		return n, t.ts, 0
 	}
-	srcs, _ := t.ts.DirectSourceStores()
+	srcs, err := t.ts.DirectSourceStores()
+	if err != nil {
+		return nil, nil, 0
+	}
 	for _, s := range srcs {
-		if n, _ := s.Store.GetNode(id); n != nil && n.Kind == db.KindDigest {
+		if n, nodeErr := s.Store.GetNode(id); nodeErr == nil && n != nil && n.Kind == db.KindDigest {
+			assert.That(s.Task.TaskID > 0, "linked source task ID must be positive")
 			return n, s.Store, s.Task.TaskID
 		}
 	}
 	return nil, nil, 0
 }
 
-// expandDigest returns a digest's covered members as a compact list (§6.1). It is
-// a distinct tool from node_detail because it returns a LIST of members, not one
-// node's full detail.
 func (t *ToolSet) expandDigest() actool.CoreTool {
-	return t.writeExpTool("expand_digest",
+	assert.That(t != nil, "tool set must not be nil")
+	tool := t.writeExpTool("expand_digest",
 		"Expand a cold digest: returns a compact list of the members it folds (id/summary/state/confidence), in the same shape as the overview's recent_facts/recent_done_intents. For the full detail/evidence of one member use node_detail(member_id).",
 		map[string]any{
 			"type": "object",
@@ -127,39 +136,56 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			},
 			"required": []any{"id"},
 		},
-		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
-			var in struct {
-				ID int64 `json:"id"`
-			}
-			_ = json.Unmarshal(raw, &in)
-			n, store, srcTaskID := t.resolveDigest(in.ID)
-			if n == nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("#%d is not a digest node (not found in this task or in any directly linked task)", in.ID)})
-			}
-			var p struct {
-				Body string `json:"body"`
-			}
-			_ = json.Unmarshal(n.Payload, &p)
-			members, _ := store.DigestMembers(in.ID)
-			list := make([]map[string]any, 0, len(members))
-			for _, m := range members {
-				entry := t.digestMemberEntry(store, m)
-				if srcTaskID > 0 { // Members from a linked task: read-only, carry the inherited marker (§2)
-					entry["inherited"] = true
-					entry["source_task_id"] = srcTaskID
-				}
-				list = append(list, entry)
-			}
-			out := map[string]any{
-				"id":      in.ID,
-				"state":   n.State, // active / superseded
-				"body":    p.Body,
-				"members": list,
-			}
-			if srcTaskID > 0 {
-				out["inherited"] = true
-				out["source_task_id"] = srcTaskID
-			}
-			return jsonResult(out)
-		})
+		expandDigestRunner{ts: t},
+	)
+	assert.That(tool != nil, "expand_digest tool must not be nil")
+	return tool
+}
+
+type expandDigestRunner struct{ ts *ToolSet }
+
+func (r expandDigestRunner) Run(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+	assert.That(r.ts != nil, "tool set must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	var in struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return toolErr("invalid digest arguments")
+	}
+	n, store, srcTaskID := r.ts.resolveDigest(in.ID)
+	if n == nil {
+		return jsonResult(map[string]any{"error": fmt.Sprintf("#%d is not a digest node (not found in this task or in any directly linked task)", in.ID)})
+	}
+	var p struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		p.Body = ""
+	}
+	members, err := store.DigestMembers(in.ID)
+	if err != nil {
+		members = nil
+	}
+	list := make([]map[string]any, 0, len(members))
+	for _, m := range members {
+		entry := r.ts.digestMemberEntry(store, m)
+		if srcTaskID > 0 {
+			entry["inherited"] = true
+			entry["source_task_id"] = srcTaskID
+		}
+		list = append(list, entry)
+	}
+	out := map[string]any{
+		"id":      in.ID,
+		"state":   n.State,
+		"body":    p.Body,
+		"members": list,
+	}
+	if srcTaskID > 0 {
+		out["inherited"] = true
+		out["source_task_id"] = srcTaskID
+	}
+	assert.That(len(list) == len(members), "expanded member list length mismatch")
+	return jsonResult(out)
 }

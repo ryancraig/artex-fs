@@ -5,16 +5,14 @@ import (
 	"time"
 )
 
-// A profile's retry override must survive a full round trip through the real
-// column list — this is what catches a mis-ordered scan/insert after adding six
-// columns at once. Also pins the "empty api key on update keeps the row usable"
-// path, since that UPDATE has its own parameter numbering.
+// A profile retry override must round-trip through the full column list.
+// The test also covers blank-key updates with their own SQL parameter list.
 func TestProfileRetryRoundTrip(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	want := RetryOverride{
 		Connect: RetryRule{Attempts: 5, IntervalMS: 2000},
@@ -27,7 +25,7 @@ func TestProfileRetryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	t.Cleanup(func() { cleanupExec(d, `DELETE FROM llm_profiles WHERE id=$1`, id) })
 
 	got, err := d.ProfileByID(id)
 	if err != nil || got == nil {
@@ -39,7 +37,7 @@ func TestProfileRetryRoundTrip(t *testing.T) {
 	// Keyless update path (the UI sends no key when the user didn't retype it).
 	got.APIKey = ""
 	got.Retry.Stream = RetryRule{Attempts: 3, IntervalMS: 700}
-	if _, err := d.SaveProfile(got); err != nil {
+	if _, err = d.SaveProfile(got); err != nil {
 		t.Fatal(err)
 	}
 	after, err := d.ProfileByID(id)
@@ -64,14 +62,13 @@ func TestProfileRetryRoundTrip(t *testing.T) {
 	}
 }
 
-// Out-of-range values are clamped on the way in, so the DB CHECK constraint is
-// never what the user hears about.
+// SaveProfile clamps out-of-range values before the DB CHECK constraint runs.
 func TestProfileRetryClampedOnSave(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	id, err := d.SaveProfile(&LLMProfile{
 		Name: "t-retry-clamp", Format: "openai", Model: "m", APIKey: "k",
@@ -80,7 +77,7 @@ func TestProfileRetryClampedOnSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	t.Cleanup(func() { cleanupExec(d, `DELETE FROM llm_profiles WHERE id=$1`, id) })
 	got, err := d.ProfileByID(id)
 	if err != nil || got == nil {
 		t.Fatalf("ProfileByID: %v", err)
@@ -97,7 +94,7 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	before, hadBefore, err := d.GetSetting(settingLLMRetryPolicy)
 	if err != nil {
@@ -105,9 +102,11 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if hadBefore {
-			d.SetSetting(settingLLMRetryPolicy, before)
+			if setErr := d.SetSetting(settingLLMRetryPolicy, before); setErr != nil {
+				t.Errorf("restore setting: %v", setErr)
+			}
 		} else {
-			d.Exec(`DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy)
+			cleanupExec(d, `DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy)
 		}
 	})
 
@@ -127,7 +126,7 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 		t.Fatalf("breaker interval=%v, want 90s", d)
 	}
 
-	// Out-of-range values are clamped back into range on write; what is read back is the clamped value.
+	// Write clamps out-of-range values and reads back the clamped result.
 	if err := d.SetLLMRetryPolicy(LLMRetryPolicy{Stream: RetryRule{Attempts: 999, IntervalMS: 99_999_999}}); err != nil {
 		t.Fatal(err)
 	}
@@ -135,8 +134,8 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 		t.Fatalf("stream=%+v, want the 20 / 1h caps", got)
 	}
 
-	// Key missing = all defaults.
-	if _, err := d.Exec(`DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy); err != nil {
+	// Absent key returns all defaults.
+	if _, err := d.execBG(`DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy); err != nil {
 		t.Fatal(err)
 	}
 	if got := d.LLMRetryPolicy(); got != (LLMRetryPolicy{}) {

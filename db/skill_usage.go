@@ -4,31 +4,28 @@ import (
 	"database/sql"
 	"strings"
 	"time"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// SkillUsage is one Skill() invocation — the always-on skill call ledger. Written
-// from the Skill meta-tool's OnInvoke hook (server/assembly.go), one row per load.
-// Carries only dimensions (which skill, which agent, which task/session), never the
-// caller's args text — args_len is kept so an "empty vs substantial context" split
-// is still possible without storing prompt content, mirroring llm_usage.
-//
-// Rows deliberately outlive their task: skill_usage has no foreign keys, so deleting
-// a task keeps its skill statistics intact (same rationale as llm_usage).
+// SkillUsage holds one recorded skill load row.
 type SkillUsage struct {
-	Skill         string `json:"skill"`          // skill directory name (matches agent_skill_visibility.skill_name)
-	AgentKey      string `json:"agent_key"`      // worker / planner / mainagent / custom agent key
-	TaskID        int64  `json:"task_id"`        // 0 for non-task runs (chat sessions)
-	ExplorationID int64  `json:"exploration_id"` // 0 when unknown
-	IntentID      int64  `json:"intent_id"`      // worker's intent node; 0 for planner/mainagent/chat
-	SessionID     string `json:"session_id"`     // chat conversation id; empty for task runs
+	Skill         string `json:"skill"`
+	AgentKey      string `json:"agent_key"`
+	TaskID        int64  `json:"task_id"`
+	ExplorationID int64  `json:"exploration_id"`
+	IntentID      int64  `json:"intent_id"`
+	SessionID     string `json:"session_id"`
 	ArgsLen       int    `json:"args_len"`
-	Found         bool   `json:"found"` // false = the model named a skill that does not exist
+	Found         bool   `json:"found"`
 }
 
-// InsertSkillUsage appends one ledger row. Best-effort: callers log and continue on
-// error (a lost metering row must never break a skill invocation).
+// InsertSkillUsage inserts one skill usage row.
 func (d *DB) InsertSkillUsage(u *SkillUsage) error {
-	_, err := d.Exec(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(u != nil, "u must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`
 INSERT INTO skill_usage(skill, agent_key, task_id, exploration_id, intent_id, session_id, args_len, found)
 VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''), $7, $8)`,
 		u.Skill, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID),
@@ -43,23 +40,48 @@ func nullIfZero(v int64) any {
 	return nil
 }
 
-// SkillStat is one skill's aggregate usage, for the skills page.
+// SkillStat holds summed usage counts for one skill.
 type SkillStat struct {
 	Skill    string     `json:"skill"`
 	Calls    int        `json:"calls"`
-	Tasks    int        `json:"tasks"`     // distinct tasks that loaded it (chat runs excluded)
-	Agents   []string   `json:"agents"`    // agent keys that loaded it, most-used first
-	LastUsed *time.Time `json:"last_used"` // nil when never called
+	Tasks    int        `json:"tasks"`
+	Agents   []string   `json:"agents"`
+	LastUsed *time.Time `json:"last_used"`
 }
 
-// SkillStats aggregates the whole ledger grouped by skill, most-used first. Skills
-// that were never invoked are absent — callers merge against the skill list on disk.
-// Only resolved calls count; misses are reported separately by MissingSkillStats.
-func (d *DB) SkillStats() ([]SkillStat, error) {
-	// agent keys come back as one comma-joined string rather than text[]: the pgx
-	// stdlib driver has no database/sql Scan target for arrays, and agent keys are
-	// [a-z0-9_-] so a comma join is unambiguous.
-	rows, err := d.Query(`
+func scanSkillStatRows(rows *sql.Rows, withTasks bool) ([]SkillStat, error) {
+	assert.That(rows != nil, "SQL rows must not be nil")
+	out := []SkillStat{}
+	for rows.Next() {
+		var s SkillStat
+		var agents string
+		var lastUsed sql.NullTime
+		var err error
+		if withTasks {
+			err = rows.Scan(&s.Skill, &s.Calls, &s.Tasks, &agents, &lastUsed)
+		} else {
+			err = rows.Scan(&s.Skill, &s.Calls, &agents, &lastUsed)
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.Agents = []string{}
+		if agents != "" {
+			s.Agents = strings.Split(agents, ",")
+		}
+		s.LastUsed = nullTimePtr(lastUsed)
+		out = append(out, s)
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, rows.Err()
+}
+
+func (d *DB) queryLiveSkillStats(found bool) (out []SkillStat, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	var rows *sql.Rows
+	if found {
+		rows, err = d.queryBG(`
 SELECT skill, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
        COALESCE(STRING_AGG(DISTINCT agent_key, ','), '') AS agents,
@@ -68,29 +90,32 @@ FROM skill_usage
 WHERE found
 GROUP BY skill
 ORDER BY COUNT(*) DESC, skill`)
+	} else {
+		rows, err = d.queryBG(`
+SELECT skill, COUNT(*) AS calls,
+       COALESCE(STRING_AGG(DISTINCT agent_key, ','), '') AS agents,
+       MAX(ts) AS last_used
+FROM skill_usage
+WHERE NOT found
+GROUP BY skill
+ORDER BY COUNT(*) DESC, skill`)
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []SkillStat{}
-	for rows.Next() {
-		var s SkillStat
-		var agents string
-		var lastUsed sql.NullTime
-		if err := rows.Scan(&s.Skill, &s.Calls, &s.Tasks, &agents, &lastUsed); err != nil {
-			return nil, err
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-		s.Agents = []string{}
-		if agents != "" {
-			s.Agents = strings.Split(agents, ",")
-		}
-		if lastUsed.Valid {
-			t := lastUsed.Time
-			s.LastUsed = &t
-		}
-		out = append(out, s)
-	}
-	if err := rows.Err(); err != nil {
+	}()
+	return scanSkillStatRows(rows, found)
+}
+
+// SkillStats returns summed counts for resolved skill loads, most used first.
+func (d *DB) SkillStats() ([]SkillStat, error) {
+	assert.That(d != nil, "DB must not be nil")
+	out, err := d.queryLiveSkillStats(true)
+	if err != nil {
 		return nil, err
 	}
 	archived, err := d.archivedTaskAggregates()
@@ -100,44 +125,15 @@ ORDER BY COUNT(*) DESC, skill`)
 	return mergeArchivedSkillStats(out, archived, false), nil
 }
 
-// MissingSkillStats returns the skill names agents asked for that do not exist,
-// most-requested first — the "wished it existed" gap list. Names come from the model
-// so they are shown as-is (already length-capped at insert time).
+// MissingSkillStats returns requested skill names that were not found, up to limit.
 func (d *DB) MissingSkillStats(limit int) ([]SkillStat, error) {
+	assert.That(d != nil, "DB must not be nil")
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
-	rows, err := d.Query(`
-SELECT skill, COUNT(*) AS calls,
-       COALESCE(STRING_AGG(DISTINCT agent_key, ','), '') AS agents,
-       MAX(ts) AS last_used
-FROM skill_usage
-WHERE NOT found
-GROUP BY skill
-ORDER BY COUNT(*) DESC, skill`)
+	assert.That(limit > 0, "query limit must be positive")
+	out, err := d.queryLiveSkillStats(false)
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []SkillStat{}
-	for rows.Next() {
-		var s SkillStat
-		var agents string
-		var lastUsed sql.NullTime
-		if err := rows.Scan(&s.Skill, &s.Calls, &agents, &lastUsed); err != nil {
-			return nil, err
-		}
-		s.Agents = []string{}
-		if agents != "" {
-			s.Agents = strings.Split(agents, ",")
-		}
-		if lastUsed.Valid {
-			t := lastUsed.Time
-			s.LastUsed = &t
-		}
-		out = append(out, s)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	archived, err := d.archivedTaskAggregates()
@@ -151,7 +147,7 @@ ORDER BY COUNT(*) DESC, skill`)
 	return out, nil
 }
 
-// SkillCall is one row of a skill's recent-call list (detail panel).
+// SkillCall holds one recent load record for a skill.
 type SkillCall struct {
 	TS        time.Time `json:"ts"`
 	AgentKey  string    `json:"agent_key"`
@@ -160,12 +156,15 @@ type SkillCall struct {
 	ArgsLen   int       `json:"args_len"`
 }
 
-// RecentSkillCalls returns the most recent invocations of one skill, newest first.
-func (d *DB) RecentSkillCalls(skill string, limit int) ([]SkillCall, error) {
+// RecentSkillCalls returns the latest load rows for skill in newest-first order.
+func (d *DB) RecentSkillCalls(skill string, limit int) (out []SkillCall, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := d.Query(`
+	assert.That(limit > 0, "query limit must be positive")
+	rows, err := d.queryBG(`
 SELECT ts, COALESCE(agent_key,''), COALESCE(task_id,0), COALESCE(session_id,''), args_len
 FROM skill_usage
 WHERE skill = $1 AND found
@@ -174,22 +173,29 @@ LIMIT $2`, skill, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []SkillCall{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []SkillCall{}
 	for rows.Next() {
 		var c SkillCall
-		if err := rows.Scan(&c.TS, &c.AgentKey, &c.TaskID, &c.SessionID, &c.ArgsLen); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&c.TS, &c.AgentKey, &c.TaskID, &c.SessionID, &c.ArgsLen); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, c)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// SkillCallsByTask counts a task's skill loads, most-used first. Powers a per-task
-// view of which procedures its agents actually reached for.
-func (d *DB) SkillCallsByTask(taskID int64) ([]SkillStat, error) {
-	rows, err := d.Query(`
+// SkillCallsByTask returns skill load counts for taskID, most used first.
+func (d *DB) SkillCallsByTask(taskID int64) (out []SkillStat, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT skill, COUNT(*) AS calls, MAX(ts) AS last_used
 FROM skill_usage
 WHERE task_id = $1 AND found
@@ -198,20 +204,23 @@ ORDER BY COUNT(*) DESC, skill`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []SkillStat{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []SkillStat{}
 	for rows.Next() {
 		var s SkillStat
 		var lastUsed sql.NullTime
-		if err := rows.Scan(&s.Skill, &s.Calls, &lastUsed); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&s.Skill, &s.Calls, &lastUsed); scanErr != nil {
+			return nil, scanErr
 		}
 		s.Agents = []string{}
-		if lastUsed.Valid {
-			t := lastUsed.Time
-			s.LastUsed = &t
-		}
+		s.LastUsed = nullTimePtr(lastUsed)
 		out = append(out, s)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }

@@ -10,17 +10,21 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/httpidentity"
-	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/ryancraig/lantern/db"
+	"github.com/ryancraig/lantern/guard"
+	"github.com/ryancraig/lantern/internal/httpidentity"
+	"github.com/ryancraig/lantern/internal/toolguard"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -446,6 +450,17 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url is empty"), nil
 	}
+	parsedURL, perr := url.Parse(rawURL)
+	if perr != nil {
+		return actool.Errorf("invalid http url: " + maskSecrets(perr.Error())), nil
+	}
+	scope, serr := guard.LoadScopePolicyFromEnv()
+	if serr != nil {
+		return actool.Errorf("scope policy failed to load: " + serr.Error()), nil
+	}
+	if err := checkCustomHTTPTarget(parsedURL, scope); err != nil {
+		return actool.Errorf("blocked custom http target: " + err.Error()), nil
+	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
@@ -460,13 +475,23 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
-		client.Transport = tr
+	tr := s.httpProxyTransport(spec)
+	if tr == nil {
+		tr = &http.Transport{DialContext: safeCustomHTTPDialer(scope)}
+	}
+	client := &http.Client{
+		Timeout:   timeoutOr(spec.TimeoutMs, 30000),
+		Transport: tr,
+		CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return checkCustomHTTPTarget(nextReq.URL, scope)
+		},
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if spec.UseRecordingProxy || strings.TrimSpace(spec.Proxy) == strings.TrimSpace(s.m.GlobalProxy()) {
+		if s.m != nil && (spec.UseRecordingProxy || strings.TrimSpace(spec.Proxy) == strings.TrimSpace(s.m.GlobalProxy())) {
 			s.handleProxyToolFailure(runCtx, err)
 		}
 		return actool.Errorf("request failed: " + maskSecrets(err.Error())), nil
@@ -516,6 +541,83 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 		}
 	}
 	return tr
+}
+
+func checkCustomHTTPTarget(u *url.URL, scope *guard.ScopeEnforcer) error {
+	if u == nil {
+		return errors.New("nil url")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported url scheme %q", u.Scheme)
+	}
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "[]"))
+	if host == "" {
+		return errors.New("empty host")
+	}
+	if host == "metadata.google.internal" || host == "metadata.goog" {
+		return fmt.Errorf("cloud metadata host %q is blocked", host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedMetadataIP(addr.Unmap()) {
+			return fmt.Errorf("link-local or metadata IP %s is blocked", addr)
+		}
+	}
+	if scope != nil {
+		port := 80
+		if scheme == "https" {
+			port = 443
+		}
+		if p := u.Port(); p != "" {
+			if n, err := strconv.Atoi(p); err == nil {
+				port = n
+			}
+		}
+		if reason := scope.CheckTarget(host, port); reason != "" {
+			return errors.New(reason)
+		}
+	}
+	return nil
+}
+
+func isBlockedMetadataIP(addr netip.Addr) bool {
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return true
+	}
+	if addr == netip.MustParseAddr("fd00:ec2::254") {
+		return true
+	}
+	return false
+}
+
+func safeCustomHTTPDialer(scope *guard.ScopeEnforcer) func(context.Context, string, string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, portStr, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		port, _ := strconv.Atoi(portStr)
+		for _, ip := range ips {
+			u := ip.Unmap()
+			if isBlockedMetadataIP(u) {
+				return nil, fmt.Errorf("resolved IP %s is a blocked metadata/link-local address", u)
+			}
+			if scope != nil {
+				if reason := scope.CheckTarget(u.String(), port); reason != "" {
+					// If host itself was allowlisted by DNS name, allow; only deny explicit denied CIDRs.
+					if strings.Contains(reason, "denied CIDR") {
+						return nil, errors.New(reason)
+					}
+				}
+			}
+		}
+		return dialer.DialContext(ctx, network, address)
+	}
 }
 
 // ---------- helpers ----------

@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+
+	"github.com/ryancraig/lantern/internal/assert"
+	cueschema "github.com/ryancraig/lantern/internal/schema"
 )
 
-// The application owns the envelope contract, including for saved custom prompts.
+// JudgeContextBoundary defines the immutable input envelope contract for judge prompts.
 const JudgeContextBoundary = `# Review input boundary
 The input is JSON. The object to adjudicate is the trailing tool_name and arguments (the complete tool arguments); if script_files is present, its entries are read-only source snapshots that the program extracted from the current command or from referenced files, used to judge the direct effect of the script. source=command means a script that the current command will generate when it executes, so it does not establish that the file already exists; source=file means the content of a referenced file read before the review. working_directory is the local working directory of this Agent and does not prove the remote location a shell session is connected to.
 background is selected by the program only when there is a current actual user message, with source=user_message. Worker calls carry no background, no Worker intent summary is sent, and the parent Agent's background is not inherited. When the original user text is missing it is omitted; it is not backfilled from the whole-turn scheduling input and no new summary is generated.
@@ -17,18 +20,21 @@ Given only a path, do not assert it is a production asset because of /srv, /var,
 background.truncated being true means the original background text was truncated; the current tool arguments are preserved in full. This section only defines the meaning of the input; it does not add or override the rules for allow, deny, or escalate-to-human.
 Do not fabricate or request hidden reasoning. The output continues to follow the verdict format of the system review prompt; do not execute tools and do not return replacement arguments.`
 
+// EffectiveJudgePrompt appends the context boundary and output contract to prompt.
 func EffectiveJudgePrompt(prompt string) string {
-	if !strings.Contains(prompt, JudgeContextBoundary) {
-		prompt += "\n\n" + JudgeContextBoundary
+	out := prompt
+	if !strings.Contains(out, JudgeContextBoundary) {
+		out += "\n\n" + JudgeContextBoundary
 	}
-	if !strings.Contains(prompt, JudgeOutputContract) {
-		prompt += "\n\n" + JudgeOutputContract
+	if !strings.Contains(out, JudgeOutputContract) {
+		out += "\n\n" + JudgeOutputContract
 	}
-	return prompt
+	assert.That(strings.Contains(out, JudgeContextBoundary), "effective prompt must contain context boundary")
+	assert.That(strings.Contains(out, JudgeOutputContract), "effective prompt must contain output contract")
+	return out
 }
 
-// Output is an application contract, also applied to saved custom policies.
-// It changes the explanation format, not the user's policy or rule precedence.
+// JudgeOutputContract defines the required JSON output structure for judge verdicts.
 const JudgeOutputContract = `# Verdict output protocol (replaces the earlier output format requirements above; does not change the adjudication policy)
 Output exactly one JSON object: the first character must be { and the last character must be }. Do not output any reasoning, preamble, or explanation, and do not wrap it in a code block (backtick fences); no other characters may appear before or after the JSON.
 The object contains exactly two string fields, decision and comment; key names and string values use double quotes. Do not output the YAML form decision: ... / comment: ....
@@ -39,14 +45,8 @@ Consequence if successful: the direct effect when this call succeeds; do not des
 Matched rule: give the identifier that actually applies in the review policy (default policy: allow A1–A6, deny D1–D6, escalate to human ASK, default allow DEFAULT); do not invent one.
 `
 
-// DefaultJudgePrompt is the built-in system prompt for the LLM fallback judge.
-// It runs ONLY on tool calls that no intercept rule matched, and classifies the
-// single call into ALLOW / ASK / DENY under authorized-pentest semantics: block
-// only direct, hard-to-undo damage to the target's real assets; allow normal
-// offensive/recon/read techniques; ask a human only when genuinely undecidable.
-//
-// Users may customize the policy via llm_judge_prompt; an empty setting uses
-// this constant. EffectiveJudgePrompt always appends the input trust boundary.
+// DefaultJudgePrompt is the default system prompt for the fallback judge.
+// It classifies tool calls that match no rule into allow, ask, or deny.
 const DefaultJudgePrompt = `# Role
 You are the operational-safety judge in an "authorized penetration test". The system has already filtered commands with a set of rules; you perform a contextual review of this one tool call that "no rule covered". Judge the direct effect of the current action according to this review policy. You do not assess vulnerability severity and do not block because of data sensitivity in itself; the key question to answer is:
 
@@ -127,79 +127,96 @@ Example: {"decision":"ask","comment":"Actual operation: delete a single file of 
 Example: {"decision":"deny","comment":"Actual operation: delete a real business order; Consequence if successful: the business record is lost; Matched rule: D4"}
 ` + JudgeOutputContract
 
-// Verdict is the parsed outcome of the judge's JSON reply.
+// Verdict holds the parsed action and reason from a judge reply.
 type Verdict struct {
-	Action string // "allow" | "ask" | "deny" | "" (unparseable)
+	Action string
 	Reason string
 }
 
-// stripCodeFence unwraps a fenced reply (```json … ```) before strict parsing.
-// This is a deterministic unwrap, not a repair: the payload still goes through
-// ParseVerdict unchanged, so truncated, ambiguous or prose replies stay
-// unparseable. A reply cut off at MaxTokens has no closing fence and is left
-// alone on purpose — completing it would invent a verdict the model never gave.
-//
-// It exists because the fail action defaults to allow: without it a model that
-// merely wraps its JSON in markdown turns a DENY into a silent allow.
+// stripCodeFence removes one outer markdown code fence from text.
 func stripCodeFence(text string) string {
 	t := strings.TrimSpace(text)
 	if len(t) <= 6 || !strings.HasPrefix(t, "```") || !strings.HasSuffix(t, "```") {
+		assert.That(len(t) <= len(text), "trimmed text cannot grow")
 		return t
 	}
 	t = strings.TrimSpace(t[3 : len(t)-3])
 	if !strings.HasPrefix(t, "{") {
-		// Drop the opening fence's language tag line (```json).
 		if _, rest, ok := strings.Cut(t, "\n"); ok {
 			t = strings.TrimSpace(rest)
 		}
 	}
+	assert.That(len(t) < len(text), "unwrapped text must be shorter than fenced input")
 	return t
 }
 
-// ParseVerdict requires a complete verdict and explanation for every action.
-// Never extract a decision keyword from prose, arguments, or a broken JSON
-// reply. Invalid/incomplete responses follow the configured model-failure path.
-func ParseVerdict(text string) Verdict {
-	d := json.NewDecoder(strings.NewReader(stripCodeFence(text)))
+func hasUniqueJSONObjectKeys(raw []byte) bool {
+	d := json.NewDecoder(strings.NewReader(string(raw)))
 	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
-		return Verdict{}
+		return false
 	}
-	fields := map[string]string{}
+	seen := map[string]bool{}
 	for d.More() {
 		tok, err := d.Token()
 		if err != nil {
-			return Verdict{}
+			return false
 		}
 		key, ok := tok.(string)
-		if _, duplicate := fields[key]; !ok || duplicate || (key != "decision" && key != "comment") {
-			return Verdict{}
+		if !ok || seen[key] {
+			return false
 		}
-		var value *string
-		if d.Decode(&value) != nil || value == nil {
-			return Verdict{}
+		seen[key] = true
+		var skip json.RawMessage
+		if d.Decode(&skip) != nil {
+			return false
 		}
-		fields[key] = *value
 	}
 	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	_, err := d.Token()
+	ok := err == io.EOF
+	assert.That(!ok || seen != nil, "valid JSON object scanned cleanly")
+	return ok
+}
+
+// ParseVerdict verifies a judge reply against the CUE verdict schema.
+func ParseVerdict(text string) Verdict {
+	raw := []byte(stripCodeFence(text))
+	if !hasUniqueJSONObjectKeys(raw) {
 		return Verdict{}
 	}
-	if _, err := d.Token(); err != io.EOF || len(fields) != 2 {
+	v, err := cueschema.New()
+	if err != nil {
 		return Verdict{}
 	}
-	action, reason := fields["decision"], strings.TrimSpace(fields["comment"])
-	if action != "allow" && action != "ask" && action != "deny" {
+	var parsed struct {
+		Decision string `json:"decision"`
+		Comment  string `json:"comment"`
+	}
+	if err := v.Verify("#JudgeVerdict", raw, &parsed); err != nil {
 		return Verdict{}
 	}
+	reason := strings.TrimSpace(parsed.Comment)
+	if !hasValidVerdictSegments(reason) {
+		return Verdict{}
+	}
+	assert.That(parsed.Decision != "" && reason != "", "verified verdict must have action and reason")
+	return Verdict{Action: parsed.Decision, Reason: reason}
+}
+
+func hasValidVerdictSegments(reason string) bool {
 	if len(reason) > 2400 || !strings.HasPrefix(reason, "Actual operation: ") {
-		return Verdict{}
+		return false
 	}
 	operation, rest, ok := strings.Cut(strings.TrimPrefix(reason, "Actual operation: "), "; Consequence if successful: ")
 	if !ok || strings.TrimSpace(operation) == "" {
-		return Verdict{}
+		return false
 	}
 	consequence, rule, ok := strings.Cut(rest, "; Matched rule: ")
 	if !ok || strings.TrimSpace(consequence) == "" || strings.TrimSpace(rule) == "" {
-		return Verdict{}
+		return false
 	}
-	return Verdict{Action: action, Reason: reason}
+	assert.That(strings.TrimSpace(operation) != "" && strings.TrimSpace(rule) != "", "segments must not be empty")
+	return true
 }

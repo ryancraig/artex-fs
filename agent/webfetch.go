@@ -1,18 +1,18 @@
 package agent
 
 import (
-	"github.com/Autumn-27/artex/internal/webfetch"
 	"github.com/Autumn-27/norma/agentcore"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/ryancraig/lantern/internal/assert"
+	"github.com/ryancraig/lantern/internal/webfetch"
 )
 
-// newAgentSession installs ARTEX's resource-guarded Bash tool and configurable
-// WebFetch before the SDK builds the registry, so every agent role gets the
-// same memory/timeout guards and proxy/TLS settings.
+// newAgentSession installs guarded Bash, configurable WebFetch, and untrusted
+// output wrappers on all tools before agentcore builds the session.
 func newAgentSession(opts agentcore.Options) *agentcore.Session {
 	if opts.Tools == nil {
 		opts.Tools = guardedDefaultTools()
-	} else if opts.EnableWebFetch {
+	} else {
 		opts.Tools = append([]actool.CoreTool{}, opts.Tools...)
 	}
 	if opts.EnableWebFetch {
@@ -23,5 +23,11 @@ func newAgentSession(opts agentcore.Options) *agentcore.Session {
 			InsecureTLS: opts.WebFetchInsecureTLS,
 		}))
 	}
-	return agentcore.NewSession(opts)
+	for i, t := range opts.Tools {
+		opts.Tools[i] = guardPanic(t)
+	}
+	sess := agentcore.NewSession(opts)
+	assert.That(sess != nil, "created agent session must not be nil")
+	assert.That(!opts.EnableWebFetch, "SDK default WebFetch must stay disabled")
+	return sess
 }

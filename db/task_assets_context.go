@@ -1,14 +1,16 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/ryancraig/lantern/internal/assert"
 )
 
-// directTaskContextCTE is the current task plus exactly its explicitly related
-// source tasks. It is deliberately non-recursive.
 const directTaskContextCTE = `
 context_tasks AS (
   SELECT t.id AS task_id, t.exploration_id
@@ -21,8 +23,6 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
-// taskAssetVisibilityCTE reads the policy on every query. Explicit source tasks
-// contribute their own assets, never their global-sharing setting.
 const taskAssetVisibilityCTE = `,
 visible_assets AS (
   SELECT a.id FROM assets a
@@ -74,16 +74,16 @@ tested AS (
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 )`
 
-// scopeTargetCTE applies the live visibility policy to DSL and ID reads.
-// An isolated task sees only its own and explicitly related tasks' assets.
 const scopeTargetCTE = directTaskContextCTE + taskAssetVisibilityCTE + `,
 target AS (SELECT id FROM visible_assets)
 `
 
-// ListTaskScopeWithSources returns the current task's scope followed by the
-// scopes of its direct source tasks. TaskScope.TaskID preserves provenance.
-func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
-	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
+// ListTaskScopeWithSources returns scope entries for taskID and its direct sources.
+func (s *AssetStore) ListTaskScopeWithSources(taskID int64) (out []TaskScope, err error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	rows, err := s.db.queryBG(`WITH `+directTaskContextCTE+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
        COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
 FROM task_scope ts
@@ -93,48 +93,61 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []TaskScope{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []TaskScope{}
 	for rows.Next() {
 		var scope TaskScope
 		var companyID int64
-		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason); scanErr != nil {
+			return nil, scanErr
 		}
 		if companyID > 0 {
 			scope.CompanyID = &companyID
 		}
 		out = append(out, scope)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// TaskCoverageWithSources computes one coverage view over the union of the
-// current task and its direct sources: source scopes and anchored assets extend
-// the denominator, while fact anchors count as tested. No row is copied.
-func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
-	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
-SELECT count(*) FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id`, taskID).Scan(&cov.ScopeRows)
-	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
+// TaskCoverageWithSources computes combined asset coverage for taskID and direct sources.
+func (s *AssetStore) TaskCoverageWithSources(taskID int64) (cov *Coverage, err error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	cov = &Coverage{ByType: []CoverageByType{}}
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	if scanErr := s.db.queryRowBG(`WITH `+directTaskContextCTE+`
+SELECT count(*) FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id`, taskID).Scan(&cov.ScopeRows); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return nil, scanErr
+	}
+	rows, err := s.db.queryBG(`WITH `+contextCoverageCTE+`
 SELECT target.type, count(*) AS total,
        count(*) FILTER (WHERE target.id IN (SELECT asset_id FROM tested)) AS tested
 FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var byType CoverageByType
-		if err := rows.Scan(&byType.Type, &byType.Total, &byType.Tested); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&byType.Type, &byType.Total, &byType.Tested); scanErr != nil {
+			return nil, scanErr
 		}
 		cov.ByType = append(cov.ByType, byType)
 		cov.Denominator += byType.Total
 		cov.Tested += byType.Tested
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
 	if cov.Denominator > 0 {
 		pct := float64(cov.Tested) / float64(cov.Denominator)
@@ -143,12 +156,14 @@ FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 	return cov, nil
 }
 
-// ListUntestedAssetsWithSources is the direct-source-aware backlog query used
-// by inherited tasks. Source fact anchors remove assets from the backlog.
-func (s *AssetStore) ListUntestedAssetsWithSources(taskID int64, typ string, limit, offset int) ([]CoverageAsset, int, error) {
+// ListUntestedAssetsWithSources returns paginated untested assets across taskID and sources.
+func (s *AssetStore) ListUntestedAssetsWithSources(taskID int64, typ string, limit, offset int) (out []CoverageAsset, total int, err error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	if limit <= 0 {
 		limit = 10
 	}
+	assert.That(limit > 0, "query limit must be positive")
 	if offset < 0 {
 		offset = 0
 	}
@@ -158,40 +173,74 @@ func (s *AssetStore) ListUntestedAssetsWithSources(taskID int64, typ string, lim
 		typeFilter = " AND target.type = $2"
 		args = append(args, typ)
 	}
-	var total int
-	if err := s.db.QueryRow(`WITH `+contextCoverageCTE+`
-SELECT count(*) FROM target WHERE target.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	if scanErr := s.db.queryRowBG(`WITH `+contextCoverageCTE+`
+SELECT count(*) FROM target WHERE target.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total); scanErr != nil {
+		return nil, 0, scanErr
 	}
 	pageArgs := append(append([]any{}, args...), limit, offset)
 	limitPosition := strconv.Itoa(len(args) + 1)
 	offsetPosition := strconv.Itoa(len(args) + 2)
-	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
+	rows, err := s.db.queryBG(`WITH `+contextCoverageCTE+`
 SELECT target.id, target.type, target.label FROM target
 WHERE target.id NOT IN (SELECT asset_id FROM tested)`+typeFilter+`
 ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs...)
 	if err != nil {
 		return nil, total, err
 	}
-	defer rows.Close()
-	out := []CoverageAsset{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []CoverageAsset{}
 	for rows.Next() {
 		var asset CoverageAsset
-		if err := rows.Scan(&asset.ID, &asset.Type, &asset.Label); err != nil {
-			return nil, total, err
+		if scanErr := rows.Scan(&asset.ID, &asset.Type, &asset.Label); scanErr != nil {
+			return nil, total, scanErr
 		}
 		out = append(out, asset)
 	}
+	assert.That(out != nil, "result collection must not be nil")
 	return out, total, rows.Err()
 }
 
-// HostsByTaskWithSources resolves exact HTTP host candidates from assets that
-// are attached to, anchored by, or in scope for the current task or a direct
-// source. Traffic remains global and is not copied. This read helper must not be
-// used for destructive task cleanup; HostsByTask intentionally retains that
-// narrower, task-owned behavior.
+// HostsByTaskWithSources resolves HTTP host candidates for taskID and its direct sources.
 func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
-	rows, err := s.db.Query(`WITH `+directTaskContextCTE+taskAssetVisibilityCTE+`,
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	hosts, err := s.assetHostsWithSources(taskID)
+	if err != nil {
+		return nil, err
+	}
+	scopes, err := s.ListTaskScopeWithSources(taskID)
+	if err != nil {
+		return nil, err
+	}
+	addScopedHosts(hosts, scopes)
+	out := make([]string, 0, len(hosts))
+	for host := range hosts {
+		out = append(out, host)
+	}
+	sort.Strings(out)
+	assert.That(len(out) == len(hosts), "sorted host list count mismatch")
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
+}
+
+func addNormalizedHost(hosts map[string]struct{}, host string) {
+	assert.That(hosts != nil, "hosts map must not be nil")
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host != "" {
+		hosts[host] = struct{}{}
+	}
+}
+
+func (s *AssetStore) assetHostsWithSources(taskID int64) (hosts map[string]struct{}, err error) {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	rows, err := s.db.queryBG(`WITH `+directTaskContextCTE+taskAssetVisibilityCTE+`,
 context_assets AS (
   SELECT DISTINCT a.id
   FROM assets a
@@ -222,60 +271,68 @@ FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	hosts := map[string]struct{}{}
-	add := func(host string) {
-		host = strings.TrimSpace(strings.ToLower(host))
-		if host != "" {
-			hosts[host] = struct{}{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-	}
+	}()
+	hosts = map[string]struct{}{}
 	for rows.Next() {
 		var domain, ip, rawURL string
-		if err := rows.Scan(&domain, &ip, &rawURL); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&domain, &ip, &rawURL); scanErr != nil {
+			return nil, scanErr
 		}
-		add(domain)
-		add(ip)
-		if parsed, err := url.Parse(rawURL); err == nil {
-			add(parsed.Hostname())
+		addNormalizedHost(hosts, domain)
+		addNormalizedHost(hosts, ip)
+		if parsed, parseErr := url.Parse(rawURL); parseErr == nil {
+			addNormalizedHost(hosts, parsed.Hostname())
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	// A task may be scoped to domains before the asset graph has materialized
-	// every matching subdomain/service row. Include the declared scope values so
-	// task HTTP history still sees the real recorded traffic. Root domains use a
-	// wildcard marker understood by traffic.Page and therefore include subdomains.
-	scopes, err := s.ListTaskScopeWithSources(taskID)
-	if err != nil {
-		return nil, err
-	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	return hosts, rows.Err()
+}
+
+func addScopedHosts(hosts map[string]struct{}, scopes []TaskScope) {
+	assert.That(hosts != nil, "hosts map must not be nil")
 	rootDomains := map[string]bool{}
 	for _, scope := range scopes {
-		domain := strings.TrimSpace(strings.ToLower(scope.Domain))
-		switch scope.Kind {
-		case "root_domain":
-			if domain != "" {
-				add(domain)
-				rootDomains[domain] = false
-			}
-		case "subdomain":
-			if domain != "" {
-				add(domain)
-			}
-		case "ip", "cidr":
-			add(strings.TrimSpace(strings.ToLower(scope.Value)))
-			network := strings.TrimSpace(strings.ToLower(scope.Net))
-			add(network)
-			if slash := strings.IndexByte(network, '/'); slash > 0 {
-				add(network[:slash])
-			}
+		addSingleScopedHost(hosts, rootDomains, scope)
+	}
+	markSubdomainRoots(rootDomains, scopes)
+	for root, hasChildren := range rootDomains {
+		if !hasChildren {
+			addNormalizedHost(hosts, "*."+root)
 		}
 	}
+	assert.That(hosts != nil, "hosts map remained non-nil")
+}
+
+func addSingleScopedHost(hosts map[string]struct{}, rootDomains map[string]bool, scope TaskScope) {
+	assert.That(hosts != nil, "hosts map must not be nil")
+	assert.That(rootDomains != nil, "root domains map must not be nil")
+	domain := strings.TrimSpace(strings.ToLower(scope.Domain))
+	switch scope.Kind {
+	case "root_domain":
+		if domain != "" {
+			addNormalizedHost(hosts, domain)
+			rootDomains[domain] = false
+		}
+	case "subdomain":
+		if domain != "" {
+			addNormalizedHost(hosts, domain)
+		}
+	case "ip", "cidr":
+		addNormalizedHost(hosts, scope.Value)
+		network := strings.TrimSpace(strings.ToLower(scope.Net))
+		addNormalizedHost(hosts, network)
+		if slash := strings.IndexByte(network, '/'); slash > 0 {
+			addNormalizedHost(hosts, network[:slash])
+		}
+	}
+}
+
+func markSubdomainRoots(rootDomains map[string]bool, scopes []TaskScope) {
+	assert.That(rootDomains != nil, "root domains map must not be nil")
 	for _, scope := range scopes {
 		if scope.Kind != "subdomain" {
 			continue
@@ -287,15 +344,4 @@ FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)
 			}
 		}
 	}
-	for root, hasChildren := range rootDomains {
-		if !hasChildren {
-			add("*." + root)
-		}
-	}
-	out := make([]string, 0, len(hosts))
-	for host := range hosts {
-		out = append(out, host)
-	}
-	sort.Strings(out)
-	return out, nil
 }

@@ -7,14 +7,14 @@ func TestToolUsageLedger(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	const (
 		toolA = "zz_test_tool_usage_a"
 		toolB = "zz_test_tool_usage_b"
 	)
 	cleanup := func() {
-		_, _ = d.Exec(`DELETE FROM tool_usage WHERE tool_key IN ($1,$2)`, toolA, toolB)
+		cleanupExec(d, `DELETE FROM tool_usage WHERE tool_key IN ($1,$2)`, toolA, toolB)
 	}
 	cleanup()
 	defer cleanup()
@@ -26,7 +26,7 @@ func TestToolUsageLedger(t *testing.T) {
 		{ToolKey: toolB, AgentKey: "worker", TaskID: 991},
 	}
 	for _, row := range rows {
-		if err := d.InsertToolUsage(row); err != nil {
+		if err = d.InsertToolUsage(row); err != nil {
 			t.Fatalf("insert %s: %v", row.ToolKey, err)
 		}
 	}

@@ -8,11 +8,10 @@ import (
 	"testing"
 )
 
-// Stop after receiving the probe so this request regression needs no database.
 func TestProbeUserAgent(t *testing.T) {
 	for _, ua := range []string{"", "Captured-UA/1.0"} {
 		t.Run(ua, func(t *testing.T) {
-			t.Setenv("ARTEX_HTTP_USER_AGENT", ua)
+			t.Setenv("LANTERN_HTTP_USER_AGENT", ua)
 			calls := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
@@ -29,7 +28,7 @@ func TestProbeUserAgent(t *testing.T) {
 				return errors.New("probe captured")
 			}
 			e := &Engine{client: client}
-			e.doHTTP(1, server.URL)
+			e.doHTTP(server.URL)
 			if calls != 1 {
 				t.Fatalf("probe calls = %d, want 1", calls)
 			}

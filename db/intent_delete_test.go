@@ -43,16 +43,16 @@ func TestSoftDeleteIntent(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	expID, err := d.CreateExploration("soft delete", "soft delete goal")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	defer cleanupExec(d, `DELETE FROM explorations WHERE id=$1`, expID)
 	es := d.Exploration(expID)
 
 	intent := mustIntent(t, es, "intent to delete")
-	if err := es.SetIntentState(intent, "paused"); err != nil {
+	if err = es.SetIntentState(intent, "paused"); err != nil {
 		t.Fatal(err)
 	}
 	summary, err := es.SoftDeleteIntent(intent, "wrong direction")
@@ -84,18 +84,18 @@ func TestSoftDeleteIntent(t *testing.T) {
 	}
 }
 
-// TestHardDeleteCascadesExclusiveDescendants: a hard delete cascades along the chain, deleting exclusive descendants down to the leaves.
+// TestHardDeleteCascadesExclusiveDescendants removes exclusive descendants along the chain.
 func TestHardDeleteCascadesExclusiveDescendants(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	expID, err := d.CreateExploration("hard cascade", "cascade delete")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	defer cleanupExec(d, `DELETE FROM explorations WHERE id=$1`, expID)
 	es := d.Exploration(expID)
 
 	// intent1 --yields--> fact1 --derived_from--> intent2 --yields--> fact2 (leaf)
@@ -127,12 +127,12 @@ func TestHardDeletePreservesSharedAndGoal(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	expID, err := d.CreateExploration("hard preserve", "preserve shared/goal")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	defer cleanupExec(d, `DELETE FROM explorations WHERE id=$1`, expID)
 	es := d.Exploration(expID)
 
 	goal, err := es.AddGoal(map[string]any{"text": "take over the admin panel"}, "human")

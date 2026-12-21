@@ -14,25 +14,25 @@ agent still correlates it with the injected payload and records the finding.
 The feature is off by default.
 
 ```bash
-export ARTEX_OAST=1
-export ARTEX_OAST_PUBLIC_URL=https://oast.example.com   # tunnel / public endpoint
-export ARTEX_OAST_ZONE=oast.example.com                  # optional host-style tokens
-export ARTEX_OAST_BIND=127.0.0.1:8088                    # optional; loopback only
+export LANTERN_OAST=1
+export LANTERN_OAST_PUBLIC_URL=https://oast.example.com   # tunnel / public endpoint
+export LANTERN_OAST_ZONE=oast.example.com                  # optional host-style tokens
+export LANTERN_OAST_BIND=127.0.0.1:8088                    # optional; loopback only
 ```
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ARTEX_OAST` | off | `1`, `true`, `yes` or `on` enables the listener |
-| `ARTEX_OAST_BIND` | `127.0.0.1:0` | listener address; a non-loopback host is refused |
-| `ARTEX_OAST_PUBLIC_URL` | empty | absolute `http(s)` base URL of the operator's tunnel |
-| `ARTEX_OAST_ZONE` | empty | bare DNS zone used to also return `token.zone` |
+| `LANTERN_OAST` | off | `1`, `true`, `yes` or `on` enables the listener |
+| `LANTERN_OAST_BIND` | `127.0.0.1:0` | listener address; a non-loopback host is refused |
+| `LANTERN_OAST_PUBLIC_URL` | empty | absolute `http(s)` base URL of the operator's tunnel |
+| `LANTERN_OAST_ZONE` | empty | bare DNS zone used to also return `token.zone` |
 
-Without `ARTEX_OAST_PUBLIC_URL`, minted URLs point at the loopback listener and
+Without `LANTERN_OAST_PUBLIC_URL`, minted URLs point at the loopback listener and
 are useful only for local testing — a target cannot reach your loopback address.
 Expose the listener with a tunnel or port-forward you control; ARTEX never binds
 a public interface itself.
 
-When `ARTEX_OAST_ZONE` is set, tokens also come with a `callback_host` such as
+When `LANTERN_OAST_ZONE` is set, tokens also come with a `callback_host` such as
 `abc234def567.oast.example.com`. This does not start a DNS server: point the
 wildcard `*.oast.example.com` at the same tunnel (or add an HTTP DNS listener in
 a later phase).
