@@ -176,7 +176,6 @@ func terminalReasonHint(reason harness.TerminalReason) string {
 	case "":
 		return "The run's context was cancelled, but no Terminal event was produced underneath"
 	default:
-		assert.That(reason != "", "unknown terminal reason must be non-empty")
 		return "Unknown terminal state; the harness may have added a new TerminalReason - please extend terminalReasonHint"
 	}
 }

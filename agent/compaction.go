@@ -552,7 +552,6 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	if body == "" {
 		return "", fmt.Errorf("empty body from model")
 	}
-	assert.That(body != "", "compressed digest body must not be empty")
 	return body, nil
 }
 

@@ -649,10 +649,8 @@ func truncateUTF8(b []byte, n int) string {
 
 func nullIfEmpty(s string) any {
 	if s == "" {
-		assert.That(s == "", "empty string maps to nil")
 		return nil
 	}
-	assert.That(s != "", "non-empty string returned")
 	return s
 }
 

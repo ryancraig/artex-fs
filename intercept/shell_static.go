@@ -550,7 +550,6 @@ func renderLiteralHeredoc(body *syntax.Word, quoted bool) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	assert.That(err == nil, "heredoc document expand succeeded")
 	return content, true
 }
 

@@ -143,7 +143,6 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 	if text != "" {
 		return "", errors.New("side-question context preparation reached its processing limit for this request; narrow the question and retry")
 	}
-	assert.That(text == "", "all summary chunks must be consumed")
 	return prior, nil
 }
 

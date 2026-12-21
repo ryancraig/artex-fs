@@ -205,7 +205,6 @@ func openCgroupScope(dir string) *cgroupScope {
 	if dir == "" {
 		return nil
 	}
-	assert.That(dir != "", "cgroup scope dir must not be empty")
 	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil

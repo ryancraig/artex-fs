@@ -100,7 +100,6 @@ func (r *Registry) Restore(id int64, st State) {
 	defer r.mu.Unlock()
 	cp := st
 	r.m[id] = &cp
-	assert.That(r.m[id] != nil, "restored state must be stored")
 }
 
 // Get returns a copy of one profile's breaker state.

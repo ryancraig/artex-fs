@@ -62,7 +62,6 @@ func IsUntrustedTool(toolName string) bool {
 		"replay_send", "oast_poll", "diff_identity", "ExecuteExtraTool":
 		return true
 	default:
-		assert.That(name != "WebFetch", "WebFetch must be treated as untrusted")
 		return false
 	}
 }

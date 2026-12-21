@@ -53,7 +53,6 @@ func BaseDir() string {
 	if isGoRunDir(dir) {
 		return "."
 	}
-	assert.That(!isGoRunDir(dir), "non-go-run directory must not match go-run path")
 	return dir
 }
 
@@ -254,7 +253,6 @@ func isSensitiveQueryKey(k string) bool {
 	case "password", "pass", "token", "api_key", "apikey", "secret", "access_token":
 		return true
 	default:
-		assert.That(strings.ToLower(strings.TrimSpace(k)) != "password", "password must be sensitive")
 		return false
 	}
 }

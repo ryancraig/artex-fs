@@ -242,7 +242,6 @@ func (c Config) Provider() string {
 // NewProvider builds an LLM provider with a fresh RequestLimiter.
 func (c Config) NewProvider() (llm.Provider, error) {
 	limiter := &RequestLimiter{}
-	assert.That(limiter != nil, "request limiter must not be nil")
 	return c.NewProviderWithLimiter(limiter)
 }
 
@@ -480,6 +479,5 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	if reply == "" {
 		return lat, "", fmt.Errorf("model returned no reply content (the request went through, but no text came back)")
 	}
-	assert.That(reply != "", "connection test reply must not be empty")
 	return lat, reply, nil
 }

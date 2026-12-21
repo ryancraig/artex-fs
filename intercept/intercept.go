@@ -450,7 +450,6 @@ func (i *Interceptor) getSettingFloat(key string, def float64) float64 {
 	if err != nil {
 		return def
 	}
-	assert.That(err == nil, "parsed float must have nil error")
 	return n
 }
 
@@ -464,7 +463,6 @@ func (i *Interceptor) getSettingInt(key string, def int) int {
 	if err != nil {
 		return def
 	}
-	assert.That(err == nil, "parsed integer must have nil error")
 	return n
 }
 

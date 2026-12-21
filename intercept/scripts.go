@@ -531,7 +531,6 @@ func extractToolCommand(tool string, arguments json.RawMessage) (string, bool) {
 	if strings.TrimSpace(command) == "" {
 		return "", false
 	}
-	assert.That(strings.TrimSpace(command) != "", "extracted command must be non-empty")
 	assert.That(tool != "", "tool name must not be empty")
 	return command, true
 }

@@ -231,8 +231,6 @@ func defaultPort(scheme, p string) int {
 	case "http":
 		return 80
 	default:
-		assert.That(scheme != "http", "precondition failed: scheme != 'http'")
-		assert.That(scheme != "https", "precondition failed: scheme != 'https'")
 		return 0
 	}
 }

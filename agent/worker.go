@@ -140,7 +140,6 @@ const settleWrapUpPrompt = "You are about to be terminated because your budget i
 // NewWorker constructs a Worker backed by prov and workDir.
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	w := &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
-	assert.That(w != nil, "worker must not be nil")
 	assert.That(w.window == window, "worker window mismatch")
 	return w
 }

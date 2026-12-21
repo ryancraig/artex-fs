@@ -64,7 +64,6 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	if isBlockedDialIP(ip) {
 		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
 	}
-	assert.That(!isBlockedDialIP(ip), "permitted dial IP must not be blocked")
 	return nil
 }
 

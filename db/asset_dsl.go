@@ -484,9 +484,6 @@ func (b *whereBuilder) buildArrayLeaf(field, col string, e Expr) (string, error)
 		p := b.next("%" + e.Value + "%")
 		return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
 	default:
-		assert.That(e.Op != "=", "precondition failed: e.Op != '='")
-		assert.That(e.Op != "==", "precondition failed: e.Op != '=='")
-		assert.That(e.Op != "!=", "precondition failed: e.Op != '!='")
 		return "", fmt.Errorf("array field %s does not support operator %s", field, e.Op)
 	}
 }
@@ -502,9 +499,6 @@ func (b *whereBuilder) buildStringLeaf(field, col string, e Expr) (string, error
 	case "!=":
 		return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
 	default:
-		assert.That(e.Op != "=", "precondition failed: e.Op != '='")
-		assert.That(e.Op != "==", "precondition failed: e.Op != '=='")
-		assert.That(e.Op != "!=", "precondition failed: e.Op != '!='")
 		return "", fmt.Errorf("string field %s does not support operator %s", field, e.Op)
 	}
 }

@@ -404,6 +404,7 @@ func truncateNotifyError(msg string) string {
 func isUTF8Start(b byte) bool { return b&0xC0 != 0x80 }
 
 func placeholders(start int, ids []int64) (clause string, args []any) {
+	assert.That(start >= 1, "PostgreSQL placeholders start at $1")
 	ph := make([]string, 0, len(ids))
 	args = make([]any, 0, len(ids))
 	for i, id := range ids {

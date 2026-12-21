@@ -444,7 +444,6 @@ func intUsage(v any) int {
 		if err != nil {
 			return 0
 		}
-		assert.That(err == nil, "parsed json number must succeed")
 		return int(i)
 	case int:
 		return n

@@ -77,7 +77,6 @@ func normalizeRuleAction(action string) string {
 	if action == "allow" {
 		return "allow"
 	}
-	assert.That(action != "allow", "allow action returns above")
 	return "block"
 }
 

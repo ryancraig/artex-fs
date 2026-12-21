@@ -96,7 +96,6 @@ func findingTrafficToolNote(name string) string {
 	case "get_finding_traffic", "bind_finding_traffic", "list_findings", "list_task_findings", "node_detail", "get_task_node_detail", "update_finding_report":
 		return findingIDGuidance
 	default:
-		assert.That(name != "report_finding", "report_finding must return a note")
 		return ""
 	}
 }

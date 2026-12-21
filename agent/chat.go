@@ -41,7 +41,6 @@ type ChatAgent struct {
 // NewChatAgent builds a ChatAgent backed by prov and workDir.
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
 	c := &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
-	assert.That(c != nil, "chat agent must not be nil")
 	assert.That(c.window == window, "chat agent window mismatch")
 	return c
 }

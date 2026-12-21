@@ -53,6 +53,8 @@ func (r RetryRule) Clamped() RetryRule {
 	if r.IntervalMS > maxRetryIntervalMS {
 		r.IntervalMS = maxRetryIntervalMS
 	}
+	assert.That(r.Attempts >= -1 && r.Attempts <= maxRetryAttempts, "clamped attempts must be in [-1, max]")
+	assert.That(r.IntervalMS >= 0 && r.IntervalMS <= maxRetryIntervalMS, "clamped interval must be in [0, max]")
 	return r
 }
 

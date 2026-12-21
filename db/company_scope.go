@@ -140,9 +140,6 @@ func ParseScopeInput(input ScopeInput) (ParsedScope, error) {
 	case "keyword":
 		return parseKeywordScope(raw)
 	default:
-		assert.That(kind != "domain", "precondition failed: kind != 'domain'")
-		assert.That(kind != "ip", "precondition failed: kind != 'ip'")
-		assert.That(kind != "cidr", "precondition failed: kind != 'cidr'")
 		return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("unsupported scope type: %s", kind)
 	}
 }

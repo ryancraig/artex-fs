@@ -124,8 +124,6 @@ func parseDingTalkResponse(raw []byte) error {
 		// Codes 301000 and 310000 show config mismatches that do not recover on retry.
 		return Permanent(fmt.Errorf("DingTalk returned error %d: %s", res.ErrCode, res.ErrMsg))
 	}
-	assert.That(res.ErrCode == 0, "successful DingTalk response must have zero errcode")
-	assert.That(len(raw) > 0, "parsed DingTalk response must not be empty")
 	return nil
 }
 

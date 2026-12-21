@@ -177,7 +177,6 @@ func isStaticAssetExt(ext string) bool {
 		".wasm", ".mp4", ".webm", ".mp3", ".wav", ".ogg":
 		return true
 	default:
-		assert.That(ext != ".js", ".js must be flagged as static asset")
 		return false
 	}
 }
@@ -312,7 +311,6 @@ func isSkippedMarkdownTag(tag string) bool {
 	case "script", "style", "noscript", "svg", "template":
 		return true
 	default:
-		assert.That(tag != "script", "script tag must be skipped")
 		return false
 	}
 }
@@ -433,7 +431,6 @@ func tagWrappers(tag string) (prefix, suffix string) {
 	case "code":
 		return "`", "`"
 	default:
-		assert.That(tag != "code", "code tag must return backtick wrapper")
 		return "", ""
 	}
 }
@@ -597,7 +594,6 @@ func describeFormField(n *html.Node) string {
 		assert.That(strings.HasSuffix(out, ")"), "field descriptor must end with parenthesis")
 		return out
 	default:
-		assert.That(n.Data != "input", "input node must be described")
 		return ""
 	}
 }

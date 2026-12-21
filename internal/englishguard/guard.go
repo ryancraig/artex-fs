@@ -31,7 +31,6 @@ func isSourceExtension(ext string) bool {
 	case ".go", ".ts", ".tsx", ".js", ".mjs", ".html":
 		return true
 	default:
-		assert.That(ext != ".go", ".go must be a source extension")
 		return false
 	}
 }
@@ -44,7 +43,6 @@ func isSkippedDir(name string) bool {
 	case ".git", ".claude", ".next", "artifacts", "build", "data", "dist", "node_modules", "vendor":
 		return true
 	default:
-		assert.That(name != ".git", ".git must be skipped")
 		return false
 	}
 }

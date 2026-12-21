@@ -125,8 +125,6 @@ func nonEmptyOutput(out string) string {
 	if strings.TrimSpace(out) == "" {
 		return "(no output)"
 	}
-	assert.That(strings.TrimSpace(out) != "", "non-empty output must contain visible text")
-	assert.That(out != "", "non-empty output must not be empty")
 	return out
 }
 

@@ -470,10 +470,8 @@ func tokenFromRequest(r *http.Request) string {
 func remoteHost(addr string) string {
 	h, _, err := net.SplitHostPort(addr)
 	if err == nil {
-		assert.That(len(h) <= len(addr), "split host cannot exceed address length")
 		return h
 	}
-	assert.That(err != nil, "fallback return requires SplitHostPort error")
 	return addr
 }
 

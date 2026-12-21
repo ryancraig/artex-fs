@@ -163,7 +163,6 @@ func ParseSuppressions(raw []byte) (*Suppressions, error) {
 		return nil, err
 	}
 	out := &s
-	assert.That(out != nil, "parsed suppressions pointer must not be nil")
 	return out, nil
 }
 

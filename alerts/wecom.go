@@ -93,7 +93,5 @@ func parseWeComResponse(raw []byte) error {
 		// Other non-zero codes such as 93000 show a permanent config error.
 		return Permanent(fmt.Errorf("WeCom returned error %d: %s", res.ErrCode, res.ErrMsg))
 	}
-	assert.That(res.ErrCode == 0, "successful WeCom response must have zero errcode")
-	assert.That(len(raw) > 0, "parsed WeCom response must not be empty")
 	return nil
 }

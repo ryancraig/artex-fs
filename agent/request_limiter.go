@@ -53,7 +53,6 @@ func (l *RequestLimiter) configure(perSecond, perMinute float64) error {
 		close(l.changed)
 	}
 	l.changed = make(chan struct{})
-	assert.That(l.changed != nil, "limiter notification channel must be initialized")
 	return nil
 }
 

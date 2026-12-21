@@ -729,7 +729,6 @@ func flushSSEFrame(dataBuf *strings.Builder, wantID int) (*rpcResponse, bool) {
 	if out.ID != wantID {
 		return nil, false
 	}
-	assert.That(out.ID == wantID, "matched SSE response must carry wantID")
 	return &out, true
 }
 

@@ -486,7 +486,6 @@ func splitHead(head string) []string {
 
 func parseHeaders(lines []string) http.Header {
 	headers := make(http.Header)
-	assert.That(headers != nil, "header map must be initialized")
 	for _, line := range lines {
 		if strings.TrimSpace(line) == "" {
 			continue
