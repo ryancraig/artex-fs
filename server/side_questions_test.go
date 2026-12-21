@@ -173,7 +173,7 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 			<-done
 		}
 		<-s.side.done
-		s.flushSideSnapshots()
+		s.flushSideSnapshots(t.Context())
 		m.Close()
 	})
 	return f
@@ -796,7 +796,7 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.s.flushSideSnapshots()
+	f.s.flushSideSnapshots(t.Context())
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
 	if err != nil || snap == nil || snap.Request.Messages[0].Text() != "after restart context" {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)
