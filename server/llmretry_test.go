@@ -20,8 +20,8 @@ func TestResolveRetryUnconfigured(t *testing.T) {
 	if retries != sameProviderStreamRetries {
 		t.Fatalf("retries=%d, want %d", retries, sameProviderStreamRetries)
 	}
-	if d := backoff(1); d != time.Second {
-		t.Fatalf("backoff(1)=%v, want 1s (the default ladder)", d)
+	if d := backoff.of(1); d != time.Second {
+		t.Fatalf("backoff.of(1)=%v, want 1s (the default ladder)", d)
 	}
 }
 
@@ -46,7 +46,7 @@ func TestResolveRetryFromGlobal(t *testing.T) {
 		t.Fatalf("retries=%d, want 4", retries)
 	}
 	for _, attempt := range []int{0, 3} {
-		if d := backoff(attempt); d != 1500*time.Millisecond {
+		if d := backoff.of(attempt); d != 1500*time.Millisecond {
 			t.Fatalf("backoff(%d)=%v, want a fixed 1.5s", attempt, d)
 		}
 	}
