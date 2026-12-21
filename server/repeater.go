@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -63,16 +62,8 @@ func (s *Server) registerRepeater(mux *http.ServeMux) {
 
 func (s *Server) sendRepeater(w http.ResponseWriter, r *http.Request) {
 	var in repeaterSendRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, repeaterMaxBody))
-	if err := dec.Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	// Reject a second JSON value (or oversized trailing data) instead of silently
-	// accepting bytes beyond the documented 2 MiB request limit.
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		writeErr(w, http.StatusBadRequest, "invalid request body")
+	if err := decodeBody(w, r, repeaterMaxBody, "#RepeaterRequest", &in); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid request body: "+err.Error())
 		return
 	}
 

@@ -762,8 +762,8 @@ func (s *Server) importProxyPool(w http.ResponseWriter, r *http.Request) {
 		Cooldown       *int    `json:"health_cooldown_seconds"`
 		HealthInterval *int    `json:"health_check_interval_seconds"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#ImportProxyPoolRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	parsed, errs := ParseProxyBatch(req.Text)
@@ -888,8 +888,8 @@ func (s *Server) updateProxyPool(w http.ResponseWriter, r *http.Request) {
 		Remark  *string `json:"remark"`
 		Enabled *bool   `json:"enabled"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, 64<<10, "#UpdateProxyRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if s.m.proxyPool == nil {

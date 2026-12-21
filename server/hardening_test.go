@@ -84,20 +84,19 @@ func TestHardenAPIRateLimitsAuthAndGatesUnsafeAdmin(t *testing.T) {
 	}
 }
 
-func TestDecodeValidatedJSONRejectsUnknownFields(t *testing.T) {
-	s := &Server{}
+func TestDecodeBodyRejectsUnknownFields(t *testing.T) {
 	var req struct {
 		Action string `json:"action"`
 	}
 	bad := httptest.NewRequest(http.MethodPost, "/api/tasks/1/control", strings.NewReader(`{"action":"pause","unknown":1}`))
 	bad.Header.Set("Content-Type", "application/json")
-	if err := s.decodeValidatedJSON(httptest.NewRecorder(), bad, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err == nil {
+	if err := decodeBody(httptest.NewRecorder(), bad, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err == nil {
 		t.Fatalf("expected unknown field error")
 	}
 
 	good := httptest.NewRequest(http.MethodPost, "/api/tasks/1/control", strings.NewReader(`{"action":"pause"}`))
 	good.Header.Set("Content-Type", "application/json")
-	if err := s.decodeValidatedJSON(httptest.NewRecorder(), good, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err != nil {
+	if err := decodeBody(httptest.NewRecorder(), good, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err != nil {
 		t.Fatalf("expected valid request to pass, got %v", err)
 	}
 	if req.Action != "pause" {

@@ -26,9 +26,8 @@ const (
 	maxConversationTitleRunes    = 200
 )
 
-func decodeConversationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxConversationRequestBytes)
-	if err := decode(r, value); err != nil {
+func decodeConversationRequest(w http.ResponseWriter, r *http.Request, definition string, value any) bool {
+	if err := decodeBody(w, r, maxConversationRequestBytes, definition, value); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -81,7 +80,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		Title        string `json:"title"`
 		LLMProfileID *int64 `json:"llm_profile_id"`
 	}
-	if !decodeConversationRequest(w, r, &req) {
+	if !decodeConversationRequest(w, r, "#CreateConversationRequest", &req) {
 		return
 	}
 	req.AgentKey = strings.TrimSpace(req.AgentKey)
@@ -136,7 +135,7 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		LLMProfileID *int64 `json:"llm_profile_id"` // null clears the override
 	}
-	if !decodeConversationRequest(w, r, &req) {
+	if !decodeConversationRequest(w, r, "#UpdateConversationRequest", &req) {
 		return
 	}
 	if req.LLMProfileID != nil {
@@ -188,7 +187,7 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		Title  *string `json:"title"`
 		Pinned *bool   `json:"pinned"`
 	}
-	if !decodeConversationRequest(w, r, &req) {
+	if !decodeConversationRequest(w, r, "#RenameConversationRequest", &req) {
 		return
 	}
 	if req.Title == nil && req.Pinned == nil {
@@ -262,7 +261,7 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	var request struct {
 		IDs []int64 `json:"ids"`
 	}
-	if !decodeConversationRequest(w, r, &request) {
+	if !decodeConversationRequest(w, r, "#DeleteConversationsRequest", &request) {
 		return
 	}
 	ids := make([]int64, 0, len(request.IDs))
@@ -403,8 +402,8 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		Message     string           `json:"message"`
 		Attachments []chatAttachment `json:"attachments,omitempty"` // files uploaded via method 1 (paths relative to the session working dir)
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#ConversationMessageRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	msg := strings.TrimSpace(req.Message)

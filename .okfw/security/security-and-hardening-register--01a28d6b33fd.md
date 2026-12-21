@@ -22,7 +22,7 @@ This register tracks security controls and residual audit items from `audit/arte
 | --- | --- | --- | --- |
 | Cookie and query-string JWT auth | CSRF and log token leaks | Remove cookies and `?token=`, accept Bearer header only (Phase 2). | Closed |
 | Wildcard CORS on `/api/` | Browser cross-origin access | Remove CORS and reject foreign `Origin` headers (Phase 2). | Closed |
-| Unbounded HTTP JSON bodies | Memory exhaustion | Enforce `http.MaxBytesReader` and CUE schemas globally (Phase 2). | Open: the size limit works, but most routes have no CUE check |
+| Unbounded HTTP JSON bodies | Memory exhaustion | Enforce `http.MaxBytesReader` and CUE schemas globally (Phase 2). | Closed |
 | Unthrottled login endpoint | Password brute force | Add per-IP auth rate limiter (Phase 2). | Closed |
 | `.restore-pending` in `dataDir` | Worker can stage DB restore | Store HMAC-SHA256 in `keyDir` and verify on boot (Phase 2/5). | Closed |
 | RCE-equivalent admin endpoints | Token escalation to host RCE | Gate behind `LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS=1` (Phase 2). | Closed |

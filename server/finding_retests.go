@@ -113,7 +113,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Notes string `json:"notes"`
 	}
-	if !decodeConversationRequest(w, r, &req) {
+	if !decodeConversationRequest(w, r, "#StartRetestRequest", &req) {
 		return
 	}
 	req.Notes = strings.TrimSpace(req.Notes)

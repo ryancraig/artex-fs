@@ -20,16 +20,22 @@ Lantern embeds closed CUE v0.18.0 schemas in `schema/` and validates JSON payloa
 
 | Schema file | Boundary | Purpose |
 | --- | --- | --- |
-| `schema/tools.cue` | Agent write tools | Rejects bad enums, bad types, and unknown keys before store writes. |
+| `schema/tools.cue` | Agent tools | Checks the input of each built-in tool before the tool runs. |
 | `schema/judge.cue` | Safety judge | Enforces the closed verdict object and comment format. |
-| `schema/api.cue` | HTTP `/api/` routes | Validates mutation payloads. Only three routes use it now. |
-| `schema/api.cue` | `/mcp` JSON-RPC | Validates JSON-RPC envelopes and tool parameters. |
+| `schema/requests.cue`, `schema/api.cue` | HTTP `/api/` routes | Checks each JSON request body. |
+| `schema/api.cue` | `/mcp` JSON-RPC | Checks the JSON-RPC envelope and the arguments of each tool. |
 | `schema/config.cue` | `config.json` | Fails startup when configuration fields are invalid. |
-| `schema/credentials.cue` | Engagement credentials | Types password, JWT, SSH key, SSH cert, and mTLS client records. |
 | `schema/sarif.cue` | SARIF 2.1.0 export | Verifies every exported SARIF log against OASIS SARIF 2.1.0. |
 | `schema/report.cue` | PentestReport export | Enforces the `lantern.infrashift.io/v1` envelope contract. |
 | `schema/report.cue` | CI policy gate | Defines severity thresholds, proof levels, and timed suppressions. |
 | `schema/report.cue` | Guard scope enforcer | Defines allowed and denied hosts, CIDRs, and ports. |
 | `schema/report.cue` | Token run budget | Caps turns, tokens, and cost per intent and per task. |
+
+## Rules
+
+- A handler reads a JSON body only with `decodeBody` or `decodeOptionalBody`. Each call names a definition.
+- The contract name of a tool comes from the tool name. For example, `list_facts` uses `#ListFactsInput`. The MCP tool `list_tasks` uses `#MCPListTasksInput`.
+- `server/contracts_test.go` fails when a handler has no contract, when no code uses a definition, or when a tool schema and its contract have different fields.
+- Custom tools and external MCP servers have their own JSON Schema. The CUE contracts do not apply to them.
 
 Related: [ADR-0004](/decisions/adr-0004-cue-v0-18-0-closed-contract-schemas--01a28d6b33a9.md).

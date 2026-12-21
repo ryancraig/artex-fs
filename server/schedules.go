@@ -108,10 +108,10 @@ func (s *Server) getSchedule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, dto)
 }
 
-func decodeSchedule(r *http.Request) (scheduleRequest, error) {
+func decodeSchedule(w http.ResponseWriter, r *http.Request) (scheduleRequest, error) {
 	assert.That(r != nil, "request must not be nil")
 	var req scheduleRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ScheduleRequest", &req); err != nil {
 		return req, fmt.Errorf("bad json: %w", err)
 	}
 	if req.Enabled == nil {
@@ -124,7 +124,7 @@ func decodeSchedule(r *http.Request) (scheduleRequest, error) {
 
 func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {
 	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
-	req, err := decodeSchedule(r)
+	req, err := decodeSchedule(w, r)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -153,7 +153,7 @@ func (s *Server) updateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "schedule not found")
 		return
 	}
-	req, err := decodeSchedule(r)
+	req, err := decodeSchedule(w, r)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

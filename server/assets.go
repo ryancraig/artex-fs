@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,9 +17,8 @@ type companyScopeInputs []db.ScopeInput
 
 const maxCompanyMutationBodyBytes = 2 << 20
 
-func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxCompanyMutationBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(value); err != nil {
+func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, definition string, value any) bool {
+	if err := decodeBody(w, r, maxCompanyMutationBodyBytes, definition, value); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -108,7 +106,7 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		Logo  string             `json:"logo"`
 		Scope companyScopeInputs `json:"scope"`
 	}
-	if !decodeCompanyMutationRequest(w, r, &req) {
+	if !decodeCompanyMutationRequest(w, r, "#CreateCompanyRequest", &req) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
@@ -206,7 +204,7 @@ func (s *Server) setCompanyAuth(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Auth []map[string]any `json:"auth"`
 	}
-	if !decodeCompanyMutationRequest(w, r, &req) {
+	if !decodeCompanyMutationRequest(w, r, "#SetAuthRequest", &req) {
 		return
 	}
 	items, err := db.NormalizeAuth(req.Auth, db.AuthSourceOperator, true)
@@ -244,7 +242,7 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 		Reason string             `json:"reason"`
 		Reset  bool               `json:"reset"` // if true, replace existing scope
 	}
-	if !decodeCompanyMutationRequest(w, r, &req) {
+	if !decodeCompanyMutationRequest(w, r, "#AddCompanyScopeRequest", &req) {
 		return
 	}
 	if err := db.ValidateCompanyScopeInputBounds(req.Scope); err != nil {
@@ -308,24 +306,9 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		DeleteAssets bool `json:"delete_assets"`
 	}
-	// The body is optional. Only an actual empty body is ignored; malformed or
-	// trailing JSON is a client error.
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&req); err != nil {
-		if !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			return
-		}
-	} else {
-		var trailing any
-		if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-			if err == nil {
-				writeErr(w, http.StatusBadRequest, "invalid JSON: multiple values")
-			} else {
-				writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			}
-			return
-		}
+	if err := decodeOptionalBody(w, r, defaultAPIMaxBodyBytes, "#DeleteCompanyRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON: "+err.Error())
+		return
 	}
 
 	assetsDeleted, err := s.m.DeleteCompanyWithAssets(id, req.DeleteAssets)
@@ -476,8 +459,8 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []int64 `json:"ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#DeleteAssetsRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON: "+err.Error())
 		return
 	}
 	if len(req.IDs) == 0 {
@@ -538,8 +521,8 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			Params []map[string]any `json:"params"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#InsertAssetsRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON: "+err.Error())
 		return
 	}
 
@@ -635,7 +618,7 @@ func (s *Server) setAssetAuth(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Auth []map[string]any `json:"auth"`
 	}
-	if !decodeCompanyMutationRequest(w, r, &req) {
+	if !decodeCompanyMutationRequest(w, r, "#SetAuthRequest", &req) {
 		return
 	}
 	items, err := db.NormalizeAuth(req.Auth, db.AuthSourceOperator, false)

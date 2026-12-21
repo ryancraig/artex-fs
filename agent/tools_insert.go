@@ -22,7 +22,6 @@ func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string)
 		addNonEmpty(&domains, d)
 	}
 	addNonEmpty(&ips, item.IP)
-	addNonEmpty(&ips, item.ServiceIP)
 	addNonEmpty(&urls, item.URL)
 	addURLHost(&domains, &ips, item.URL)
 	assert.That(len(urls) <= 1, "single asset item yields at most one URL")
@@ -70,8 +69,6 @@ func assetInputLabel(item assetInputItem) string {
 		target = strings.TrimSpace(item.URL)
 	case strings.TrimSpace(item.IP) != "":
 		target = strings.TrimSpace(item.IP)
-	case strings.TrimSpace(item.ServiceIP) != "":
-		target = strings.TrimSpace(item.ServiceIP)
 	default:
 		target = "(unknown)"
 	}
@@ -115,9 +112,7 @@ type assetInputItem struct {
 	FaviconMMH3   string           `json:"favicon_mmh3"`
 	Auth          []map[string]any `json:"auth"`
 	ServiceName   string           `json:"service_name"`
-	ServiceIP     string           `json:"service_ip"`
 	Port          int              `json:"port"`
-	Proto         string           `json:"proto"`
 	Method        string           `json:"method"`
 	Params        []map[string]any `json:"params"`
 }
@@ -250,7 +245,7 @@ func (r insertAssetsRunner) Run(ctx context.Context, in json.RawMessage) (actool
 		return actool.Errorf("insert_assets not enabled: AssetStore is not initialized"), nil
 	}
 	var a struct {
-		Assets []assetInputItem `json:"assets"`
+		Assets []json.RawMessage `json:"assets"`
 	}
 	if err := json.Unmarshal(in, &a); err != nil {
 		return toolErr("invalid input: " + err.Error())
@@ -259,7 +254,13 @@ func (r insertAssetsRunner) Run(ctx context.Context, in json.RawMessage) (actool
 	var results []assetInsertResult
 	var errs []assetInsertError
 	var linkedCompanies taskCompanyCache
-	for i, item := range a.Assets {
+	for i, raw := range a.Assets {
+		// An incorrect asset does not stop the other assets of the batch.
+		var item assetInputItem
+		if err := r.ts.verifyToolInput("#AssetItem", raw, &item); err != nil {
+			errs = append(errs, assetInsertError{Index: i, Error: err.Error()})
+			continue
+		}
 		domains, ips, urls := assetInterceptCandidates(item)
 		if d := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
 			errs = append(errs, assetInsertError{Index: i, Error: fmt.Sprintf("asset %s %s; insertion forbidden", assetInputLabel(item), d.Reason)})
@@ -296,7 +297,7 @@ func (t *ToolSet) upsertSingleAssetItem(item *assetInputItem, typ string, linked
 	case "service":
 		return t.upsertServiceItem(item)
 	case "endpoint":
-		return t.as.UpsertEndpoint(db.UpsertEndpointReq{URL: item.URL, Method: item.Method, Params: item.Params, IP: item.ServiceIP, TaskID: t.taskID})
+		return t.as.UpsertEndpoint(db.UpsertEndpointReq{URL: item.URL, Method: item.Method, Params: item.Params, IP: item.IP, TaskID: t.taskID})
 	default:
 		return 0, fmt.Errorf("unknown type: %s", typ)
 	}
@@ -344,14 +345,10 @@ func (t *ToolSet) upsertServiceItem(item *assetInputItem) (int64, error) {
 		return 0, err
 	}
 	if item.URL != "" {
-		svcIP := item.ServiceIP
-		if svcIP == "" {
-			svcIP = item.IP
-		}
 		return t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 			URL: item.URL, Technologies: item.Technologies, StatusCode: item.StatusCode,
 			ContentLength: item.ContentLength, PageTitle: item.PageTitle, FaviconMMH3: item.FaviconMMH3,
-			Auth: item.Auth, IP: svcIP, TaskID: t.taskID,
+			Auth: item.Auth, IP: item.IP, TaskID: t.taskID,
 		})
 	}
 	return t.as.UpsertOtherService(db.UpsertOtherServiceReq{
@@ -404,11 +401,7 @@ func (t *ToolSet) recordAssetTaskMetadata(id int64, typ string, item assetInputI
 			log.Printf("[assets] set task asset source task=%d asset=%d: %v", t.taskID, id, err)
 		}
 	}
-	svcIP := item.ServiceIP
-	if svcIP == "" {
-		svcIP = item.IP
-	}
-	if err := t.as.AddAutoScope(t.taskID, typ, item.Domain, item.URL, svcIP); err != nil {
+	if err := t.as.AddAutoScope(t.taskID, typ, item.Domain, item.URL, item.IP); err != nil {
 		log.Printf("[assets] add auto scope task=%d asset=%d: %v", t.taskID, id, err)
 	}
 }

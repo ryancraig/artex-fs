@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -30,24 +29,18 @@ type taskTemplateRequest struct {
 // decodeTaskTemplateRequest decodes the body into req and returns top-level JSON keys.
 func decodeTaskTemplateRequest(w http.ResponseWriter, r *http.Request, req *taskTemplateRequest) (map[string]struct{}, bool) {
 	assert.That(w != nil && r != nil && req != nil, "writer, request, and target must not be nil")
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskTemplateRequestBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	var body json.RawMessage
+	if err := decodeBody(w, r, maxTaskTemplateRequestBytes, "#TaskTemplateRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return nil, false
 	}
 	var raw map[string]json.RawMessage
-	if unmarshalErr := json.Unmarshal(body, &raw); unmarshalErr != nil {
-		writeErr(w, http.StatusBadRequest, unmarshalErr.Error())
+	if err := json.Unmarshal(body, &raw); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
-	if unmarshalErr := json.Unmarshal(body, req); unmarshalErr != nil {
-		writeErr(w, http.StatusBadRequest, unmarshalErr.Error())
+	if err := json.Unmarshal(body, req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
 	present := make(map[string]struct{}, len(raw))

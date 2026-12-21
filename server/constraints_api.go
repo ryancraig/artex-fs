@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -65,8 +64,8 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		Text string `json:"text"`
 		Kind string `json:"kind"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ConstraintRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -111,8 +110,8 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		Text string `json:"text"`
 		Kind string `json:"kind"`
 	}
-	if decErr := json.NewDecoder(r.Body).Decode(&body); decErr != nil {
-		writeErr(w, 400, "invalid JSON")
+	if decErr := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ConstraintRequest", &body); decErr != nil {
+		writeErr(w, bodyErrorStatus(decErr), "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)

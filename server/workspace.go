@@ -198,8 +198,8 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#WriteFileRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
@@ -227,8 +227,8 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#PathRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)

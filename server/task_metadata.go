@@ -61,9 +61,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
 	var request taskMetadataRequest
-	if err := decode(r, &request); err != nil {
+	if err := decodeBody(w, r, maxTaskMetadataRequestSize, "#TaskMetadataRequest", &request); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")

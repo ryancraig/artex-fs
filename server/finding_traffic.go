@@ -166,8 +166,8 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Refs []db.TrafficRef `json:"traffic_refs"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid body")
+	if err := decodeBody(w, r, 1<<20, "#BindTrafficRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid body")
 		return
 	}
 	if len(body.Refs) == 0 {
@@ -193,7 +193,7 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		Note    *string  `json:"note"`
 		Order   []string `json:"binding_ids"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || body.Version == nil {
+	if err := decodeBody(w, r, 1<<20, "#EditTrafficRequest", &body); err != nil || body.Version == nil {
 		writeErr(w, 400, "version and a valid request body are required")
 		return
 	}

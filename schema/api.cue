@@ -43,8 +43,7 @@ package contracts
 	no_result_seconds?:      int & >=0
 	no_result_min_findings?: int & >=0
 	no_result_min_severity?: "" | #Severity
-	parent_ref?:             string
-	intercept_rules?:        [..._]
+	intercept_rules?:        null | [...#TaskInterceptRuleRequest]
 	plan_heartbeat_seconds?: int & >=0
 	schedule?:               #ScheduleRequest
 	scope?:                  #ScopePolicy
@@ -72,25 +71,46 @@ package contracts
 }
 
 #MCPSpawnTaskInput: {
-	goal:               string & !=""
+	goal!:              string & !=""
 	description?:       string
 	name?:              string
 	company_ids?:       [...int & >0]
-	category_id?:       int & >0
-	llm_profile_id?:    int & >0
-	parent_ref?:        string
+	category_id?:       int & >=0
+	llm_profile_id?:    int & >=0
+	parent_ref?:        "" | #MCPTaskID
 	timeout_seconds?:   int & >=0
 	seed_first_intent?: bool
 	scope?:             #ScopePolicy
 }
 
+// #MCPTaskID accepts a task ID as a number or as a string of digits.
+#MCPTaskID: (int & >0) | (string & =~"^[1-9][0-9]*$")
+
 #MCPTaskIDInput: {
-	task_id: string & !=""
+	task_id!: #MCPTaskID
 }
 
 #MCPListTasksInput: {
-	company_id?:  int & >0
-	category_id?: int & >0
+	company_id?:  int & >=0
+	category_id?: int & >=0
 	status?:      string
-	limit?:       int & >=1 & <=500 | *100
+	limit?:       int & >=0 & <=500
+}
+
+#MCPGetTaskInput:            #MCPTaskIDInput
+#MCPGetTaskGraphInput:       #MCPTaskIDInput
+#MCPListTaskFindingsInput:   #MCPTaskIDInput
+#MCPExportTaskSarifInput:    #MCPTaskIDInput
+#MCPExportTaskEnvelopeInput: #MCPTaskIDInput
+#MCPPauseTaskInput:          #MCPTaskIDInput
+#MCPResumeTaskInput:         #MCPTaskIDInput
+
+#MCPListCompaniesInput: {}
+#MCPListTaskCategoriesInput: {}
+#MCPListLlmProfilesInput: {}
+
+#MCPAddTaskHintInput: {
+	task_id!: #MCPTaskID
+	text?:    string
+	hints?: [...{text!: string & !=""}]
 }

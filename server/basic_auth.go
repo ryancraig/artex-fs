@@ -222,7 +222,7 @@ func applyBasicAuthPatch(cfg *basicAuthConfig, req saveBasicAuthReq) (int, strin
 func (s *Server) saveBasicAuthSettings(w http.ResponseWriter, r *http.Request) {
 	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	var req saveBasicAuthReq
-	if err := decode(r, &req); err != nil {
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#SaveBasicAuthRequest", &req); err != nil {
 		writeProductError(w, 400, "invalid_request", "malformed request", nil)
 		return
 	}

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -29,12 +28,11 @@ func validWorkerMessageRequestID(id string) bool {
 
 func decodeWorkerMessageRequest(w http.ResponseWriter, r *http.Request) (string, string, int, string) {
 	assert.That(w != nil && r != nil, "writer and request must not be nil")
-	r.Body = http.MaxBytesReader(w, r.Body, maxWorkerMessageBytes)
 	var req struct {
 		Message   string `json:"message"`
 		RequestID string `json:"request_id"`
 	}
-	if decErr := json.NewDecoder(r.Body).Decode(&req); decErr != nil {
+	if decErr := decodeBody(w, r, maxWorkerMessageBytes, "#WorkerMessageRequest", &req); decErr != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(decErr, &tooLarge) {
 			return "", "", http.StatusRequestEntityTooLarge, "request body too large"

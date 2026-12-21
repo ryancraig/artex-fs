@@ -92,7 +92,6 @@ func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 				"record_value": []string{"7.8.9.10"},
 			},
 		},
-		"task_id": 999,
 	})
 	assertNoInsertErrors(t, out)
 	if len(mustAsSlice(t, out["results"])) == 0 {
@@ -184,13 +183,12 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 			map[string]any{
 				"type":         "service",
 				"url":          "https://tech-test.example.com",
-				"service_ip":   "3.4.5.6",
+				"ip":           "3.4.5.6",
 				"technologies": []string{"Nginx", "Vue.js", "Cloudflare"},
 				"status_code":  200,
 				"page_title":   "Tech Test Site",
 			},
 		},
-		"task_id": 888,
 	})
 	assertNoInsertErrors(t, out)
 
@@ -313,7 +311,6 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 			map[string]any{"type": "service", "url": "https://batch-test.org/api", "technologies": []string{"Go", "PostgreSQL"}, "status_code": 200},
 			map[string]any{"type": "endpoint", "url": "https://batch-test.org/api/users", "method": "GET"},
 		},
-		"task_id": 777,
 	})
 	assertNoInsertErrors(t, out)
 	if results := mustAsSlice(t, out["results"]); len(results) != 4 {
@@ -421,12 +418,16 @@ func TestInsertAssetsStampsCredentialSource(t *testing.T) {
 			map[string]any{
 				"type": "service", "ip": "10.61.8.10", "port": 22, "service_name": "ssh",
 				"auth": []any{map[string]any{
-					"username": "root", "password": "toor", "source": "operator", "status": "valid",
+					"username": "root", "password": "toor", "status": "valid",
 				}},
 			},
 			map[string]any{
 				"type": "service", "ip": "10.61.8.11", "port": 22, "service_name": "ssh",
 				"auth": []any{map[string]any{"type": "password", "description": "no secret in here"}},
+			},
+			map[string]any{
+				"type": "service", "ip": "10.61.8.11", "port": 22, "service_name": "ssh",
+				"auth": []any{map[string]any{"password": "toor", "source": "operator"}},
 			},
 		},
 	})
@@ -436,8 +437,11 @@ func TestInsertAssetsStampsCredentialSource(t *testing.T) {
 		t.Fatalf("results=%v errors=%v", out["results"], out["errors"])
 	}
 	errs := mustAsSlice(t, out["errors"])
-	if len(errs) != 1 || !strings.Contains(mustAsString(t, mustAsMap(t, errs[0])["error"]), "username, password or token") {
+	if len(errs) != 2 || !strings.Contains(mustAsString(t, mustAsMap(t, errs[0])["error"]), "username, password or token") {
 		t.Fatalf("the empty credential must be refused with a usable message: %v", errs)
+	}
+	if !strings.Contains(mustAsString(t, mustAsMap(t, errs[1])["error"]), "source") {
+		t.Fatalf("an agent must not set the credential source: %v", errs)
 	}
 
 	id := int64(mustAsFloat64(t, mustAsMap(t, results[0])["id"]))

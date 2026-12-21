@@ -57,8 +57,8 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req customToolReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#CustomToolRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	req.Key = strings.TrimSpace(req.Key)
@@ -104,8 +104,8 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req customToolReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#CustomToolRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
@@ -158,8 +158,8 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req testToolReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid request body")
+	if err := decodeBody(w, r, maxFileBodyBytes, "#TestToolRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid request body")
 		return
 	}
 	params := req.Params

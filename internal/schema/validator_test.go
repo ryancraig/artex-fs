@@ -20,7 +20,7 @@ func TestValidatorCompilesEmbeddedSchemas(t *testing.T) {
 		"#Config",
 		"#CreateTaskRequest",
 		"#MCPRPCRequest",
-		"#Credential",
+		"#AssetItem",
 		"#PentestReport",
 		"#PolicyGate",
 		"#Suppressions",

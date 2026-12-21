@@ -32,3 +32,11 @@ ARTEX previously decoded JSON with raw `json.Unmarshal`, ignored errors in tool 
 
 - Unknown keys and invalid enum values fail fast at every contract boundary.
 - LLM tool and judge errors drive bounded self-repair instead of silent zero-values.
+
+## Update 2026-12-21
+
+- Each `/api` request body, each `/mcp` tool call and each built-in agent tool call now has a closed contract.
+- A request with an unknown field gets status 400, and the error gives the path of the field. A body that is too large gets status 413.
+- **Change that is not compatible:** a client that sends a different `Content-Type` than `application/json` gets status 400. For `curl -d`, add the header.
+- The `tier` of an intent is not in the contract, because no code used it. Phase 5 adds it again with the profile selection.
+- The unused credential contract is not in the repository now. It did not agree with the stored credential types.

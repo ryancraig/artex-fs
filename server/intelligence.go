@@ -136,12 +136,11 @@ func (s *Server) updateIntelligence(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid intelligence id")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	var req struct {
 		Status string `json:"status"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "invalid request")
+	if err := decodeBody(w, r, 4096, "#IntelligenceStatusRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid request")
 		return
 	}
 	if err := s.m.pg.UpdateIntelligenceStatus(r.Context(), taskID, id, req.Status); err != nil {

@@ -372,10 +372,9 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 		Resume      bool    `json:"resume"`    // manual settings probe may release paused_by_proxy tasks
 	}
 	// The body holds a single address; cap it so nobody can stuff in a large payload.
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	// An empty body is the same as testing the direct connection.
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(w, 400, err.Error())
+	if err := decodeOptionalBody(w, r, 64<<10, "#TestEgressProxyRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 

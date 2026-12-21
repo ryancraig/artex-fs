@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -90,11 +89,10 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 
 func decodeDeepenFindingRequest(w http.ResponseWriter, r *http.Request) (string, int, string) {
 	assert.That(w != nil && r != nil, "writer and request must not be nil")
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
 		Description string `json:"description"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeBody(w, r, 32<<10, "#DeepenFindingRequest", &req); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return "", http.StatusRequestEntityTooLarge, "request body too large"

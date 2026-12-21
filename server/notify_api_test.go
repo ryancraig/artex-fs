@@ -351,7 +351,7 @@ func TestNotifyChannelAPICreateValidation(t *testing.T) {
 		{"missing name", map[string]any{"kind": alerts.KindDingTalk, "config": map[string]any{"webhook": "https://e.com/h"}}, "missing channel name"},
 		{"missing webhook", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "config": map[string]any{}}, "Webhook"},
 		{"invalid webhook scheme", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "config": map[string]any{"webhook": "file:///etc/passwd"}}, "invalid Webhook URL"},
-		{"invalid mode", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "mode": "sometimes", "config": map[string]any{"webhook": "https://e.com/h"}}, "invalid delivery mode"},
+		{"invalid mode", map[string]any{"name": "x", "kind": alerts.KindDingTalk, "mode": "sometimes", "config": map[string]any{"webhook": "https://e.com/h"}}, "#AlertChannelRequest.mode"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 // jsonResult marshals v to a JSON tool result.
@@ -132,7 +133,11 @@ func roTool(name, desc string, schema map[string]any, run func(context.Context, 
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
+			args, err := cueschema.VerifyTool("", name, in)
+			if err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			return run(ctx, args)
 		},
 	})
 }
@@ -144,7 +149,11 @@ func wrTool(name, desc string, schema map[string]any, run func(context.Context, 
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
+			args, err := cueschema.VerifyTool("", name, in)
+			if err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			return run(ctx, args)
 		},
 	})
 }

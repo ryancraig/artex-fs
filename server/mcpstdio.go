@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -203,7 +204,14 @@ func (c *stdioMCPClient) call(ctx context.Context, method string, params any) (j
 	ch := make(chan stdioRPCResponse, 1)
 	c.pending[id] = ch
 	err := c.writeLocked(stdioRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+	if err != nil {
+		delete(c.pending, id)
+	}
 	c.mu.Unlock()
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) {
+		// The server stopped before it read the request. Give its reason.
+		return nil, c.closedError()
+	}
 	if err != nil {
 		return nil, err
 	}

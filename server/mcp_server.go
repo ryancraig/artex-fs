@@ -17,6 +17,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/infrashift/lantern/db"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
 // This file implements Lantern's MCP server: a stateless Streamable HTTP endpoint, /mcp, that
@@ -184,7 +185,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
 		return
 	}
-	v, err := s.schemaValidator()
+	v, err := cueschema.Shared()
 	if err != nil {
 		log.Printf("[mcp-server] schema validator: %v", err)
 		writeMCPError(w, http.StatusServiceUnavailable, nil, rpcInternalError, "the contract validator is not available")
@@ -337,7 +338,11 @@ func (s *Server) runMCPTool(ctx context.Context, tool *mcpTool, token *db.APITok
 			result = actool.Errorf("tool execution failed")
 		}
 	}()
-	result, err := tool.Run(ctx, token, args)
+	input, err := cueschema.VerifyTool("MCP", tool.Name, args)
+	if err != nil {
+		return actool.Errorf("invalid arguments: " + err.Error())
+	}
+	result, err = tool.Run(ctx, token, input)
 	if err != nil {
 		return actool.Errorf(err.Error())
 	}
@@ -399,7 +404,7 @@ func (s *Server) putMCPServerSettings(w http.ResponseWriter, r *http.Request) {
 		AllowedIPs     *[]string `json:"allowed_ips"`
 		TrustedProxies *[]string `json:"trusted_proxies"`
 	}
-	if err := decode(r, &req); err != nil || (req.Enabled == nil && req.AllowedIPs == nil && req.TrustedProxies == nil) {
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#MCPServerSettingsRequest", &req); err != nil || (req.Enabled == nil && req.AllowedIPs == nil && req.TrustedProxies == nil) {
 		writeErr(w, 400, "malformed request")
 		return
 	}
@@ -464,8 +469,8 @@ func (s *Server) createMCPServerToken(w http.ResponseWriter, r *http.Request) {
 		MaxTasksPerHour int      `json:"max_tasks_per_hour"`
 		ExpiresInDays   int      `json:"expires_in_days"` // 0 = never expires
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "malformed request")
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#CreateMCPTokenRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "malformed request")
 		return
 	}
 	if req.ExpiresInDays < 0 || req.ExpiresInDays > 3650 {

@@ -29,16 +29,16 @@ This roadmap tracks the seven phases that harden Lantern into a headless securit
 
 A review on 2026-12-21 found that phases 2 and 5 were not complete. These items are open:
 
-- Most HTTP handlers decode JSON without a CUE definition.
 - ACP mode does not agree with the real ACP contract. The plan is to protect `/mcp` only.
 - The run budget has limits for tokens, cost and tool output, but nothing applies them.
-- The `tier` of an intent has no effect.
+- An intent has no `tier` that selects an LLM profile.
 - The worker overview does not become smaller, because the code removes keys that do not exist.
 
 These items are complete:
 
 - Each task needs a scope. The guard reads commands, browser tools and MCP tools, and the proxies check the same scope. Refer to ADR-0011.
 - Requests identify Lantern by default. Refer to ADR-0012.
+- Each `/api` request body and each built-in tool input has a closed CUE contract. Refer to ADR-0004.
 - All packages use one CUE validator, and `/mcp` refuses a request when it is not available.
 
 ## Links

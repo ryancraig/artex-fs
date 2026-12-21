@@ -26,6 +26,8 @@ const (
 	maxErrorItems  = 64
 	maxPayloadSize = 16 << 20
 
+	maxDefinitionFields = 256
+
 	// A CUE context keeps each new string that it reads, about 40 bytes for one
 	// check. A new context after this number of checks limits the memory.
 	maxContextChecks = 100_000
@@ -211,6 +213,31 @@ func (v *Validator) HasDefinition(definition string) bool {
 	exists := v.schema.LookupPath(cue.ParsePath(definition)).Exists()
 	assert.That(v.schema.Err() == nil, "compiled schema must stay valid")
 	return exists
+}
+
+// Fields returns the field names of a definition. The value is true for a field
+// that a payload must have.
+func (v *Validator) Fields(definition string) (map[string]bool, error) {
+	assert.That(v != nil, "validator must not be nil")
+	assert.That(definition != "", "definition name must not be empty")
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	def := v.schema.LookupPath(cue.ParsePath(definition))
+	if !def.Exists() {
+		return nil, fmt.Errorf("schema has no definition %q", definition)
+	}
+	iter, err := def.Fields(cue.Optional(true))
+	if err != nil {
+		return nil, fmt.Errorf("read the fields of %s: %w", definition, err)
+	}
+	out := map[string]bool{}
+	for iter.Next() {
+		if len(out) >= maxDefinitionFields {
+			return nil, fmt.Errorf("%s has more than %d fields", definition, maxDefinitionFields)
+		}
+		out[iter.Selector().Unquoted()] = iter.FieldType()&cue.OptionalConstraint == 0
+	}
+	return out, nil
 }
 
 func formatErrors(err error) string {

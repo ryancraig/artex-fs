@@ -339,14 +339,10 @@ func (s *Server) setTaskScope(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	var policy guard.ScopePolicy
-	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#ScopePolicy", &policy); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	raw, err := json.Marshal(policy)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	// parseTaskScope adds the defaults of the contract to the raw policy.
+	var raw json.RawMessage
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ScopePolicy", &raw); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	scope, err := parseTaskScope(string(raw))

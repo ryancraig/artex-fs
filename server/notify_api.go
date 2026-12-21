@@ -181,8 +181,8 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req notifyChannelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "request body is not valid JSON: "+err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#AlertChannelRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "request body is not valid JSON: "+err.Error())
 		return
 	}
 	if req.Kind == nil || !alerts.ValidKind(*req.Kind) {
@@ -267,8 +267,8 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req notifyChannelRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "request body is not valid JSON: "+err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#AlertChannelRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "request body is not valid JSON: "+err.Error())
 		return
 	}
 

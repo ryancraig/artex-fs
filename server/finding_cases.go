@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -57,10 +56,9 @@ func caseHTTPError(w http.ResponseWriter, err error) {
 	}
 	writeErr(w, code, err.Error())
 }
-func decodeCaseRequest(w http.ResponseWriter, r *http.Request, a any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	if err := json.NewDecoder(r.Body).Decode(a); err != nil {
-		writeErr(w, 400, "invalid request body")
+func decodeCaseRequest(w http.ResponseWriter, r *http.Request, definition string, a any) bool {
+	if err := decodeBody(w, r, 1<<20, definition, a); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid request body")
 		return false
 	}
 	return true
@@ -196,7 +194,7 @@ func (s *Server) removeFindingCaseMember(w http.ResponseWriter, r *http.Request)
 	var body struct {
 		Reason string `json:"reason"`
 	}
-	if !decodeCaseRequest(w, r, &body) {
+	if !decodeCaseRequest(w, r, "#ReasonRequest", &body) {
 		return
 	}
 	if strings.TrimSpace(body.Reason) == "" {
@@ -221,7 +219,7 @@ func (s *Server) resolveCaseSuggestion(w http.ResponseWriter, r *http.Request) {
 		Accept     bool     `json:"accept"`
 		ExcludeIDs []string `json:"exclude_ids"`
 	}
-	if !decodeCaseRequest(w, r, &a) {
+	if !decodeCaseRequest(w, r, "#CaseSuggestionRequest", &a) {
 		return
 	}
 	exclude := make([]int64, 0, len(a.ExcludeIDs))
@@ -242,7 +240,7 @@ func (s *Server) resolveCaseSuggestion(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) mergeFindingCase(w http.ResponseWriter, r *http.Request) {
 	var a findingCaseRequest
-	if !decodeCaseRequest(w, r, &a) {
+	if !decodeCaseRequest(w, r, "#FindingCaseRequest", &a) {
 		return
 	}
 	id, err := s.m.pg.MergeFindingCase(r.Context(), parseProfileID(a.TaskID), a.ids(), a.Title, a.Reason, "human")
@@ -258,7 +256,7 @@ func (s *Server) updateCaseReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var a findingCaseRequest
-	if !decodeCaseRequest(w, r, &a) {
+	if !decodeCaseRequest(w, r, "#FindingCaseRequest", &a) {
 		return
 	}
 	if err := validateUnifiedFindingReport(a.Report); err != nil {
@@ -444,9 +442,8 @@ const maxAutoReviewPerTask = 200
 func (s *Server) reviewFindingCases(w http.ResponseWriter, r *http.Request) {
 	var a findingCaseRequest
 	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if err := json.NewDecoder(r.Body).Decode(&a); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, 400, "invalid request body")
+		if err := decodeOptionalBody(w, r, 1<<20, "#FindingCaseRequest", &a); err != nil {
+			writeErr(w, bodyErrorStatus(err), "invalid request body")
 			return
 		}
 	}

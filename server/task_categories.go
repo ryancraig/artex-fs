@@ -21,9 +21,8 @@ type taskCategoryRequest struct {
 
 func decodeTaskCategoryRequest(w http.ResponseWriter, r *http.Request) (*taskCategoryRequest, bool) {
 	assert.That(w != nil && r != nil, "writer and request must not be nil")
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskCategoryRequestBytes)
 	var request taskCategoryRequest
-	if err := decode(r, &request); err != nil {
+	if err := decodeBody(w, r, maxTaskCategoryRequestBytes, "#TaskCategoryRequest", &request); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -159,12 +158,11 @@ func (s *Server) updateTaskCategory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskCategoryRequestBytes)
 	var request struct {
 		CategoryID json.RawMessage `json:"category_id"`
 	}
-	if err := decode(r, &request); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	if err := decodeBody(w, r, maxTaskCategoryRequestBytes, "#SetTaskCategoryRequest", &request); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	categoryID, ok := parseCategoryIDField(w, request.CategoryID)
@@ -208,12 +206,11 @@ func applyBatchCategoryResults(items []batchCategoryItem, updated map[string]boo
 // updateTasksCategoryBatch moves each selected task into one category or clears it.
 func (s *Server) updateTasksCategoryBatch(w http.ResponseWriter, r *http.Request) {
 	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskCategoryRequestBytes)
 	var request struct {
 		TaskIDs    []string        `json:"task_ids"`
 		CategoryID json.RawMessage `json:"category_id"`
 	}
-	if err := decode(r, &request); err != nil {
+	if err := decodeBody(w, r, maxTaskCategoryRequestBytes, "#SetTasksCategoryRequest", &request); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")

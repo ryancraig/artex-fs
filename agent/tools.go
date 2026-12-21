@@ -404,7 +404,11 @@ func readTool(name, desc string, schema map[string]any, runner toolRunner) actoo
 		Concurrent:  alwaysTrue,
 		Permissions: allowToolPermission,
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return runner.Run(ctx, in)
+			args, err := cueschema.VerifyTool("", name, in)
+			if err != nil {
+				return toolErr("invalid arguments: " + err.Error())
+			}
+			return runner.Run(ctx, args)
 		},
 	})
 	assert.That(tool != nil, "built read tool must not be nil")
@@ -418,7 +422,11 @@ func writeTool(name, desc string, schema map[string]any, runner toolRunner) acto
 		Name: name, Description: desc, Schema: schema,
 		Permissions: allowToolPermission,
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return runner.Run(ctx, in)
+			args, err := cueschema.VerifyTool("", name, in)
+			if err != nil {
+				return toolErr("invalid arguments: " + err.Error())
+			}
+			return runner.Run(ctx, args)
 		},
 	})
 	assert.That(tool != nil, "built write tool must not be nil")

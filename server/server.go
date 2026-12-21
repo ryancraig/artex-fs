@@ -57,7 +57,6 @@ type Server struct {
 	jwtKey    []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 	basicAuth basicAuthGate
 
-	validator        *cueschema.Validator
 	authLimiter      *ipRateLimiter
 	authMode         authz.Mode
 	acpAuth          *authz.ACPAdapter
@@ -194,10 +193,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1)}
-	if v, verr := cueschema.Shared(); verr != nil {
+	if _, verr := cueschema.Shared(); verr != nil {
 		log.Fatalf("[schema] compile CUE contracts: %v", verr)
-	} else {
-		s.validator = v
 	}
 	if herr := s.initHardeningFromEnv(); herr != nil {
 		log.Fatalf("[auth] hardening config: %v", herr)
@@ -1332,8 +1329,8 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID string `json:"id"`
 	}
-	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#SetActiveTaskRequest", &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#SetActiveTaskRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if !s.m.SetActive(req.ID) {
@@ -1359,8 +1356,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	result, err := s.applyTaskControl(t, req.Action)
@@ -1412,8 +1409,8 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"` // required for cancel (delete): the deletion reason
 		Mode   string `json:"mode"`   // cancel only: soft (default, soft delete) | hard (real delete, cascading removal of exclusively-owned descendants)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ControlIntentRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "bad json: "+err.Error())
 		return
 	}
 	if req.Action != "pause" && req.Action != "resume" && req.Action != "cancel" {
@@ -1571,8 +1568,8 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		ThinkingType    string  `json:"thinking_type"`
 		ReasoningEffort string  `json:"reasoning_effort"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#SetLLMRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
@@ -1630,8 +1627,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		Streaming        *bool  `json:"streaming"`          // omitted = streaming, the same default as when saving a profile
 		SessionHeaderKey string `json:"session_header_key"` // non-empty = the test also sends this custom session header, valued with a one-off random session id
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TestLLMRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if strings.TrimSpace(req.Provider) == "jev" {
@@ -1794,8 +1791,8 @@ type taskCreateError struct {
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
-	if err := s.decodeValidatedJSON(w, r, defaultAPIMaxBodyBytes, "#CreateTaskRequest", &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#CreateTaskRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	t, cerr := s.createTaskFromRequest(req)
@@ -1942,8 +1939,8 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 		LLMProfileIDs      []int64 `json:"llm_profile_ids"`
 		ActiveLLMProfileID *int64  `json:"active_llm_profile_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TaskLLMProfilesRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "bad json: "+err.Error())
 		return
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
@@ -2246,8 +2243,8 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		Value  string `json:"value"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TaskScopeAddRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON")
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -2724,8 +2721,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		Report    *string `json:"report"`
 		Remark    *string `json:"remark"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#PatchFindingRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), "bad json: "+err.Error())
 		return
 	}
 	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil &&
@@ -2916,9 +2913,8 @@ func (s *Server) deleteFindings(w http.ResponseWriter, r *http.Request) {
 		} `json:"filters"`
 	}
 	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, 400, "invalid body")
+		if err := decodeOptionalBody(w, r, 1<<20, "#DeleteFindingsRequest", &req); err != nil {
+			writeErr(w, bodyErrorStatus(err), "invalid body")
 			return
 		}
 	}
@@ -3890,8 +3886,8 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Hosts []string `json:"hosts"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "invalid body")
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#DeleteTrafficHostsRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid body")
 		return
 	}
 	hosts := make([]string, 0, len(req.Hosts))
@@ -4153,8 +4149,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#SettingsRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if req.EgressProbeURL != nil {
@@ -4513,8 +4509,8 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		DeepSeekSearchKey string `json:"deepseek_search_api_key"`
 	}
 	// Empty body is fine — fall back entirely to the saved config below.
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-		writeErr(w, 400, err.Error())
+	if err := decodeOptionalBody(w, r, defaultAPIMaxBodyBytes, "#TestWebSearchRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
@@ -4625,8 +4621,8 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		Attachments []chatAttachment `json:"attachments,omitempty"` // files uploaded via method 1 (paths relative to the task working dir)
 		Seg         *int             `json:"seg,omitempty"`         // target main-session segment; default = the newest segment
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#ChatRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	agentMessage, ok := s.prepareChatMentionMessage(w, req.Message)

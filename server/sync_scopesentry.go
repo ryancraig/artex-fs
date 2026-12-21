@@ -124,7 +124,11 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		URL    string `json:"url"`
 		APIKey string `json:"api_key"`
 	}
-	_ = decode(r, &body) // empty body = just create the placeholder
+	// An empty body only creates the placeholder.
+	if err := decodeOptionalBody(w, r, defaultAPIMaxBodyBytes, "#SyncDatasourceRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
+		return
+	}
 	body.URL = strings.TrimSpace(body.URL)
 	body.APIKey = strings.TrimSpace(body.APIKey)
 
@@ -266,8 +270,8 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ssSyncReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#SyncRunRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON: "+err.Error())
 		return
 	}
 	if req.Dimension != "project" && req.Dimension != "task" {

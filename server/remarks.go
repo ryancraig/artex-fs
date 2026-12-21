@@ -31,12 +31,11 @@ func (s *Server) updateScheduleMetadata(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "invalid schedule id")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
 	var request struct {
 		Name   *string `json:"name"`
 		Remark *string `json:"remark"`
 	}
-	if decErr := decode(r, &request); decErr != nil {
+	if decErr := decodeBody(w, r, maxTaskMetadataRequestSize, "#ScheduleMetadataRequest", &request); decErr != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(decErr, &tooLarge) {
 			writeErr(w, 413, "request body too large")
