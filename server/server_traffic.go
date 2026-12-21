@@ -5,13 +5,17 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/traffic"
 )
 
+// getTraffic returns one page of the recorded exchanges that match the filters.
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
@@ -24,14 +28,8 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	taskScoped := false
 	if rawTaskID := strings.TrimSpace(q.Get("task_id")); rawTaskID != "" {
 		taskScoped = true
-		taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
-		if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
-			writeErr(w, http.StatusNotFound, "task not found")
-			return
-		}
-		taskHosts, err = s.m.Assets().HostsByTaskWithSources(taskID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+		var ok bool
+		if taskHosts, ok = s.trafficTaskHosts(w, rawTaskID); !ok {
 			return
 		}
 	}
@@ -42,7 +40,34 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	pageQuery := traffic.PageQuery{
+	ex, matched, err := tr.Page(trafficPageQuery(q, taskHosts), page, size)
+	if err != nil {
+		log.Printf("[traffic] read the traffic page: %v", err)
+	}
+	count, err := tr.Count() // global total, for the stat card
+	if err != nil {
+		log.Printf("[traffic] count the traffic: %v", err)
+	}
+	if taskScoped {
+		// matched already gives the scope of the task and all active filters.
+		// Use it again, so each refresh does not do a second full SQLite scan.
+		count = matched
+	}
+	writeJSON(w, 200, map[string]any{
+		"enabled":   s.m.TrafficEnabled(), // the state of the capture switch
+		"proxy":     s.m.ProxyAddr(),
+		"count":     count,   // total recorded (unfiltered)
+		"total":     matched, // rows that match the current filter (for the pages)
+		"page":      page,
+		"size":      size,
+		"exchanges": trafficDTOs(ex),
+	})
+}
+
+// trafficPageQuery makes the page filter from the URL query values.
+func trafficPageQuery(q url.Values, taskHosts []string) traffic.PageQuery {
+	assert.That(q != nil, "query values must not be nil")
+	return traffic.PageQuery{
 		Hosts:   taskHosts,
 		Host:    q.Get("host"),
 		Method:  q.Get("method"),
@@ -55,27 +80,29 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Sort:    q.Get("sort"),
 		Order:   q.Get("order"),
 	}
-	ex, matched, _ := tr.Page(pageQuery, page, size)
-	count, _ := tr.Count() // global total, for the stat card
-	if taskScoped {
-		// matched already represents the current task scope plus all active
-		// filters. Reusing it avoids a second full SQLite scan on every refresh.
-		count = matched
-	}
-	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
-	})
 }
 
-// getTrafficHosts returns distinct recorded hosts with counts, for the page's
-// target picker (pick a host → filter the list, then delete it).
+// trafficTaskHosts returns the hosts of the task that rawTaskID names. It
+// returns false after it writes an error answer.
+func (s *Server) trafficTaskHosts(w http.ResponseWriter, rawTaskID string) (hosts []string, ok bool) {
+	assert.That(s != nil && s.m != nil && rawTaskID != "", "server manager and task id must be set")
+	taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
+	if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return nil, false
+	}
+	hosts, err = s.m.Assets().HostsByTaskWithSources(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return nil, false
+	}
+	return hosts, true
+}
+
+// getTrafficHosts returns the distinct recorded hosts with counts, for the
+// target list of the page (select a host to filter the list, then delete it).
 func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeJSON(w, 200, map[string]any{"hosts": []any{}})
@@ -83,24 +110,19 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	}
 	var hosts []string
 	if rawTaskID := strings.TrimSpace(r.URL.Query().Get("task_id")); rawTaskID != "" {
-		taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
-		if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
-			writeErr(w, http.StatusNotFound, "task not found")
-			return
-		}
-		hosts, err = s.m.Assets().HostsByTaskWithSources(taskID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+		var ok bool
+		if hosts, ok = s.trafficTaskHosts(w, rawTaskID); !ok {
 			return
 		}
 	}
 	var result []traffic.HostCount
 	var err error
-	if len(hosts) > 0 {
+	switch {
+	case len(hosts) > 0:
 		result, err = tr.HostsForScope(hosts)
-	} else if r.URL.Query().Get("task_id") != "" {
+	case r.URL.Query().Get("task_id") != "":
 		result = []traffic.HostCount{}
-	} else {
+	default:
 		result, err = tr.Hosts()
 	}
 	if err != nil {
@@ -110,12 +132,14 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"hosts": result})
 }
 
-// deleteTraffic removes recorded traffic for every host containing the query's
-// host substring (the page's host filter is substring-based, so what you
-// filtered is what gets deleted): index rows + each host's file tree, then
-// garbage-collects blobs no remaining exchange references. Empty host → 400.
-// Returns the number of exchanges deleted.
+// deleteTraffic deletes the recorded traffic of each host that contains the
+// host text of the query. The host filter of the page also finds hosts by a
+// part of the name, so the delete removes the hosts that the filter shows. It
+// deletes the index rows and the file tree of each host. Then it deletes the
+// blobs that no exchange uses now. An empty host gives 400. The answer has
+// the number of deleted exchanges.
 func (s *Server) deleteTraffic(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
@@ -134,11 +158,12 @@ func (s *Server) deleteTraffic(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": n})
 }
 
-// deleteTrafficHosts removes traffic for a set of EXACT hosts (JSON body
-// {"hosts": [...]}) — the batch path for the page's multi-select delete. Exact
-// match, so picking "api.example.com" never sweeps "api.example.com.cn".
-// Returns the number of exchanges deleted.
+// deleteTrafficHosts deletes the traffic of a set of EXACT hosts (JSON body
+// {"hosts": [...]}). The page uses it to delete many selected hosts. The match
+// is exact, so a delete of "api.example.com" keeps "api.example.com.cn".
+// The answer has the number of deleted exchanges.
 func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
@@ -169,12 +194,13 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": n})
 }
 
-// deleteAllTraffic purges every recorded exchange, then compacts the index so
-// the space is actually returned to the filesystem — an emptied index is the one
-// moment a full rewrite is cheap. Evidence already bound to a finding lives in
-// the evidence store and is deliberately left alone. Returns the number of
-// exchanges deleted and the bytes of index reclaimed.
-func (s *Server) deleteAllTraffic(w http.ResponseWriter, r *http.Request) {
+// deleteAllTraffic deletes each recorded exchange. Then it compacts the index,
+// so the filesystem gets the space back. A full rewrite costs little only when
+// the index is empty. The evidence of a finding is in the evidence store, and
+// this function does not touch it. The answer has the number of deleted
+// exchanges and the bytes that the index gave back.
+func (s *Server) deleteAllTraffic(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil, "server and writer must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
@@ -191,6 +217,7 @@ func (s *Server) deleteAllTraffic(w http.ResponseWriter, r *http.Request) {
 // getTrafficExchange returns the full raw request/response of one exchange,
 // read on demand from the traffic tree (bodies are not in the paged list).
 func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
@@ -209,11 +236,12 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"req": req, "resp": resp})
 }
 
-// getTrafficBlob streams one oversized body by its sha256. Bodies past the inline
-// threshold are not carried by the exchange endpoint — it returns a preview plus
-// an "@blob sha256:<hash>" pointer — so this is how the UI fetches them whole.
-// Streamed rather than buffered: these are the bodies too large to hold in memory.
+// getTrafficBlob streams one large body by its sha256. The exchange endpoint
+// does not send a body that is larger than the inline limit. It sends a preview
+// and an "@blob sha256:<hash>" pointer, and the UI gets the full body here.
+// The function streams the body, because it is too large to keep in memory.
 func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
@@ -229,11 +257,15 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err.Error())
 		return
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			log.Printf("[traffic] close blob %s: %v", strconv.Quote(hash), closeErr)
+		}
+	}()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", hash+".bin"))
 	if _, err := io.Copy(w, f); err != nil {
-		log.Printf("[traffic] download of blob %s interrupted: %v", hash, err)
+		log.Printf("[traffic] download of blob %s interrupted: %v", strconv.Quote(hash), err)
 	}
 }
