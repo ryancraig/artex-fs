@@ -1,4 +1,4 @@
-// Closed CUE contracts for ARTEX-FS agent write tools.
+// Closed CUE contracts for Lantern agent write tools.
 package contracts
 
 #Severity:    "critical" | "high" | "medium" | "low"
@@ -45,7 +45,8 @@ package contracts
 	parent_ids?: [...#IDRef]
 	priority?:   int & >=0 & <=10
 	tier?:       #IntentTier
-} & ({intents: _} | {summary: _})
+	if intents == _|_ {summary!: _}
+}
 
 #FactItem: {
 	summary:       string & !=""
@@ -66,7 +67,8 @@ package contracts
 	intent_id?:    #IDRef
 	asset_ids?:    [...#IDRef]
 	intelligence?: [..._]
-} & ({facts: _} | {summary: _})
+	if facts == _|_ {summary!: _}
+}
 
 #ProveGoalInput: {
 	goal_id:     #IDRef
@@ -87,7 +89,8 @@ package contracts
 	goals?:     [#GoalItem, ...#GoalItem]
 	text?:      string & !=""
 	vulnclass?: string
-} & ({goals: _} | {text: _})
+	if goals == _|_ {text!: _}
+}
 
 #ConstraintItem: {
 	type: #ConstraintType
@@ -98,7 +101,11 @@ package contracts
 	constraints?: [#ConstraintItem, ...#ConstraintItem]
 	type?:        #ConstraintType
 	text?:        string & !=""
-} & ({constraints: _} | {type: _, text: _})
+	if constraints == _|_ {
+		type!: _
+		text!: _
+	}
+}
 
 #RecordRetestResultInput: {
 	verdict:  #RetestVerdict

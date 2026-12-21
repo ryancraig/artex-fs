@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -159,7 +160,7 @@ func TestMCPServerAuthentication(t *testing.T) {
 	}
 	// The token is accepted from the Authorization header only.
 	r := httptest.NewRequest(http.MethodPost, mcpEndpointPath+"?token="+mcpTestReadToken, strings.NewReader(ping))
-	r.AddCookie(&http.Cookie{Name: "artex_token", Value: mcpTestReadToken})
+	r.AddCookie(&http.Cookie{Name: "lantern_token", Value: mcpTestReadToken})
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized {
@@ -605,8 +606,21 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	}
 	defer full.Close()
 	tools, err := full.Tools(context.Background())
-	if err != nil || len(tools) != 11 {
-		t.Fatalf("tools=%d err=%v", len(tools), err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		names = append(names, tool.Name()[strings.LastIndex(tool.Name(), "__")+2:])
+	}
+	slices.Sort(names)
+	wantNames := []string{
+		"add_task_hint", "export_task_envelope", "export_task_sarif", "get_task", "get_task_graph",
+		"list_companies", "list_llm_profiles", "list_task_categories", "list_task_findings", "list_tasks",
+		"pause_task", "resume_task", "spawn_task",
+	}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("tools = %v, want %v", names, wantNames)
 	}
 
 	type spawned struct {

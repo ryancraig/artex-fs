@@ -267,8 +267,9 @@ func rootDomainOrSelf(domain string) string {
 	if domain == "" {
 		return ""
 	}
-	root, ok := RootDomain(domain)
-	if !ok || root == "" {
+	// The second result tells if domain is the apex. It is not a success flag.
+	root, _ := RootDomain(domain)
+	if root == "" {
 		return domain
 	}
 	return root

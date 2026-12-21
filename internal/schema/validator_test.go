@@ -2,6 +2,7 @@ package schema
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -104,4 +105,29 @@ func TestValidatorConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestValidatorAcceptsSingleOrBatchInput(t *testing.T) {
+	v, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ def, single, batch, missing string }{
+		{"#AddIntentInput", `{"summary":"probe"}`, `{"intents":[{"summary":"probe"}]}`, "summary"},
+		{"#RecordFactInput", `{"summary":"open port"}`, `{"facts":[{"summary":"open port"}]}`, "summary"},
+		{"#SetGoalsInput", `{"text":"find issues"}`, `{"goals":[{"text":"find issues"}]}`, "text"},
+		{"#SetConstraintsInput", `{"type":"allow","text":"no changes"}`, `{"constraints":[{"type":"allow","text":"no changes"}]}`, "text"},
+	} {
+		for _, payload := range []string{tc.single, tc.batch} {
+			if err := v.Verify(tc.def, []byte(payload), nil); err != nil {
+				t.Errorf("%s refused %s: %v", tc.def, payload, err)
+			}
+		}
+		if err := v.Verify(tc.def, []byte(`{}`), nil); err == nil || !strings.Contains(err.Error(), tc.missing) {
+			t.Errorf("%s empty input error = %v, want the name of the missing field %q", tc.def, err, tc.missing)
+		}
+		if err := v.Verify(tc.def, []byte(`{"unknown":1,`+tc.single[1:]), nil); err == nil {
+			t.Errorf("%s accepted an unknown field", tc.def)
+		}
+	}
 }

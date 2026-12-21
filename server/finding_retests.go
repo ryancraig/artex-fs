@@ -220,16 +220,17 @@ func (s *Server) seedFindingRetester() error {
 		}
 	}
 	const flag = "finding_retester_seed_v1"
-	tx, err := s.m.pg.BeginTx(s.ctx, nil)
+	ctx := context.WithoutCancel(s.ctx)
+	tx, err := s.m.pg.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer rollbackReviewTx(tx)
-	if _, err = tx.ExecContext(s.ctx, `SELECT pg_advisory_xact_lock(7337741010)`); err != nil {
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7337741010)`); err != nil {
 		return err
 	}
 	var done string
-	err = tx.QueryRowContext(s.ctx, `SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -237,7 +238,7 @@ func (s *Server) seedFindingRetester() error {
 		return nil
 	}
 	var id int64
-	err = tx.QueryRowContext(s.ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
+	err = tx.QueryRowContext(ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
 	VALUES ($1,$2,$3,'assistant',false,true)
 	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey, retesterAgentName, retesterAgentDescription).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -245,15 +246,15 @@ func (s *Server) seedFindingRetester() error {
 	}
 	if id > 0 {
 		var pid int64
-		if err = tx.QueryRowContext(s.ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+		if err = tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
 		VALUES ($1,1,$2,'Built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(s.ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.ExecContext(s.ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
 		return err
 	}
 	assert.That(flag != "", "seed flag must not be empty")
