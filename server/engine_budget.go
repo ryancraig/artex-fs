@@ -82,12 +82,14 @@ func (e *Engine) recordedUse(b agent.RunBudget, taskID string, intentID int64) (
 
 // taskOverBudget reports whether taskID reached a limit for the whole task.
 func (e *Engine) taskOverBudget(taskID string) bool {
+	assert.That(taskID != "", "task ID must not be empty")
 	_, taskWide := e.budgetReason(taskID, 0)
 	return taskWide
 }
 
-// forgetBudget removes the cached result of one intent.
+// forgetBudget removes the cached result of one intent, or of the task itself for intent 0.
 func (e *Engine) forgetBudget(taskID string, intentID int64) {
+	assert.That(taskID != "" && intentID >= 0, "a cached result has a task and an intent ID that is not negative")
 	e.budgetUse.Delete(fmt.Sprintf("%s/%d", taskID, intentID))
 }
 
@@ -106,6 +108,7 @@ func (e *Engine) holdForBudget(taskID, reason string) {
 }
 
 func (e *Engine) pauseWhenDrained(taskID, reason string) {
+	assert.That(taskID != "" && reason != "", "a budget pause has a task and a reason")
 	defer e.budgetHold.Delete(taskID)
 	stop := time.Now().Add(settleDrainGrace)
 	for e.inflightCount(taskID) > 0 && time.Now().Before(stop) && !e.IsPaused(taskID) {
@@ -124,6 +127,7 @@ func (e *Engine) pauseWhenDrained(taskID, reason string) {
 
 // isBudgetHeld reports whether taskID waits to pause for its budget.
 func (e *Engine) isBudgetHeld(taskID string) bool {
+	assert.That(taskID != "", "task ID must not be empty")
 	_, held := e.budgetHold.Load(taskID)
 	return held
 }
@@ -132,6 +136,7 @@ func (e *Engine) isBudgetHeld(taskID string) bool {
 // worker can still record its results with a few calls that do not contact
 // the target.
 func (h steerHooks) checkBudget(name string) (blocked bool, message string) {
+	assert.That(name != "", "a tool call has a tool name")
 	if h.budget == nil || h.budgetCalls == nil {
 		return false, ""
 	}

@@ -51,6 +51,7 @@ func (s *Server) routedProfileID(kind string) (id int64, found bool, err error) 
 // workerForTier returns the worker of the LLM profile for an intent tier, or
 // nil when the model routing names no profile for the tier.
 func (s *Server) workerForTier(t *Task, tier string) (*agent.Worker, error) {
+	assert.That(t != nil && tier != "", "a tier route has a task and a tier")
 	id, ok, err := s.routedProfileID(tier)
 	if err != nil || !ok {
 		return nil, err
@@ -60,6 +61,7 @@ func (s *Server) workerForTier(t *Task, tier string) (*agent.Worker, error) {
 
 // routedTitleProfile returns the titles profile of the model routing, or fallback.
 func (s *Server) routedTitleProfile(fallback *int64) *int64 {
+	assert.That(s != nil, "server must not be nil")
 	id, ok, err := s.routedProfileID(routeTitles)
 	if err != nil {
 		log.Printf("[auto-title] %v; the title uses the usual profile", err)
@@ -89,6 +91,7 @@ func (s *Server) taskTitleProfile() (int64, error) {
 // profile that the model routing names for its kind of work. It returns nil
 // when the runtime uses the usual order of profiles.
 func (r *taskLLMRuntime) profilePin() *int64 {
+	assert.That(r != nil && r.s != nil, "a runtime has a server")
 	if r.pinProfileID != nil || r.routeKind == "" {
 		return r.pinProfileID
 	}

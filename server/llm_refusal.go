@@ -37,6 +37,7 @@ func (r *taskLLMRuntime) noteRefusal(err error) {
 // pauseTaskForRefusal pauses a running task and records the refusal in its activity.
 func (s *Server) pauseTaskForRefusal(taskID, role string, ref *refusal.Error) {
 	assert.That(s != nil && ref != nil, "server and refusal must not be nil")
+	assert.That(taskID != "" && role != "", "a refusal pause has a task and a role")
 	metadata, err := json.Marshal(refusalAudit{Role: role, Model: ref.Model, Category: ref.Category,
 		Explanation: ref.Explanation, RequestID: ref.RequestID})
 	if err != nil {

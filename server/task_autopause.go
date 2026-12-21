@@ -50,6 +50,7 @@ func (s *Server) pauseTaskFor(taskID string, p taskAutoPause) {
 
 // pauseTaskForBudget pauses a task that reached a limit of its run budget.
 func (s *Server) pauseTaskForBudget(taskID, reason string) {
+	assert.That(taskID != "" && reason != "", "a budget pause has a task and a reason")
 	s.pauseTaskFor(taskID, taskAutoPause{
 		cause:   agent.AbortPausedByBudget,
 		reason:  pauseReasonBudget,
