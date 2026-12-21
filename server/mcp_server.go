@@ -10,14 +10,15 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 )
 
@@ -28,9 +29,9 @@ import (
 //
 // In standalone mode, authentication accepts access tokens only (Authorization: Bearer
 // lantern_mcp_...). In ACP mode, it accepts only the JWT that Oathkeeper signs, and keto-cue decides
-// each tool (mcp_acp.go, ADR-0013). /mcp does not go through the HTTP Basic Auth gate and does not
-// accept the administrator JWT: a request has a single Authorization header, so an external client
-// cannot carry both Basic credentials and a Bearer token.
+// each tool (mcp_acp.go, ADR-0013). /mcp does not go through the HTTP Basic Auth gate. It does not
+// accept the administrator JWT. A request has a single Authorization header, so an external client
+// cannot send both Basic credentials and a Bearer token.
 
 const (
 	mcpEndpointPath = "/mcp"
@@ -40,9 +41,11 @@ const (
 	mcpAuditResMax  = 500
 )
 
-// Protocol revisions this server can speak, newest first. All of them are
-// served identically because only the tools capability is implemented.
-var mcpProtocolVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+// mcpProtocolVersions gives the protocol revisions that this server can speak, newest first.
+// The server answers all of them in the same way, because it has only the tools capability.
+func mcpProtocolVersions() []string {
+	return []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+}
 
 // JSON-RPC error codes.
 const (
@@ -53,7 +56,7 @@ const (
 	rpcInvalidParams  = -32602
 )
 
-// mcpStore is the persistence the endpoint itself needs. *db.DB satisfies it.
+// mcpStore is the storage that the endpoint itself needs. *db.DB satisfies it.
 type mcpStore interface {
 	GetBool(key string, def bool) bool
 	GetSetting(key string) (string, bool, error)
@@ -102,7 +105,7 @@ func writeMCPError(w http.ResponseWriter, status int, id json.RawMessage, code i
 	writeJSON(w, status, mcpRPCResponse{JSONRPC: "2.0", ID: id, Error: &mcpRPCError{Code: code, Message: msg}})
 }
 
-// mcpOriginAllowed rejects cross-origin browser requests (DNS rebinding and
+// mcpOriginAllowed rejects cross-origin browser requests (DNS rebind attacks and
 // drive-by pages). Non-browser MCP clients send no Origin header.
 func mcpOriginAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
@@ -116,8 +119,8 @@ func mcpOriginAllowed(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
-// mcpBearerToken reads the access token. Only the Authorization header is
-// accepted: cookies and query strings would let a browser or a logged URL carry it.
+// mcpBearerToken reads the access token. It accepts only the Authorization header:
+// with cookies and query strings, a browser or a logged URL can carry the token.
 func mcpBearerToken(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
@@ -135,6 +138,7 @@ func mcpRemoteAddr(r *http.Request) string {
 }
 
 func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	w.Header().Set("Cache-Control", "no-store")
 	store := s.mcpStore()
 	if store == nil || !store.GetBool(db.SettingMCPServerEnabled, false) {
@@ -142,25 +146,11 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
-	// Source allowlist first: a source that is not allowed learns nothing about
-	// tokens. A configuration that cannot be read refuses the request.
-	_, access, err := loadMCPAccess(store)
-	if err != nil {
-		log.Printf("[mcp-server] failed to read the source allowlist: %v", err)
-		writeErr(w, http.StatusServiceUnavailable, "access configuration unavailable")
+	client, clientKnown, allowed := checkMCPSource(w, r, store)
+	if !allowed {
 		return
 	}
-	client, clientKnown := access.clientAddr(r)
-	if !access.permits(client, clientKnown) {
-		log.Printf("[mcp-server] rejected source %s outside the allowlist", client)
-		writeErr(w, http.StatusForbidden, fmt.Sprintf("source address %s is not allowed", client))
-		return
-	}
-	if !mcpOriginAllowed(r) {
-		writeErr(w, http.StatusForbidden, "origin not allowed")
-		return
-	}
-	ctx, token, authErr := s.authenticateMCPCaller(store, r)
+	ctx, token, authErr := s.authenticateMCPCaller(r.Context(), store, r)
 	if authErr != "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="lantern-mcp"`)
 		writeErr(w, http.StatusUnauthorized, authErr)
@@ -172,33 +162,8 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes))
-	if err != nil {
-		writeMCPError(w, http.StatusRequestEntityTooLarge, nil, rpcInvalidRequest, "request body too large")
-		return
-	}
-	body = bytes.TrimSpace(body)
-	if len(body) > 0 && body[0] == '[' {
-		writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, "batch requests are not supported")
-		return
-	}
-	var req mcpRPCRequest
-	if !json.Valid(body) {
-		writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
-		return
-	}
-	v, err := cueschema.Shared()
-	if err != nil {
-		log.Printf("[mcp-server] schema validator: %v", err)
-		writeMCPError(w, http.StatusServiceUnavailable, nil, rpcInternalError, "the contract validator is not available")
-		return
-	}
-	if err := v.Verify("#MCPRPCRequest", body, &req); err != nil {
-		writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, err.Error())
-		return
-	}
-	if req.JSONRPC != "2.0" {
-		writeMCPError(w, http.StatusBadRequest, req.ID, rpcInvalidRequest, "jsonrpc must be \"2.0\"")
+	req, ok := readMCPRequest(w, r)
+	if !ok {
 		return
 	}
 	// Notifications and client responses carry no id (or no method) and get no body.
@@ -208,22 +173,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Method {
 	case "initialize":
-		var p struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		_ = json.Unmarshal(req.Params, &p)
-		version := mcpProtocolVersions[0]
-		for _, v := range mcpProtocolVersions {
-			if v == p.ProtocolVersion {
-				version = v
-			}
-		}
-		writeMCPResult(w, req.ID, map[string]any{
-			"protocolVersion": version,
-			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "lantern", "title": "Lantern", "version": BuildVersion},
-			"instructions":    mcpInstructions,
-		})
+		writeMCPInitialize(w, req)
 	case "ping":
 		writeMCPResult(w, req.ID, map[string]any{})
 	case "tools/list":
@@ -239,14 +189,101 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// checkMCPSource checks the source allowlist and the Origin of a /mcp request, and
+// writes the error when it refuses the request. The allowlist comes first: a source
+// that is not allowed learns nothing about tokens. A configuration that the server
+// cannot read refuses the request.
+func checkMCPSource(w http.ResponseWriter, r *http.Request, store mcpStore) (client netip.Addr, clientKnown, allowed bool) {
+	assert.That(w != nil && r != nil && store != nil, "writer, request, and store must not be nil")
+	_, access, err := loadMCPAccess(store)
+	if err != nil {
+		log.Printf("[mcp-server] failed to read the source allowlist: %v", err)
+		writeErr(w, http.StatusServiceUnavailable, "access configuration unavailable")
+		return client, false, false
+	}
+	client, clientKnown = access.clientAddr(r)
+	if !access.permits(client, clientKnown) {
+		log.Printf("[mcp-server] rejected source %s outside the allowlist", client)
+		writeErr(w, http.StatusForbidden, fmt.Sprintf("source address %s is not allowed", client))
+		return client, clientKnown, false
+	}
+	if !mcpOriginAllowed(r) {
+		writeErr(w, http.StatusForbidden, "origin not allowed")
+		return client, clientKnown, false
+	}
+	return client, clientKnown, true
+}
+
+// readMCPRequest reads and checks the JSON-RPC request in the body. It writes the
+// JSON-RPC error and gives ok=false when the body is not a valid single request.
+func readMCPRequest(w http.ResponseWriter, r *http.Request) (req mcpRPCRequest, ok bool) {
+	assert.That(w != nil && r != nil, "writer and request must not be nil")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes))
+	if err != nil {
+		writeMCPError(w, http.StatusRequestEntityTooLarge, nil, rpcInvalidRequest, "request body too large")
+		return req, false
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) > 0 && body[0] == '[' {
+		writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, "batch requests are not supported")
+		return req, false
+	}
+	if !json.Valid(body) {
+		writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
+		return req, false
+	}
+	v, err := cueschema.Shared()
+	if err != nil {
+		log.Printf("[mcp-server] schema validator: %v", err)
+		writeMCPError(w, http.StatusServiceUnavailable, nil, rpcInternalError, "the contract validator is not available")
+		return req, false
+	}
+	if err := v.Verify("#MCPRPCRequest", body, &req); err != nil {
+		writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, err.Error())
+		return req, false
+	}
+	if req.JSONRPC != "2.0" {
+		writeMCPError(w, http.StatusBadRequest, req.ID, rpcInvalidRequest, "jsonrpc must be \"2.0\"")
+		return req, false
+	}
+	return req, true
+}
+
+// writeMCPInitialize answers initialize. It agrees to the protocol version of the
+// client when the server can speak it, else it offers the newest version.
+func writeMCPInitialize(w http.ResponseWriter, req mcpRPCRequest) {
+	assert.That(w != nil, "writer must not be nil")
+	var p struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(req.Params, &p); err != nil {
+		p.ProtocolVersion = "" // params that do not decode get the newest version
+	}
+	versions := mcpProtocolVersions()
+	version := versions[0]
+	for _, v := range versions {
+		if v == p.ProtocolVersion {
+			version = v
+		}
+	}
+	writeMCPResult(w, req.ID, map[string]any{
+		"protocolVersion": version,
+		"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
+		"serverInfo":      map[string]any{"name": "lantern", "title": "Lantern", "version": BuildVersion},
+		"instructions":    mcpInstructions,
+	})
+}
+
 // authenticateMCPCaller checks the caller of /mcp: the Oathkeeper JWT in ACP
 // mode, else an access token of Lantern. A non-empty message means reject.
-func (s *Server) authenticateMCPCaller(store mcpStore, r *http.Request) (context.Context, *db.APIToken, string) {
+// ctx is the request context; in ACP mode, the result context also has the principal.
+func (s *Server) authenticateMCPCaller(ctx context.Context, store mcpStore, r *http.Request) (callerCtx context.Context, token *db.APIToken, reject string) {
+	assert.That(s != nil && ctx != nil && r != nil, "server, context, and request must not be nil")
 	if s.mcpACP != nil {
 		return s.authenticateMCPACP(r)
 	}
-	token, msg := s.authenticateMCP(store, r)
-	return r.Context(), token, msg
+	token, reject = s.authenticateMCP(store, r)
+	return ctx, token, reject
 }
 
 // serveMCPToolList answers tools/list with the tools that the caller may call.
@@ -284,7 +321,8 @@ func (s *Server) serveMCPToolList(ctx context.Context, w http.ResponseWriter, to
 }
 
 // authenticateMCP resolves the bearer token. A non-empty message means reject.
-func (s *Server) authenticateMCP(store mcpStore, r *http.Request) (*db.APIToken, string) {
+func (s *Server) authenticateMCP(store mcpStore, r *http.Request) (token *db.APIToken, reject string) {
+	assert.That(s != nil && store != nil && r != nil, "server, store, and request must not be nil")
 	plaintext := mcpBearerToken(r)
 	if plaintext == "" {
 		return nil, "missing access token: send Authorization: Bearer <token>"
@@ -318,13 +356,7 @@ func (s *Server) serveMCPToolCall(ctx context.Context, w http.ResponseWriter, st
 		writeMCPError(w, http.StatusOK, req.ID, rpcInvalidParams, "params.name is required")
 		return
 	}
-	var tool *mcpTool
-	for _, candidate := range s.mcpTools() {
-		if candidate.Name == p.Name {
-			tool = &candidate
-			break
-		}
-	}
+	tool := s.findMCPTool(p.Name)
 	if tool == nil {
 		writeMCPError(w, http.StatusOK, req.ID, rpcInvalidParams, "unknown tool: "+p.Name)
 		return
@@ -374,8 +406,19 @@ func (s *Server) serveMCPToolCall(ctx context.Context, w http.ResponseWriter, st
 	})
 }
 
-// runMCPTool executes one tool with a deadline. A tool failure is reported to
-// the caller as an isError result, never as a transport error.
+// findMCPTool gives the MCP tool with the name, or nil when there is no such tool.
+func (s *Server) findMCPTool(name string) *mcpTool {
+	assert.That(s != nil, "server must not be nil")
+	for _, candidate := range s.mcpTools() {
+		if candidate.Name == name {
+			return &candidate
+		}
+	}
+	return nil
+}
+
+// runMCPTool executes one tool with a deadline. The caller gets a tool failure
+// as an isError result, never as a transport error.
 func (s *Server) runMCPTool(ctx context.Context, tool *mcpTool, token *db.APIToken, args json.RawMessage) (result actool.Result) {
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
 	defer cancel()
@@ -422,12 +465,12 @@ func compactJSON(raw []byte) string {
 	return buf.String()
 }
 
-func truncateRunes(s string, max int) string {
+func truncateRunes(s string, limit int) string {
 	r := []rune(s)
-	if len(r) <= max {
+	if len(r) <= limit {
 		return s
 	}
-	return string(r[:max]) + "…"
+	return string(r[:limit]) + "…"
 }
 
 // --- admin API (JWT + optional Basic Auth, like every other /api route) ---
@@ -449,8 +492,8 @@ func (s *Server) getMCPServerSettings(w http.ResponseWriter, r *http.Request) {
 		"allowed_ips":        cfg.AllowedIPs,
 		"trusted_proxies":    cfg.TrustedProxies,
 	}
-	// How this server sees the administrator's own request, resolved exactly as
-	// /mcp would resolve it — the value to put on the allowlist, and a quick
+	// This is how the server sees the request of the administrator, found in the same way
+	// as /mcp finds it. It is the value to put on the allowlist, and a quick
 	// check that the trusted-proxy setting is right.
 	if client, ok := access.clientAddr(r); ok {
 		out["client_ip"] = client.String()
@@ -474,28 +517,9 @@ func (s *Server) putMCPServerSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.AllowedIPs != nil || req.TrustedProxies != nil {
-		cfg, _, err := loadMCPAccess(pg)
-		if err != nil {
-			// A corrupt stored value must stay replaceable from the UI.
-			cfg = mcpAccessConfig{}
-		}
-		if req.AllowedIPs != nil {
-			cfg.AllowedIPs = *req.AllowedIPs
-		}
-		if req.TrustedProxies != nil {
-			cfg.TrustedProxies = *req.TrustedProxies
-		}
-		cfg, _, err = normalizeMCPAccessConfig(cfg)
-		if err != nil {
-			writeErr(w, 400, err.Error())
+		if !saveMCPAccessConfig(w, pg, req.AllowedIPs, req.TrustedProxies) {
 			return
 		}
-		data, _ := json.Marshal(cfg)
-		if err := pg.SetSetting(db.SettingMCPServerAccess, string(data)); err != nil {
-			writeErr(w, 500, "save failed: "+err.Error())
-			return
-		}
-		log.Printf("[mcp-server] source allowlist updated: %d allowed entries, %d trusted proxies", len(cfg.AllowedIPs), len(cfg.TrustedProxies))
 	}
 	if req.Enabled != nil {
 		if err := pg.SetBool(db.SettingMCPServerEnabled, *req.Enabled); err != nil {
@@ -507,7 +531,41 @@ func (s *Server) putMCPServerSettings(w http.ResponseWriter, r *http.Request) {
 	s.getMCPServerSettings(w, r)
 }
 
-func (s *Server) listMCPServerTokens(w http.ResponseWriter, r *http.Request) {
+// saveMCPAccessConfig saves the new allowlist and trusted proxies. A nil list keeps the
+// saved value. It writes the HTTP error and gives false when the save fails.
+func saveMCPAccessConfig(w http.ResponseWriter, pg *db.DB, allowedIPs, trustedProxies *[]string) bool {
+	assert.That(w != nil && pg != nil, "writer and database must not be nil")
+	cfg, _, err := loadMCPAccess(pg)
+	if err != nil {
+		// The UI must be able to replace a corrupt saved value.
+		cfg = mcpAccessConfig{}
+	}
+	if allowedIPs != nil {
+		cfg.AllowedIPs = *allowedIPs
+	}
+	if trustedProxies != nil {
+		cfg.TrustedProxies = *trustedProxies
+	}
+	cfg, _, err = normalizeMCPAccessConfig(cfg)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return false
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		writeErr(w, 500, "save failed: "+err.Error())
+		return false
+	}
+	if err := pg.SetSetting(db.SettingMCPServerAccess, string(data)); err != nil {
+		writeErr(w, 500, "save failed: "+err.Error())
+		return false
+	}
+	log.Printf("[mcp-server] source allowlist updated: %d allowed entries, %d trusted proxies", len(cfg.AllowedIPs), len(cfg.TrustedProxies))
+	return true
+}
+
+func (s *Server) listMCPServerTokens(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -556,7 +614,7 @@ func (s *Server) createMCPServerToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, id := range in.CompanyIDs {
-		if company, err := pg.Companies().GetCompany(id); err != nil || company == nil {
+		if company, getErr := pg.Companies().GetCompany(id); getErr != nil || company == nil {
 			writeErr(w, 400, fmt.Sprintf("company #%d not found", id))
 			return
 		}
@@ -568,19 +626,21 @@ func (s *Server) createMCPServerToken(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[mcp-server] created access token #%d «%s» scopes=%v companies=%v", token.ID, token.Name, token.Scopes, token.CompanyIDs)
 	w.Header().Set("Cache-Control", "no-store")
-	// The plaintext is returned exactly once; only its hash is stored.
+	// The response has the plaintext exactly once; the database keeps only its hash.
 	writeJSON(w, 201, map[string]any{"token": plaintext, "item": token})
 }
 
 func (s *Server) revokeMCPServerToken(w http.ResponseWriter, r *http.Request) {
-	s.mutateMCPServerToken(w, r, "revoked", func(pg *db.DB, id int64) error { return pg.RevokeAPIToken(id) })
+	s.mutateMCPServerToken(w, r, "revoked")
 }
 
 func (s *Server) deleteMCPServerToken(w http.ResponseWriter, r *http.Request) {
-	s.mutateMCPServerToken(w, r, "deleted", func(pg *db.DB, id int64) error { return pg.DeleteAPIToken(id) })
+	s.mutateMCPServerToken(w, r, "deleted")
 }
 
-func (s *Server) mutateMCPServerToken(w http.ResponseWriter, r *http.Request, verb string, apply func(*db.DB, int64) error) {
+// mutateMCPServerToken revokes (verb "revoked") or deletes (verb "deleted") the access token in the path.
+func (s *Server) mutateMCPServerToken(w http.ResponseWriter, r *http.Request, verb string) {
+	assert.That(verb == "revoked" || verb == "deleted", "token change must be revoked or deleted")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -590,7 +650,13 @@ func (s *Server) mutateMCPServerToken(w http.ResponseWriter, r *http.Request, ve
 		writeErr(w, 400, "invalid token id")
 		return
 	}
-	if err := apply(pg, id); err != nil {
+	var err error
+	if verb == "revoked" {
+		err = pg.RevokeAPIToken(id)
+	} else {
+		err = pg.DeleteAPIToken(id)
+	}
+	if err != nil {
 		if errors.Is(err, db.ErrAPITokenNotFound) {
 			writeErr(w, 404, "access token not found")
 			return
@@ -607,7 +673,7 @@ func (s *Server) listMCPServerAudit(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	tokenID, _ := strconv.ParseInt(r.URL.Query().Get("token_id"), 10, 64)
+	tokenID := parseInt64Default(r.URL.Query().Get("token_id"), 0)
 	entries, err := pg.ListMCPAudit(tokenID, atoiDefault(r.URL.Query().Get("limit"), 100))
 	if err != nil {
 		writeErr(w, 500, err.Error())
