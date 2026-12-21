@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/fingerprint"
 	"github.com/infrashift/lantern/traffic"
 )
 
@@ -378,7 +379,9 @@ type FindingDTO struct {
 	SourceTaskID    string            `json:"source_task_id,omitempty"`
 	Inherited       bool              `json:"inherited,omitempty"`
 	Assets          []FindingAssetDTO `json:"assets,omitempty"`
-	TS              string            `json:"ts"`
+	// Location is absent for a finding from an older version.
+	Location fingerprint.Location `json:"location,omitzero"`
+	TS       string               `json:"ts"`
 }
 
 // FindingAssetDTO is one asset a finding is anchored to, pre-labelled for display.
@@ -422,11 +425,12 @@ func assetLabel(a *db.Asset) string {
 // findingPayload mirrors the JSON written by the worker's report_finding tool
 // (agent/tools.go addFinding): {vulnclass, severity, summary, evidence:{by,poc}}.
 type findingPayload struct {
-	VulnClass string          `json:"vulnclass"`
-	Name      string          `json:"name"`
-	Severity  string          `json:"severity"`
-	Summary   string          `json:"summary"`
-	Evidence  json.RawMessage `json:"evidence"`
+	VulnClass string               `json:"vulnclass"`
+	Name      string               `json:"name"`
+	Severity  string               `json:"severity"`
+	Summary   string               `json:"summary"`
+	Evidence  json.RawMessage      `json:"evidence"`
+	Location  fingerprint.Location `json:"location"`
 }
 
 func findingDTO(n *db.Node) FindingDTO {
@@ -440,6 +444,7 @@ func findingDTO(n *db.Node) FindingDTO {
 		Status:    db.FindingPending,
 		Summary:   p.Summary,
 		Evidence:  rawString(p.Evidence),
+		Location:  p.Location,
 		TS:        rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
@@ -508,6 +513,7 @@ func findingFromDB(f *db.Finding, assets map[int64]*db.Asset) FindingDTO {
 		Status:               status,
 		Summary:              f.Summary,
 		Evidence:             f.Evidence,
+		Location:             f.Location,
 		Remark:               f.Remark,
 		Report:               f.Report,
 		ReportConversationID: f.ReportConversationID,

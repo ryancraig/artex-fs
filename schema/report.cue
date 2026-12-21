@@ -19,6 +19,7 @@ package contracts
 	traffic_count:   int & >=0
 	retest_verdict?: #RetestVerdict
 	assets?: [...string & !=""]
+	location?: #FindingLocation
 }
 
 #SuppressedFinding: {

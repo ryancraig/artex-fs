@@ -48,7 +48,7 @@ func TestValidatorRejectsUnknownFieldAndBadEnum(t *testing.T) {
 	if err := v.Verify("#ReportFindingInput", unknown, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected ErrInvalid for unknown field, got %v", err)
 	}
-	valid := []byte(`{"vulnclass":"sqli","severity":"high","summary":"sql injection on /login"}`)
+	valid := []byte(`{"vulnclass":"sqli","severity":"high","summary":"sql injection on /login","evidence":"response","location":{"weakness":"CWE-89","target":"example.com"}}`)
 	var out struct {
 		VulnClass string `json:"vulnclass"`
 		Severity  string `json:"severity"`
@@ -128,6 +128,35 @@ func TestValidatorAcceptsSingleOrBatchInput(t *testing.T) {
 		}
 		if err := v.Verify(tc.def, []byte(`{"unknown":1,`+tc.single[1:]), nil); err == nil {
 			t.Errorf("%s accepted an unknown field", tc.def)
+		}
+	}
+}
+
+func TestReportFindingNeedsProofAndLocation(t *testing.T) {
+	v, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const place = `"location":{"weakness":"CWE-89","target":"example.com:8443","method":"GET","path":"/orders/7","parameter":"id"}`
+	for _, tc := range []struct{ fields, problem string }{
+		{`"severity":"low",` + place, ""},
+		{`"severity":"high","evidence":"response",` + place, ""},
+		{`"severity":"critical","traffic_refs":[{"traffic_id":"t1"}],` + place, ""},
+		{`"severity":"high","evidence_hint_id":4,` + place, ""},
+		{`"severity":"high",` + place, "must have evidence or traffic_refs"},
+		{`"severity":"critical","evidence":"  ","traffic_refs":[],` + place, "must have evidence or traffic_refs"},
+		{`"severity":"low"`, "location"},
+		{`"severity":"low","location":{"weakness":"SQLi","target":"example.com"}`, "weakness"},
+		{`"severity":"low","location":{"weakness":"CWE-89","target":"https://example.com/a"}`, "target"},
+		{`"severity":"low","location":{"weakness":"CWE-89","target":"example.com","path":"/a"}`, "method"},
+		{`"severity":"low","location":{"weakness":"CWE-89","target":"example.com","method":"GET","path":"/a?id=1"}`, "path"},
+	} {
+		err := v.Verify("#ReportFindingInput", []byte(`{"vulnclass":"sqli","summary":"test",`+tc.fields+`}`), nil)
+		if tc.problem == "" && err != nil {
+			t.Errorf("%s: %v", tc.fields, err)
+		}
+		if tc.problem != "" && (err == nil || !strings.Contains(err.Error(), tc.problem)) {
+			t.Errorf("%s: want an error about %q, got %v", tc.fields, tc.problem, err)
 		}
 	}
 }

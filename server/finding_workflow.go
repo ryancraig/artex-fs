@@ -51,7 +51,7 @@ func applyFindingWorkflowSchemaPatch(key string, schema map[string]any) error {
 	current := objectProperty(contract, "properties")
 	props := objectProperty(schema, "properties")
 	if key == "report_finding" {
-		addMissingFields(props, current, "evidence_hint_id")
+		addMissingFields(props, current, "evidence_hint_id", "location")
 		return nil
 	}
 	addMissingFields(props, current, "traffic_refs")
@@ -136,6 +136,7 @@ func (s *Server) upgradeFindingWorkflowBindings() bool {
 func (s *Server) seedFindingWorkflowTools() {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	s.upgradeTrafficSearchDescription()
+	s.upgradeFindingLocation()
 	const flag = "finding_workflow_tools_v2_reporter"
 	value, _, err := s.m.pg.GetSetting(flag)
 	if err != nil {
@@ -155,6 +156,25 @@ func (s *Server) seedFindingWorkflowTools() {
 	if setErr := s.m.pg.SetSetting(flag, "true"); setErr != nil {
 		log.Printf("[evidence] set reporter migration flag: %v", setErr)
 	}
+}
+
+// upgradeFindingLocation adds the location field to the tool schemas of an older
+// database. Its flag is separate, so that agent bindings do not change again.
+func (s *Server) upgradeFindingLocation() {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
+	const flag = "finding_workflow_tools_v4_location"
+	value, _, err := s.m.pg.GetSetting(flag)
+	if err != nil {
+		log.Printf("[evidence] read finding location flag: %v", err)
+		return
+	}
+	if value == "true" || !s.upgradeFindingWorkflowSchemas() {
+		return
+	}
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[evidence] set finding location flag: %v", err)
+	}
+	assert.That(s.ctx != nil, "server context must not be nil")
 }
 
 func objectProperty(parent map[string]any, key string) map[string]any {

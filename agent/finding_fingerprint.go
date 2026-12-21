@@ -6,8 +6,8 @@ import (
 	"github.com/infrashift/lantern/internal/fingerprint"
 )
 
-// FindingFingerprint computes a SHA-256 fingerprint for a finding across
-// vulnerability class, assets, and affected endpoint.
+// FindingFingerprint computes a SHA-256 fingerprint for a finding from its
+// location, or from its text when it has no location.
 func FindingFingerprint(in db.RecordFindingInput) string {
 	fp := fingerprint.Compute(fingerprint.Input{
 		VulnClass: in.VulnClass,
@@ -15,6 +15,7 @@ func FindingFingerprint(in db.RecordFindingInput) string {
 		Summary:   in.Summary,
 		Evidence:  in.Evidence,
 		AssetIDs:  in.AssetIDs,
+		Location:  in.Location,
 	})
 	assert.That(fp == "" || len(fp) == 32, "finding fingerprint must be empty or 32 hex chars")
 	return fp

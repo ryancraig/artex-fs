@@ -31,5 +31,5 @@ Run targeted, low-noise Nuclei scans against in-scope HTTP/network services, wri
 4. **Verify every hit before calling `report_finding`**:
    - **Never report a raw Nuclei template match directly as a confirmed finding.**
    - Re-verify each promising hit manually (`curl`, `WebFetch`, browser, or `oast_token` / `oast_poll` for blind templates) to confirm exploitability and eliminate version-only false positives.
-   - Once manually reproduced, call `report_finding` with reproducible command/HTTP evidence and real `traffic_refs` (if captured).
+   - Once manually reproduced, call `report_finding` with reproducible command/HTTP evidence and real `traffic_refs` (if captured). Give the exact `location`: CWE identifier, target, method, path and parameter.
    - Record unconfirmed or informational hits concisely with `record_fact(confidence="inferred")` so the Planner can decide whether to dig deeper.

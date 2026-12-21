@@ -12,6 +12,7 @@ import (
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/fingerprint"
 )
 
 const factsPageSize = 20
@@ -458,16 +459,27 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 }
 
 type reportFindingArgs struct {
-	VulnClass      string            `json:"vulnclass"`
-	Name           string            `json:"name"`
-	Severity       string            `json:"severity"`
-	Summary        string            `json:"summary"`
-	Evidence       string            `json:"evidence"`
-	Force          bool              `json:"force"`
-	IntentID       json.RawMessage   `json:"intent_id"`
-	AssetIDs       []json.RawMessage `json:"asset_ids"`
-	TrafficRefs    []db.TrafficRef   `json:"traffic_refs"`
-	EvidenceHintID json.RawMessage   `json:"evidence_hint_id"`
+	VulnClass      string               `json:"vulnclass"`
+	Name           string               `json:"name"`
+	Severity       string               `json:"severity"`
+	Summary        string               `json:"summary"`
+	Evidence       string               `json:"evidence"`
+	Force          bool                 `json:"force"`
+	IntentID       json.RawMessage      `json:"intent_id"`
+	AssetIDs       []json.RawMessage    `json:"asset_ids"`
+	TrafficRefs    []db.TrafficRef      `json:"traffic_refs"`
+	EvidenceHintID json.RawMessage      `json:"evidence_hint_id"`
+	Location       fingerprint.Location `json:"location"`
+}
+
+// needsProof reports whether a serious finding has no evidence and no traffic.
+// The contract accepts a hint as proof, but the hint can have no traffic.
+func (a reportFindingArgs) needsProof(refs []db.TrafficRef) bool {
+	assert.That(a.Severity != "", "a finding must have a severity")
+	serious := a.Severity == db.SeverityCritical || a.Severity == db.SeverityHigh
+	out := serious && len(refs) == 0 && strings.TrimSpace(a.Evidence) == ""
+	assert.That(!out || serious, "only a serious finding must have proof")
+	return out
 }
 
 type addFindingRunner struct{ ts *ToolSet }
@@ -497,6 +509,9 @@ func (r addFindingRunner) Run(ctx context.Context, in json.RawMessage) (actool.R
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
+	if a.needsProof(refs) {
+		return actool.Errorf("a critical or high finding must have evidence or traffic_refs, and the hint gives no traffic"), nil
+	}
 	return r.ts.persistFinding(ctx, a, refs, bindingOn)
 }
 
@@ -507,7 +522,7 @@ func (t *ToolSet) persistFinding(ctx context.Context, a reportFindingArgs, refs 
 	input := db.RecordFindingInput{
 		TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID),
 		VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity,
-		Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
+		Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), Location: a.Location,
 	}
 	if !a.Force {
 		if dupRes, found := t.findDuplicateFinding(input); found {
@@ -538,7 +553,7 @@ func (t *ToolSet) findDuplicateFinding(input db.RecordFindingInput) (actool.Resu
 	for _, cand := range existing {
 		candFP := FindingFingerprint(db.RecordFindingInput{
 			VulnClass: cand.VulnClass, Name: cand.Name,
-			Summary: cand.Summary, Evidence: cand.Evidence, AssetIDs: cand.AssetIDs,
+			Summary: cand.Summary, Evidence: cand.Evidence, AssetIDs: cand.AssetIDs, Location: cand.Location,
 		})
 		if candFP != fp {
 			continue

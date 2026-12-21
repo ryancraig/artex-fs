@@ -32,3 +32,13 @@ Markdown and CSV exports cannot gate CI pipelines or feed security tools and pol
 ## Consequences
 
 - Lantern reports compose directly with Vizzini reports, GitHub security alerts, and automated release gates.
+
+## Update 2026-12-21
+
+- `report_finding` must give a `location`: the CWE identifier of the weakness, the target, and for HTTP the method, the path and the parameter.
+- The fingerprint uses this location. Before, a search in the text of the model found the endpoint, so new words could change the fingerprint. Then a suppression did not match, or the same finding occurred two times.
+- An object identifier in a path becomes `{id}`: `/orders/17` and `/orders/42` give the same fingerprint. The database ID of an asset is not in the fingerprint, so a suppression also matches in a later task.
+- A location with only a host name does not identify a finding. Then the fingerprint uses the text, as before.
+- A finding from an older version has no location and keeps its fingerprint.
+- **Known limit:** two models can select different CWE identifiers for the same weakness. Then the fingerprints are different.
+- A critical or high finding must have evidence, a traffic reference, or a hint with traffic. If not, the tool refuses it and gives the cause to the agent.

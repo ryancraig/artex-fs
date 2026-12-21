@@ -38,4 +38,5 @@ This skill guides authorized security checks against a local SSHadowForge stack 
 ## Reporting
 
 - Bind verified HTTP exchanges with `traffic_refs` on every `report_finding` call.
+- Give the `location` on every `report_finding` call. For a service that is not HTTP, use `host:port` as the target and the setting name as the parameter.
 - Export results as OASIS SARIF 2.1.0 (`format=sarif`) and run `lantern-gate` against the CUE policy gate.

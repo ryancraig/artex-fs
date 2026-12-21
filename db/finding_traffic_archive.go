@@ -115,6 +115,9 @@ func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, err
 		if row["remark"] == nil {
 			row["remark"] = ""
 		}
+		if row["location"] == nil {
+			row["location"] = map[string]any{}
+		}
 	}
 	return json.Marshal(rows)
 }

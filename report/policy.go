@@ -9,6 +9,7 @@ import (
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/fingerprint"
 	"github.com/infrashift/lantern/internal/httpidentity"
 	cueschema "github.com/infrashift/lantern/internal/schema"
 )
@@ -50,17 +51,18 @@ type ActorAttribution struct {
 
 // EnvelopeFinding mirrors CUE #ReportFinding.
 type EnvelopeFinding struct {
-	ID           int64    `json:"id"`
-	Fingerprint  string   `json:"fingerprint"`
-	VulnClass    string   `json:"vulnclass"`
-	Name         string   `json:"name"`
-	Severity     string   `json:"severity"`
-	Status       string   `json:"status"`
-	POELevel     int      `json:"poe_level"`
-	Summary      string   `json:"summary"`
-	Evidence     string   `json:"evidence,omitempty"`
-	TrafficCount int      `json:"traffic_count"`
-	Assets       []string `json:"assets,omitempty"`
+	ID           int64                `json:"id"`
+	Fingerprint  string               `json:"fingerprint"`
+	VulnClass    string               `json:"vulnclass"`
+	Name         string               `json:"name"`
+	Severity     string               `json:"severity"`
+	Status       string               `json:"status"`
+	POELevel     int                  `json:"poe_level"`
+	Summary      string               `json:"summary"`
+	Evidence     string               `json:"evidence,omitempty"`
+	TrafficCount int                  `json:"traffic_count"`
+	Assets       []string             `json:"assets,omitempty"`
+	Location     fingerprint.Location `json:"location,omitzero"`
 }
 
 // SuppressedEnvelopeFinding mirrors CUE #SuppressedFinding.
@@ -276,6 +278,7 @@ func buildEnvelopeFinding(f *db.Finding, index int) EnvelopeFinding {
 		Summary:      nz(strings.TrimSpace(f.Summary), findingTitle(f)),
 		Evidence:     strings.TrimSpace(f.Evidence),
 		TrafficCount: len(f.TrafficBindings),
+		Location:     f.Location,
 	}
 	if ef.ID <= 0 {
 		ef.ID = int64(index + 1)

@@ -327,6 +327,9 @@ func buildSARIFResult(f *db.Finding, ruleID string, ruleIdx int, now time.Time, 
 			"traffic_count": len(f.TrafficBindings),
 		},
 	}
+	if f.Location.Weakness != "" {
+		res.Properties["weakness"] = f.Location.Weakness
+	}
 	if f.ExportCaseID > 0 {
 		res.Properties["case_id"] = f.ExportCaseID
 	}
@@ -362,6 +365,9 @@ func buildSARIFLocations(f *db.Finding) []sarifLocation {
 	var logicalName string
 	if len(f.TrafficBindings) > 0 && strings.TrimSpace(f.TrafficBindings[0].Snapshot.URL) != "" {
 		targetURI = strings.TrimSpace(f.TrafficBindings[0].Snapshot.URL)
+	}
+	if targetURI == "" && f.Location.Target != "" {
+		targetURI = "//" + f.Location.Target + f.Location.Path // the scheme is not known
 	}
 	corpus := strings.Join([]string{f.Name, f.Summary, f.Evidence}, "\n")
 	if targetURI == "" {
@@ -531,6 +537,7 @@ func findingFingerprint(f *db.Finding) string {
 		Summary:   f.Summary,
 		Evidence:  f.Evidence,
 		AssetIDs:  f.AssetIDs,
+		Location:  f.Location,
 	})
 	assert.That(fp != "", "finding fingerprint must not be empty")
 	return fp

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/fingerprint"
 )
 
 // Finding is a row in the standalone findings table.
@@ -34,6 +35,7 @@ type Finding struct {
 	Evidence              string
 	Worker                string
 	AssetIDs              []int64
+	Location              fingerprint.Location
 	Status                string
 	Remark                string
 	Report                string
@@ -117,7 +119,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 		f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.remark, ''), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
-	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), f.location`
 
 func scanFindings(rows *sql.Rows) ([]*Finding, error) {
 	assert.That(rows != nil, "rows must not be nil")
@@ -126,7 +128,7 @@ func scanFindings(rows *sql.Rows) ([]*Finding, error) {
 		f := &Finding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Location); err != nil {
 			return nil, err
 		}
 		unmarshalAssetJSONField("finding.asset_ids", []byte(aidsJSON), &f.AssetIDs)
@@ -552,7 +554,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) (out []*Finding
 		var aidsJSON string
 		if scanErr := rows.Scan(&item.ID, &item.TaskID, &item.NodeID, &item.VulnClass, &item.Name, &item.Severity,
 			&item.Summary, &item.Evidence, &item.Worker, &aidsJSON, &item.Status, &item.Remark, &item.CreatedAt,
-			&item.TaskDescription, &item.EvidenceVersion, &item.ReportEvidenceVersion, &item.TrafficCount, &item.Report); scanErr != nil {
+			&item.TaskDescription, &item.EvidenceVersion, &item.ReportEvidenceVersion, &item.TrafficCount, &item.Location, &item.Report); scanErr != nil {
 			return nil, scanErr
 		}
 		unmarshalAssetJSONField("export_finding.asset_ids", []byte(aidsJSON), &item.AssetIDs)
@@ -773,7 +775,7 @@ func (d *DB) GetFinding(id int64) (*Finding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &reportConv)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Location, &f.Report, &reportConv)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -1,6 +1,8 @@
 // Closed CUE contracts for Lantern agent write tools.
 package contracts
 
+import "strings"
+
 #Severity:       "critical" | "high" | "medium" | "low"
 #Confidence:     "observed" | "inferred"
 #TrafficRole:    "baseline" | "proof" | "verification" | "supporting"
@@ -28,9 +30,9 @@ package contracts
 	severity: #Severity
 	// Finding summary
 	summary: string & !=""
-	// Evidence/PoC text
+	// Evidence/PoC text. Necessary for a critical or high finding without traffic_refs
 	evidence?: string
-	// Optional: set true to record a finding even when it shares the same deterministic fingerprint (class + target + endpoint/param) as an existing finding in this task
+	// Optional: set true to record a finding even when it shares the same deterministic fingerprint (weakness + target + endpoint/param) as an existing finding in this task
 	force?: bool | *false
 	// Intent id in the current task
 	intent_id?: #IDRef
@@ -40,6 +42,32 @@ package contracts
 	traffic_refs?: [...#TrafficRef]
 	// Optional: ID of the hint node in this task that corresponds to this finding; its structured traffic_refs are carried over automatically; it must not reference an inherited hint or another finding's hint
 	evidence_hint_id?: #IDRef
+	// Structured position of the weakness. It identifies the finding: use the same values for the same weakness, also in a later task
+	location!: #FindingLocation
+	if severity == "critical" || severity == "high" {
+		_proof: [
+			if evidence != _|_ if (evidence & string) != _|_ if evidence =~ "\\S" {true},
+			if traffic_refs != _|_ if (traffic_refs & [_, ...]) != _|_ {true},
+			if evidence_hint_id != _|_ {true},
+			error("a critical or high finding must have evidence or traffic_refs"),
+		][0]
+	}
+}
+
+#FindingLocation: {
+	// The most specific CWE identifier of the weakness, e.g. CWE-89
+	weakness!: =~"^CWE-[1-9][0-9]{0,4}$"
+	// Host name or IP address, with the port when it is not 80 or 443. No scheme and no path
+	target!: =~"^[^\\s/?#@]+$"
+	// HTTP method. Necessary when there is a path
+	method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE" | "CONNECT"
+	// URL path without the query, e.g. /api/orders/17
+	path?: =~"^/[^\\s?#]*$"
+	// Name of the affected parameter, header, cookie, JSON field or service setting. Not its value
+	parameter?: strings.MaxRunes(128) & =~"\\S"
+	if path != _|_ {
+		method!: _
+	}
 }
 
 #IntentItem: {

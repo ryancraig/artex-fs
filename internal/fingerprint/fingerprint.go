@@ -36,12 +36,18 @@ type Input struct {
 	Summary   string
 	Evidence  string
 	AssetIDs  []int64
+	Location  Location
 }
 
-// Compute returns a 32-hex SHA-256 fingerprint across vulnerability class,
-// target asset or host, and affected endpoint or service location.
-// It returns an empty string when any required axis is absent.
+// Compute returns a 32-hex SHA-256 fingerprint. It uses the structured location
+// when there is one, so that new words do not change the result. An older
+// finding has no location: then the vulnerability class, the target and the
+// endpoint in the text give the fingerprint. The result is empty when the
+// position of the finding is not clear.
 func Compute(in Input) string {
+	if key := in.Location.key(); key != "" {
+		return digest(key)
+	}
 	vulnClass := normalizeToken(in.VulnClass)
 	if vulnClass == "" {
 		return ""
@@ -55,11 +61,15 @@ func Compute(in Input) string {
 	if locKey == "" {
 		return ""
 	}
-	raw := vulnClass + "|" + assetKey + "|" + locKey
+	assert.That(vulnClass != "" && assetKey != "", "a fingerprint must have a class and a target")
+	return digest(vulnClass + "|" + assetKey + "|" + locKey)
+}
+
+func digest(raw string) string {
+	assert.That(raw != "", "fingerprint source must not be empty")
 	sum := sha256.Sum256([]byte(raw))
 	out := hex.EncodeToString(sum[:16])
 	assert.That(len(out) == 32, "fingerprint hex length must be 32")
-	assert.That(raw != "", "fingerprint source must not be empty")
 	return out
 }
 
@@ -73,12 +83,8 @@ func Fallback(in Input) string {
 	if title == "" {
 		title = normalizeToken(in.Summary)
 	}
-	raw := "fallback|" + vulnClass + "|" + title
-	sum := sha256.Sum256([]byte(raw))
-	out := hex.EncodeToString(sum[:16])
-	assert.That(len(out) == 32, "fallback fingerprint hex length must be 32")
-	assert.That(raw != "", "fallback source must not be empty")
-	return out
+	assert.That(!strings.Contains(vulnClass+title, "|"), "normalized text must not have a separator")
+	return digest("fallback|" + vulnClass + "|" + title)
 }
 
 func normalizeToken(s string) string {

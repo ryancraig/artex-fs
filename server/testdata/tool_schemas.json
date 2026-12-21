@@ -1794,7 +1794,7 @@
         "type": "array"
       },
       "evidence": {
-        "description": "Evidence/PoC text",
+        "description": "Evidence/PoC text. Necessary for a critical or high finding without traffic_refs",
         "type": "string"
       },
       "evidence_hint_id": {
@@ -1802,12 +1802,54 @@
         "type": "integer"
       },
       "force": {
-        "description": "Optional: set true to record a finding even when it shares the same deterministic fingerprint (class + target + endpoint/param) as an existing finding in this task",
+        "description": "Optional: set true to record a finding even when it shares the same deterministic fingerprint (weakness + target + endpoint/param) as an existing finding in this task",
         "type": "boolean"
       },
       "intent_id": {
         "description": "Intent id in the current task",
         "type": "integer"
+      },
+      "location": {
+        "description": "Structured position of the weakness. It identifies the finding: use the same values for the same weakness, also in a later task",
+        "properties": {
+          "method": {
+            "description": "HTTP method. Necessary when there is a path",
+            "enum": [
+              "GET",
+              "HEAD",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE",
+              "OPTIONS",
+              "TRACE",
+              "CONNECT"
+            ],
+            "type": "string"
+          },
+          "parameter": {
+            "description": "Name of the affected parameter, header, cookie, JSON field or service setting. Not its value",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "path": {
+            "description": "URL path without the query, e.g. /api/orders/17",
+            "type": "string"
+          },
+          "target": {
+            "description": "Host name or IP address, with the port when it is not 80 or 443. No scheme and no path",
+            "type": "string"
+          },
+          "weakness": {
+            "description": "The most specific CWE identifier of the weakness, e.g. CWE-89",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "weakness"
+        ],
+        "type": "object"
       },
       "name": {
         "description": "Finding name",
@@ -1865,7 +1907,8 @@
     "required": [
       "vulnclass",
       "severity",
-      "summary"
+      "summary",
+      "location"
     ],
     "type": "object"
   },

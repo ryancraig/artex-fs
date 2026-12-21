@@ -14,6 +14,7 @@ import (
 
 	"github.com/infrashift/lantern/alerts"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/fingerprint"
 )
 
 // Sentinel errors returned by finding evidence operations.
@@ -439,6 +440,7 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	Location                                             fingerprint.Location
 }
 
 // RecordedFinding holds the created finding ID, node ID, and bound traffic state.
@@ -468,9 +470,13 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if err != nil {
 		return nil, err
 	}
-	assert.That(len(raw) > 0, "marshaled JSON must not be empty")
-	if scanErr := tx.QueryRowContext(ctx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); scanErr != nil {
+	location, err := json.Marshal(in.Location)
+	if err != nil {
+		return nil, err
+	}
+	assert.That(len(raw) > 0 && len(location) > 0, "marshaled JSON must not be empty")
+	if scanErr := tx.QueryRowContext(ctx, `INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,location)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), string(location)).Scan(&out.FindingID); scanErr != nil {
 		return nil, scanErr
 	}
 	notified := RecordNotificationEventTx(ctx, tx, alerts.EventFindingCreated, out.FindingID, alerts.Snapshot{
@@ -529,6 +535,7 @@ func insertFindingNodeTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput)
 		"severity":  in.Severity,
 		"summary":   in.Summary,
 		"evidence":  map[string]any{"by": in.Worker, "poc": in.Evidence},
+		"location":  in.Location,
 	})
 	if err != nil {
 		return 0, err
@@ -583,6 +590,7 @@ type ExplorationFindingCandidate struct {
 	Summary   string
 	Evidence  string
 	AssetIDs  []int64
+	Location  fingerprint.Location
 }
 
 // ListFindingCandidates returns active findings in this exploration for duplicate checks.
@@ -595,7 +603,7 @@ func (s *ExplorationStore) ListFindingCandidates(limit int) (out []ExplorationFi
 	}
 	assert.That(limit > 0, "query limit must be positive")
 	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
-	rows, err := s.db.queryBG(`SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.summary,''), COALESCE(f.evidence,''), COALESCE(f.asset_ids,'[]'::jsonb)
+	rows, err := s.db.queryBG(`SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.summary,''), COALESCE(f.evidence,''), COALESCE(f.asset_ids,'[]'::jsonb), f.location
 FROM findings f
 JOIN exploration_nodes n ON n.id = f.node_id
 WHERE n.exploration_id = $1
@@ -613,7 +621,7 @@ LIMIT $2`, s.expID, limit)
 	for rows.Next() {
 		var c ExplorationFindingCandidate
 		var rawAssets []byte
-		if scanErr := rows.Scan(&c.FindingID, &c.NodeID, &c.VulnClass, &c.Name, &c.Summary, &c.Evidence, &rawAssets); scanErr != nil {
+		if scanErr := rows.Scan(&c.FindingID, &c.NodeID, &c.VulnClass, &c.Name, &c.Summary, &c.Evidence, &rawAssets, &c.Location); scanErr != nil {
 			return nil, scanErr
 		}
 		if len(rawAssets) > 0 {
