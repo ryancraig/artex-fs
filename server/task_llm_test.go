@@ -59,12 +59,31 @@ func accumulateStreamForTest(ctx context.Context, stream func(context.Context, l
 	return acc.Message(), acc.StopReason, acc.Usage, nil
 }
 
-// withZeroRetryBackoff sets the same-provider retry backoff to zero for the
-// duration of a (serial) test and returns a restore func for defer.
-func withZeroRetryBackoff() func() {
-	prev := sameProviderRetryBackoff
-	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
-	return func() { sameProviderRetryBackoff = prev }
+// taskLLMStreamHooks is a test double of taskLLMHooks with one func for each hook.
+// It gives each selection without a fixed retry interval a 1ns interval, so the
+// same-provider retries of a test do not sleep.
+type taskLLMStreamHooks struct {
+	current    func() (taskLLMSelection, error)
+	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
+	transition func(taskLLMSelection, db.TaskLLMTransition, error)
+}
+
+func (h taskLLMStreamHooks) selectProvider() (taskLLMSelection, error) {
+	sel, err := h.current()
+	if sel.retry.StreamInterval == 0 {
+		sel.retry.StreamInterval = time.Nanosecond
+	}
+	return sel, err
+}
+
+func (h taskLLMStreamHooks) markQuotaExhausted(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
+	return h.exhaust(selection, cause)
+}
+
+func (h taskLLMStreamHooks) reportTransition(selection taskLLMSelection, transition db.TaskLLMTransition, cause error) {
+	if h.transition != nil {
+		h.transition(selection, transition, cause)
+	}
 }
 
 // flakyThenOKProvider fails its first failCount stream attempts pre-commit
@@ -415,9 +434,7 @@ func TestTaskLLMStreamRetriesStalePreStreamFailureAgainstReplacementChain(t *tes
 }
 
 func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
-	// Not parallel: overrides the package-level backoff so the retryable cases
-	// don't sleep. Serial tests never overlap the parallel batch, so this is safe.
-	defer withZeroRetryBackoff()()
+	// The test hooks give a 1ns retry interval, so the retryable cases do not sleep.
 	tests := []string{
 		"openai: status 429: rate limit exceeded",
 		"openai: status 401: invalid api key",
@@ -535,7 +552,6 @@ func TestTaskLLMRuntimeErrorSkipsWorkerReplay(t *testing.T) {
 // retried on the SAME provider, without switching profiles, and succeeds once the
 // blip clears — instead of surfacing as a model_error.
 func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
-	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
 		failCount: 2, // fail twice, succeed on the 3rd attempt (initial + 2 retries)
 		failErr:   errors.New("anthropic: overloaded_error"),
@@ -569,7 +585,6 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 // Once retries are exhausted, the transient error is surfaced (becoming a
 // model_error upstream) after exactly sameProviderStreamRetries+1 attempts.
 func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
-	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
 		failCount: 99, // never recovers
 		failErr:   errors.New("dial tcp: connection reset by peer"),
@@ -594,7 +609,6 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 // A deterministic 4xx rejection is NOT retried on the same provider — replaying
 // the identical request everywhere fails the same way.
 func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
-	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
 		failCount: 99,
 		failErr:   errors.New("anthropic: status 400: messages.1: invalid request"),
