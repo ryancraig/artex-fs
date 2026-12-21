@@ -267,7 +267,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, f.status, f.msg)
 		return
 	}
-	if f := s.putProxySettings(&req); f != nil {
+	f = s.putProxySettings(r.Context(), &req)
+	if f != nil {
 		writeErr(w, f.status, f.msg)
 		return
 	}
@@ -502,7 +503,7 @@ func (s *Server) putAgentSettings(req *settingsReq) (bool, *settingsFailure) {
 
 // putProxySettings saves the global proxy, the reconnect, rotate and health
 // settings, and the egress probe settings.
-func (s *Server) putProxySettings(req *settingsReq) *settingsFailure {
+func (s *Server) putProxySettings(ctx context.Context, req *settingsReq) *settingsFailure {
 	if req.GlobalProxy != nil {
 		if f := s.putGlobalProxy(*req.GlobalProxy); f != nil {
 			return f
@@ -513,7 +514,7 @@ func (s *Server) putProxySettings(req *settingsReq) *settingsFailure {
 			return settingsFail(400, err)
 		}
 	}
-	if f := s.putProxyPoolSettings(req); f != nil {
+	if f := s.putProxyPoolSettings(ctx, req); f != nil {
 		return f
 	}
 	if req.EgressProbeURL != nil {
@@ -546,23 +547,24 @@ func (s *Server) putGlobalProxy(raw string) *settingsFailure {
 
 // putProxyPoolSettings saves the rotate and health settings of the proxy pool
 // when the body has one of them. A field that is not in the body keeps its value.
-func (s *Server) putProxyPoolSettings(req *settingsReq) *settingsFailure {
+func (s *Server) putProxyPoolSettings(ctx context.Context, req *settingsReq) *settingsFailure {
 	if req.ProxyRotateTimed == nil && req.ProxyRotateInterval == nil && req.ProxyRotateFailure == nil && req.ProxyRotateStrategy == nil &&
 		req.ProxyHealthThreshold == nil && req.ProxyHealthCooldown == nil && req.ProxyHealthInterval == nil {
 		return nil
 	}
-	timed, interval, onFailure, strategy := s.m.proxyRotateConfig()
+	rotate := s.m.proxyRotateConfig()
 	threshold, cooldown, healthInterval := s.m.proxyHealthConfig()
-	timed = derefOr(req.ProxyRotateTimed, timed)
-	interval = secondsOr(req.ProxyRotateInterval, interval)
-	onFailure = derefOr(req.ProxyRotateFailure, onFailure)
+	timed := derefOr(req.ProxyRotateTimed, rotate.timed)
+	interval := secondsOr(req.ProxyRotateInterval, rotate.interval)
+	onFailure := derefOr(req.ProxyRotateFailure, rotate.onFailure)
+	strategy := rotate.strategy
 	if req.ProxyRotateStrategy != nil {
 		strategy = strings.TrimSpace(*req.ProxyRotateStrategy)
 	}
 	threshold = derefOr(req.ProxyHealthThreshold, threshold)
 	cooldown = secondsOr(req.ProxyHealthCooldown, cooldown)
 	healthInterval = secondsOr(req.ProxyHealthInterval, healthInterval)
-	if err := s.m.SetProxyPoolSettings(timed, int(interval/time.Second), onFailure, strategy, threshold, int(cooldown/time.Second), int(healthInterval/time.Second)); err != nil {
+	if err := s.m.SetProxyPoolSettings(ctx, timed, int(interval/time.Second), onFailure, strategy, threshold, int(cooldown/time.Second), int(healthInterval/time.Second)); err != nil {
 		return settingsFail(400, err)
 	}
 	select {

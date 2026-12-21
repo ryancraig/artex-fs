@@ -143,7 +143,7 @@ func TestProxyPoolUncheckedMemberDoesNotPauseBeforeFailureThreshold(t *testing.T
 	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
 		return egressProbeResult{Error: "proxy down"}
 	}
-	s.proxyPoolTickLocked(true)
+	s.proxyPoolTickLocked(t.Context(), true)
 	if st := task.lifecycleSnapshot(); st.Paused || st.PauseReason == "paused_by_proxy" {
 		t.Fatalf("unchecked member paused the task: %+v", st)
 	}
@@ -164,12 +164,12 @@ func TestProxyPoolCoolingWindowSkipsProbeUntilExpiry(t *testing.T) {
 		calls++
 		return egressProbeResult{OK: true, ExitIP: "203.0.113.5"}
 	}
-	s.proxyPoolTickLocked(false)
+	s.proxyPoolTickLocked(t.Context(), false)
 	if calls != 0 {
 		t.Fatalf("cooling member was probed before cooldown expiry: calls=%d", calls)
 	}
 	m.proxyPool.entries[0].LastCheckedAt = time.Now().Add(-2 * time.Minute)
-	s.proxyPoolTickLocked(false)
+	s.proxyPoolTickLocked(t.Context(), false)
 	if calls != 1 || m.proxyPool.entries[0].Health != "healthy" {
 		t.Fatalf("expired cooling member did not recover: calls=%d entry=%+v", calls, m.proxyPool.entries[0])
 	}
@@ -177,7 +177,7 @@ func TestProxyPoolCoolingWindowSkipsProbeUntilExpiry(t *testing.T) {
 
 func TestProxyPoolTimedRotationUsesAvailableMembersAndRecoversTasks(t *testing.T) {
 	m := proxyTestManager(t)
-	if err := m.SetProxyPoolSettings(true, minProxyRotateInterval, true, "sequential", 3, 60, 30); err != nil {
+	if err := m.SetProxyPoolSettings(t.Context(), true, minProxyRotateInterval, true, "sequential", 3, 60, 30); err != nil {
 		t.Fatal(err)
 	}
 	m.globalProxy = "http://a"
@@ -187,7 +187,7 @@ func TestProxyPoolTimedRotationUsesAvailableMembersAndRecoversTasks(t *testing.T
 		{ProxyPoolEntry: ProxyPoolEntry{ID: "c", Enabled: true, Health: "unhealthy-cooling"}, RawURL: "http://c"},
 	}}
 	s := &Server{m: m, ctx: context.Background()}
-	s.proxyPoolTickLocked(false)
+	s.proxyPoolTickLocked(t.Context(), false)
 	if got := m.GlobalProxy(); got != "http://b" {
 		t.Fatalf("timed rotation selected %q", got)
 	}
@@ -198,7 +198,7 @@ func TestProxyPoolTimedRotationUsesAvailableMembersAndRecoversTasks(t *testing.T
 
 func TestProxyPoolFailureSwitchRecoversOnlyEligibleTasks(t *testing.T) {
 	m := proxyTestManager(t)
-	if err := m.SetProxyPoolSettings(false, minProxyRotateInterval, true, "sequential", 3, 60, 30); err != nil {
+	if err := m.SetProxyPoolSettings(t.Context(), false, minProxyRotateInterval, true, "sequential", 3, 60, 30); err != nil {
 		t.Fatal(err)
 	}
 	m.globalProxy = "http://a"
@@ -452,7 +452,7 @@ func TestProxyReconnectGuardsGateExhaustedAutomaticResume(t *testing.T) {
 
 func TestProxyPoolSettingsRejectTooShortInterval(t *testing.T) {
 	m := &Manager{}
-	if err := m.SetProxyPoolSettings(true, minProxyRotateInterval-1, true, "sequential", 3, 60, 30); err == nil {
+	if err := m.SetProxyPoolSettings(t.Context(), true, minProxyRotateInterval-1, true, "sequential", 3, 60, 30); err == nil {
 		t.Fatal("interval below lower bound was accepted")
 	}
 }
@@ -488,7 +488,7 @@ func TestProxyPoolProbeSkipsEnabledEmptyURL(t *testing.T) {
 		calls++
 		return egressProbeResult{OK: true}
 	}
-	s.proxyPoolTickLocked(true)
+	s.proxyPoolTickLocked(t.Context(), true)
 	if calls != 1 {
 		t.Fatalf("probe calls=%d, want only non-empty enabled member", calls)
 	}
@@ -523,7 +523,7 @@ func TestProxyPoolAllMembersUnhealthyKeepsProxyConfigured(t *testing.T) {
 	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
 		return egressProbeResult{Error: "proxy down"}
 	}
-	s.proxyPoolTickLocked(true)
+	s.proxyPoolTickLocked(t.Context(), true)
 	if got := m.GlobalProxy(); got != "http://a" {
 		t.Fatalf("all unhealthy members fell back to direct: %q", got)
 	}

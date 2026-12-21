@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
+	"log"
+	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +57,7 @@ type proxyPoolEntry struct {
 	RawURL string `json:"raw_url"`
 }
 
+// ProxySwitchLog is one change of the active proxy, with its time and reason.
 type ProxySwitchLog struct {
 	At     time.Time `json:"at"`
 	From   string    `json:"from"`
@@ -66,14 +70,15 @@ type proxyPoolPersist struct {
 	Active  string           `json:"active"`
 }
 
+// ProxyImportError is a line of a proxy batch import that the server skipped.
 type ProxyImportError struct {
 	Line  int    `json:"line"`
 	Input string `json:"input"`
 	Error string `json:"error"`
 }
 
-// ParseProxyBatch accepts one proxy URL per line. Optional name and remark may
-// follow as URL|name|remark. Duplicates are reported once and skipped.
+// ParseProxyBatch accepts one proxy URL per line. An optional name and remark
+// can follow as URL|name|remark. It reports each duplicate one time and skips it.
 func ParseProxyBatch(raw string) ([]ProxyPoolEntry, []ProxyImportError) {
 	var out []ProxyPoolEntry
 	var errs []ProxyImportError
@@ -144,7 +149,38 @@ type proxyPoolTickOutcome struct {
 
 func (m *Manager) initProxyPool() {
 	m.proxyPool = &proxyPoolState{}
-	persistedPool, poolSettingPresent, _ := m.pg.GetSetting(settingProxyPool)
+	poolSettingPresent := m.loadPersistedProxyPool()
+	if len(m.proxyPool.entries) == 0 && !poolSettingPresent && strings.TrimSpace(m.globalProxy) != "" {
+		m.proxyPool.entries = []proxyPoolEntry{{ProxyPoolEntry: ProxyPoolEntry{ID: "proxy-legacy", URL: maskSecrets(m.globalProxy), Enabled: true, Health: "healthy"}, RawURL: m.globalProxy}}
+		m.proxyPool.active = "proxy-legacy"
+		if err := m.persistProxyPoolLocked(); err != nil {
+			log.Printf("[proxy-pool] save the legacy proxy entry: %v", err)
+		}
+	}
+	switch {
+	case len(m.proxyPool.entries) == 0 && poolSettingPresent:
+		m.globalProxy = ""
+		m.proxyPool.active = ""
+		m.saveProxySetting(settingGlobalProxy, "")
+		m.saveProxySetting(settingProxyPoolActive, "")
+	case len(m.proxyPool.entries) > 0:
+		for i := range m.proxyPool.entries {
+			if strings.TrimSpace(m.proxyPool.entries[i].RawURL) != "" && m.proxyPool.entries[i].Health == "" {
+				m.proxyPool.entries[i].Health = "unknown"
+			}
+		}
+		m.applyInitialProxy(m.chooseInitialProxy())
+	}
+	m.proxyPoolConfigured.Store(len(m.proxyPool.entries) > 0)
+}
+
+// loadPersistedProxyPool loads the saved pool and active id. It returns true
+// when the pool setting is in the DB.
+func (m *Manager) loadPersistedProxyPool() bool {
+	persistedPool, poolSettingPresent, err := m.pg.GetSetting(settingProxyPool)
+	if err != nil {
+		log.Printf("[proxy-pool] read the saved proxy pool: %v", err)
+	}
 	if poolSettingPresent && strings.TrimSpace(persistedPool) != "" {
 		var p proxyPoolPersist
 		if json.Unmarshal([]byte(persistedPool), &p) == nil {
@@ -152,66 +188,64 @@ func (m *Manager) initProxyPool() {
 		}
 	}
 	if m.proxyPool.active == "" {
-		if v, ok, _ := m.pg.GetSetting(settingProxyPoolActive); ok {
+		v, ok, err := m.pg.GetSetting(settingProxyPoolActive)
+		if err != nil {
+			log.Printf("[proxy-pool] read the saved active proxy: %v", err)
+		}
+		if ok {
 			m.proxyPool.active = strings.TrimSpace(v)
 		}
 	}
-	if len(m.proxyPool.entries) == 0 && !poolSettingPresent && strings.TrimSpace(m.globalProxy) != "" {
-		m.proxyPool.entries = []proxyPoolEntry{{ProxyPoolEntry: ProxyPoolEntry{ID: "proxy-legacy", URL: maskSecrets(m.globalProxy), Enabled: true, Health: "healthy"}, RawURL: m.globalProxy}}
-		m.proxyPool.active = "proxy-legacy"
-		_ = m.persistProxyPoolLocked()
-	}
-	if len(m.proxyPool.entries) == 0 && poolSettingPresent {
-		m.globalProxy = ""
-		m.proxyPool.active = ""
-		_ = m.pg.SetSetting(settingGlobalProxy, "")
-		_ = m.pg.SetSetting(settingProxyPoolActive, "")
-	} else if len(m.proxyPool.entries) > 0 {
-		for i := range m.proxyPool.entries {
-			if strings.TrimSpace(m.proxyPool.entries[i].RawURL) != "" && m.proxyPool.entries[i].Health == "" {
-				m.proxyPool.entries[i].Health = "unknown"
-			}
-		}
-		chosen := ""
-		for _, e := range m.proxyPool.entries {
-			if e.ID == m.proxyPool.active && e.Enabled {
-				chosen = e.ID
-				break
-			}
-		}
-		if chosen == "" {
-			for _, e := range m.proxyPool.entries {
-				if e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" {
-					chosen = e.ID
-					break
-				}
-			}
-		}
-		if chosen == "" {
-			for _, e := range m.proxyPool.entries {
-				if e.Enabled && e.RawURL != "" {
-					chosen = e.ID
-					break
-				}
-			}
-		}
-		if chosen == "" {
-			m.globalProxy, m.proxyPool.active = "", ""
-			_ = m.pg.SetSetting(settingGlobalProxy, "")
-			_ = m.pg.SetSetting(settingProxyPoolActive, "")
-		} else {
-			m.proxyPool.active = chosen
-			for _, e := range m.proxyPool.entries {
-				if e.ID == chosen {
-					m.globalProxy = e.RawURL
-					break
-				}
-			}
-			_ = m.pg.SetSetting(settingProxyPoolActive, chosen)
-			_ = m.pg.SetSetting(settingGlobalProxy, m.globalProxy)
+	return poolSettingPresent
+}
+
+// chooseInitialProxy returns the id of the proxy to use at start. First it tries
+// the saved active entry, if enabled. Then the first enabled entry that is not
+// in cooldown, then the first enabled entry. It returns "" when no entry is usable.
+func (m *Manager) chooseInitialProxy() string {
+	for _, e := range m.proxyPool.entries {
+		if e.ID == m.proxyPool.active && e.Enabled {
+			return e.ID
 		}
 	}
-	m.proxyPoolConfigured.Store(len(m.proxyPool.entries) > 0)
+	for _, e := range m.proxyPool.entries {
+		if e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" {
+			return e.ID
+		}
+	}
+	for _, e := range m.proxyPool.entries {
+		if e.Enabled && e.RawURL != "" {
+			return e.ID
+		}
+	}
+	return ""
+}
+
+// applyInitialProxy sets the proxy chosen at start as the global proxy, and
+// saves it. With chosen == "", it clears the global proxy.
+func (m *Manager) applyInitialProxy(chosen string) {
+	if chosen == "" {
+		m.globalProxy, m.proxyPool.active = "", ""
+		m.saveProxySetting(settingGlobalProxy, "")
+		m.saveProxySetting(settingProxyPoolActive, "")
+		return
+	}
+	m.proxyPool.active = chosen
+	for _, e := range m.proxyPool.entries {
+		if e.ID == chosen {
+			m.globalProxy = e.RawURL
+			break
+		}
+	}
+	m.saveProxySetting(settingProxyPoolActive, chosen)
+	m.saveProxySetting(settingGlobalProxy, m.globalProxy)
+}
+
+// saveProxySetting saves one proxy setting and logs a failure.
+func (m *Manager) saveProxySetting(key, value string) {
+	if err := m.pg.SetSetting(key, value); err != nil {
+		log.Printf("[proxy-pool] save setting %s: %v", key, err)
+	}
 }
 
 func (m *Manager) persistProxyPoolLocked() error {
@@ -225,6 +259,8 @@ func (m *Manager) persistProxyPoolLocked() error {
 	return m.pg.SetSetting(settingProxyPool, string(b))
 }
 
+// ProxyPoolSnapshot returns the pool entries with masked URLs, the active id
+// and the switch log.
 func (m *Manager) ProxyPoolSnapshot() ([]ProxyPoolEntry, string, []ProxySwitchLog) {
 	if m.proxyPool == nil {
 		return []ProxyPoolEntry{}, "", []ProxySwitchLog{}
@@ -248,6 +284,7 @@ func (m *Manager) ProxyPoolSnapshot() ([]ProxyPoolEntry, string, []ProxySwitchLo
 	return entries, m.proxyPool.active, logs
 }
 
+// ActiveProxy returns the URL of the active proxy, or "" for a direct route.
 func (m *Manager) ActiveProxy() string { return m.GlobalProxy() }
 
 func (m *Manager) proxyPoolEntries() []proxyPoolEntry {
@@ -271,25 +308,32 @@ func (m *Manager) setProxyPoolEntries(entries []proxyPoolEntry, active string) e
 		return err
 	}
 	if active == "" {
-		for _, e := range entries {
-			if e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" {
-				return m.applyActiveProxyLocked(e.ID, "reconnect")
-			}
-		}
-		for _, e := range entries {
-			if e.Enabled && e.RawURL != "" {
-				return m.applyActiveProxyLockedWithHealth(e.ID, "reconnect", true)
-			}
-		}
-		if strings.TrimSpace(m.GlobalProxy()) != "" {
-			return m.applyActiveProxyLocked("", "reconnect")
-		}
-		return nil
+		return m.reconnectFirstUsableLocked(entries)
 	}
 	for _, e := range entries {
 		if e.ID == active && e.Enabled && e.Health == "healthy" {
 			return m.applyActiveProxyLocked(active, "manual")
 		}
+	}
+	return nil
+}
+
+// reconnectFirstUsableLocked routes to the first enabled entry that is not in
+// cooldown, else to the first enabled entry. With no enabled entry, it clears
+// the global proxy, if there is one.
+func (m *Manager) reconnectFirstUsableLocked(entries []proxyPoolEntry) error {
+	for _, e := range entries {
+		if e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" {
+			return m.applyActiveProxyLocked(e.ID, "reconnect")
+		}
+	}
+	for _, e := range entries {
+		if e.Enabled && e.RawURL != "" {
+			return m.applyActiveProxyLockedWithHealth(e.ID, "reconnect", true)
+		}
+	}
+	if strings.TrimSpace(m.GlobalProxy()) != "" {
+		return m.applyActiveProxyLocked("", "reconnect")
 	}
 	return nil
 }
@@ -325,8 +369,8 @@ func (m *Manager) applyActiveProxyLockedWithHealth(id, reason string, allowUnhea
 	m.mu.Unlock()
 	m.proxyPool.active = id
 	if m.pg != nil {
-		_ = m.pg.SetSetting(settingGlobalProxy, next)
-		_ = m.pg.SetSetting(settingProxyPoolActive, id)
+		m.saveProxySetting(settingGlobalProxy, next)
+		m.saveProxySetting(settingProxyPoolActive, id)
 	}
 	if from != next {
 		m.proxyPool.logs = append(m.proxyPool.logs, ProxySwitchLog{At: time.Now(), From: maskSecrets(from), To: maskSecrets(next), Reason: reason})
@@ -334,7 +378,7 @@ func (m *Manager) applyActiveProxyLockedWithHealth(id, reason string, allowUnhea
 			m.proxyPool.logs = m.proxyPool.logs[len(m.proxyPool.logs)-20:]
 		}
 	}
-	// Browser MCP reads the current capture/upstream route on each reconciliation.
+	// Browser MCP reads the current capture and upstream route each time it syncs.
 	if m.pg != nil {
 		m.syncBrowserMCPProxy()
 	}
@@ -342,12 +386,6 @@ func (m *Manager) applyActiveProxyLockedWithHealth(id, reason string, allowUnhea
 }
 
 func (m *Manager) selectHealthyLocked(exclude string) string {
-	strategy := "sequential"
-	if m.pg != nil {
-		if v, ok, _ := m.pg.GetSetting(settingProxyRotateStrategy); ok && v == "random" {
-			strategy = v
-		}
-	}
 	pool := make([]string, 0)
 	for _, e := range m.proxyPool.entries {
 		if e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" && e.ID != exclude {
@@ -364,9 +402,28 @@ func (m *Manager) selectHealthyLocked(exclude string) string {
 	if len(pool) == 0 {
 		return ""
 	}
-	if strategy == "random" {
-		return pool[rand.Intn(len(pool))]
+	if m.pg != nil && proxyRotateStrategySetting(m.pg) == "random" {
+		if id, ok := randomProxyID(pool); ok {
+			return id
+		}
 	}
+	return m.sequentialNextLocked(exclude, pool[0])
+}
+
+// randomProxyID returns a random id of pool. It returns false when the random
+// source fails.
+func randomProxyID(pool []string) (string, bool) {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(pool))))
+	if err != nil {
+		log.Printf("[proxy-pool] random proxy choice: %v", err)
+		return "", false
+	}
+	return pool[n.Int64()], true
+}
+
+// sequentialNextLocked returns the next usable entry after exclude in pool
+// order, or def when there is none.
+func (m *Manager) sequentialNextLocked(exclude, def string) string {
 	start := 0
 	for i, e := range m.proxyPool.entries {
 		if e.ID == exclude {
@@ -380,7 +437,7 @@ func (m *Manager) selectHealthyLocked(exclude string) string {
 			return e.ID
 		}
 	}
-	return pool[0]
+	return def
 }
 
 func (m *Manager) rotateProxy(reason string) bool {
@@ -425,7 +482,9 @@ func (m *Manager) markProxyProbeLocked(id string, res egressProbeResult) {
 				e.Health = "unhealthy-cooling"
 			}
 		}
-		_ = m.persistProxyPoolLocked()
+		if err := m.persistProxyPoolLocked(); err != nil {
+			log.Printf("[proxy-pool] save probe result of %s: %v", id, err)
+		}
 		return
 	}
 }
@@ -436,7 +495,11 @@ func proxyIntSetting(pg interface {
 	if pg == nil {
 		return def
 	}
-	if v, ok, _ := pg.GetSetting(key); ok {
+	v, ok, err := pg.GetSetting(key)
+	if err != nil {
+		log.Printf("[proxy-pool] read setting %s: %v", key, err)
+	}
+	if ok {
 		var n int
 		if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &n); err == nil && n > 0 {
 			return n
@@ -452,7 +515,9 @@ func (m *Manager) proxyHealthConfig() (threshold int, cooldown, interval time.Du
 	return proxyIntSetting(m.pg, settingProxyHealthThreshold, defaultProxyHealthThreshold), time.Duration(proxyIntSetting(m.pg, settingProxyHealthCooldown, defaultProxyHealthCooldown)) * time.Second, time.Duration(proxyIntSetting(m.pg, settingProxyHealthInterval, defaultProxyHealthInterval)) * time.Second
 }
 
-func (m *Manager) SetProxyPoolSettings(timed bool, interval int, onFailure bool, strategy string, threshold, cooldown, healthInterval int) error {
+// SetProxyPoolSettings checks and saves the rotate and health settings of the
+// proxy pool in one transaction.
+func (m *Manager) SetProxyPoolSettings(ctx context.Context, timed bool, interval int, onFailure bool, strategy string, threshold, cooldown, healthInterval int) error {
 	if interval < minProxyRotateInterval {
 		return fmt.Errorf("the scheduled rotation interval must be at least %d seconds", minProxyRotateInterval)
 	}
@@ -462,84 +527,125 @@ func (m *Manager) SetProxyPoolSettings(timed bool, interval int, onFailure bool,
 	if threshold < 1 || cooldown < 1 || healthInterval < 1 {
 		return errors.New("health check parameters must be greater than 0")
 	}
-	return m.pg.SetSettingsAtomic(context.Background(), map[string]string{settingProxyRotateTimed: fmt.Sprint(timed), settingProxyRotateInterval: fmt.Sprint(interval), settingProxyRotateFailure: fmt.Sprint(onFailure), settingProxyRotateStrategy: strategy, settingProxyHealthThreshold: fmt.Sprint(threshold), settingProxyHealthCooldown: fmt.Sprint(cooldown), settingProxyHealthInterval: fmt.Sprint(healthInterval)})
+	return m.pg.SetSettingsAtomic(ctx, map[string]string{settingProxyRotateTimed: fmt.Sprint(timed), settingProxyRotateInterval: fmt.Sprint(interval), settingProxyRotateFailure: fmt.Sprint(onFailure), settingProxyRotateStrategy: strategy, settingProxyHealthThreshold: fmt.Sprint(threshold), settingProxyHealthCooldown: fmt.Sprint(cooldown), settingProxyHealthInterval: fmt.Sprint(healthInterval)})
 }
 
-func (m *Manager) proxyRotateConfig() (bool, time.Duration, bool, string) {
+// proxyRotateSettings holds the rotate settings of the proxy pool.
+type proxyRotateSettings struct {
+	timed     bool
+	interval  time.Duration
+	onFailure bool
+	strategy  string
+}
+
+func (m *Manager) proxyRotateConfig() proxyRotateSettings {
 	if m.pg == nil {
-		return false, defaultProxyRotateInterval * time.Second, false, "sequential"
+		return proxyRotateSettings{interval: defaultProxyRotateInterval * time.Second, strategy: "sequential"}
 	}
-	return m.pg.GetBool(settingProxyRotateTimed, false), time.Duration(proxyIntSetting(m.pg, settingProxyRotateInterval, defaultProxyRotateInterval)) * time.Second, m.pg.GetBool(settingProxyRotateFailure, false), func() string {
-		v, ok, _ := m.pg.GetSetting(settingProxyRotateStrategy)
-		if ok && v == "random" {
-			return v
-		}
-		return "sequential"
-	}()
+	return proxyRotateSettings{
+		timed:     m.pg.GetBool(settingProxyRotateTimed, false),
+		interval:  time.Duration(proxyIntSetting(m.pg, settingProxyRotateInterval, defaultProxyRotateInterval)) * time.Second,
+		onFailure: m.pg.GetBool(settingProxyRotateFailure, false),
+		strategy:  proxyRotateStrategySetting(m.pg),
+	}
 }
 
+// runProxyPoolSupervisor runs a pool tick at each health or rotate interval,
+// and when proxyPoolWake fires, until ctx stops.
 func (s *Server) runProxyPoolSupervisor(ctx context.Context) {
-	for {
-		_, rotateInterval, _, _ := s.m.proxyRotateConfig()
-		_, _, healthInterval := s.m.proxyHealthConfig()
-		if rotateInterval <= 0 {
-			rotateInterval = defaultProxyRotateInterval * time.Second
-		}
-		if healthInterval <= 0 {
-			healthInterval = defaultProxyHealthInterval * time.Second
-		}
-		d := healthInterval
-		if timed, _, _, _ := s.m.proxyRotateConfig(); timed && rotateInterval < d {
-			d = rotateInterval
-		}
-		if d <= 0 {
-			d = time.Second
-		}
-		t := time.NewTimer(d)
-		select {
-		case <-ctx.Done():
-			if !t.Stop() {
-				select {
-				case <-t.C:
-				default:
-				}
-			}
+	for ctx.Err() == nil {
+		if !s.waitProxyPoolTick(ctx, s.proxyPoolTickDelay()) {
 			return
-		case <-t.C:
-			s.proxyPoolTick()
-		case <-s.proxyPoolWake:
-			if !t.Stop() {
-				select {
-				case <-t.C:
-				default:
-				}
-			}
-			s.proxyPoolTick()
 		}
+		s.proxyPoolTickCtx(ctx)
 	}
 }
 
+// proxyPoolTickDelay returns the time to the next pool tick: the health
+// interval, or the rotate interval when timed rotate is on and it is shorter.
+func (s *Server) proxyPoolTickDelay() time.Duration {
+	rotate := s.m.proxyRotateConfig()
+	_, _, healthInterval := s.m.proxyHealthConfig()
+	rotateInterval := rotate.interval
+	if rotateInterval <= 0 {
+		rotateInterval = defaultProxyRotateInterval * time.Second
+	}
+	if healthInterval <= 0 {
+		healthInterval = defaultProxyHealthInterval * time.Second
+	}
+	d := healthInterval
+	if rotate.timed && rotateInterval < d {
+		d = rotateInterval
+	}
+	if d <= 0 {
+		d = time.Second
+	}
+	return d
+}
+
+// waitProxyPoolTick waits for d or for proxyPoolWake. It returns false when ctx
+// stops first.
+func (s *Server) waitProxyPoolTick(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+	case <-s.proxyPoolWake:
+	}
+	return true
+}
+
+// proxyPoolTick runs one pool tick with the server context.
 func (s *Server) proxyPoolTick() proxyPoolTickOutcome {
+	return s.proxyPoolTickCtx(serverContext(s))
+}
+
+// proxyPoolTickCtx runs one pool tick. The probes stop when ctx stops.
+func (s *Server) proxyPoolTickCtx(ctx context.Context) proxyPoolTickOutcome {
 	if s == nil {
 		return proxyPoolTickOutcome{}
 	}
 	s.proxyPoolTickMu.Lock()
 	defer s.proxyPoolTickMu.Unlock()
-	return s.proxyPoolTickLocked(false)
+	return s.proxyPoolTickLocked(ctx, false)
 }
 
-func (s *Server) proxyPoolTickLocked(forceHealth bool) proxyPoolTickOutcome {
+func (s *Server) proxyPoolTickLocked(ctx context.Context, forceHealth bool) proxyPoolTickOutcome {
 	var outcome proxyPoolTickOutcome
 	if s.m == nil || s.m.proxyPool == nil {
 		return outcome
 	}
 	now := time.Now()
 	threshold, cooldown, healthInterval := s.m.proxyHealthConfig()
+	if s.proxyHealthDue(now, healthInterval, cooldown) || forceHealth {
+		outcome.confirmed = s.probeProxyPool(ctx, now, threshold, cooldown, forceHealth)
+		if s.reconcileProxyPoolAfterProbe(outcome.confirmed) {
+			outcome.switched = true
+		}
+	}
+	// The health check runs before the timed rotate. This is important when an
+	// import starts a new probe round: the server does not pause or reroute tasks
+	// until it checked the new members. A successful recovery switch already
+	// chose the best available member for this round, so do not rotate away
+	// from it at once.
+	if !outcome.switched && s.proxyTimedRotate(now) {
+		outcome.switched = true
+		s.proxyReconnectSuccess()
+	}
+	return outcome
+}
+
+// proxyHealthDue tells if a health round is due at now, and then marks the
+// round as started.
+func (s *Server) proxyHealthDue(now time.Time, healthInterval, cooldown time.Duration) bool {
 	s.m.proxyPool.mu.Lock()
+	defer s.m.proxyPool.mu.Unlock()
 	healthDue := s.m.proxyPool.lastHealth.IsZero() || now.Sub(s.m.proxyPool.lastHealth) >= healthInterval
 	if !healthDue {
-		// A cooling member becomes probe-eligible at its own cooldown deadline;
-		// do not make it wait for the next full health-check interval.
+		// A member in cooldown can get a probe at the end of its own cooldown. Do
+		// not make it wait for the next full health-check interval.
 		for _, e := range s.m.proxyPool.entries {
 			if e.Enabled && strings.TrimSpace(e.RawURL) != "" && e.Health == "unhealthy-cooling" && (e.LastCheckedAt.IsZero() || now.Sub(e.LastCheckedAt) >= cooldown) {
 				healthDue = true
@@ -550,75 +656,90 @@ func (s *Server) proxyPoolTickLocked(forceHealth bool) proxyPoolTickOutcome {
 	if healthDue {
 		s.m.proxyPool.lastHealth = now
 	}
-	s.m.proxyPool.mu.Unlock()
-	if healthDue || forceHealth {
-		entries := s.m.proxyPoolEntries()
-		sem := s.proxyPoolProbeSem
-		if sem == nil {
-			sem = make(chan struct{}, proxyPoolMaxProbeConcurrency)
-		}
-		activeAtProbe := s.m.proxyPoolActiveID()
-		probeResults := make(map[string]bool, len(entries))
-		var probeMu sync.Mutex
-		var wg sync.WaitGroup
-		for _, e := range entries {
-			if !e.Enabled || strings.TrimSpace(e.RawURL) == "" {
-				continue
-			}
-			if !forceHealth && e.Health == "unhealthy-cooling" && e.ConsecutiveFailures >= threshold && !e.LastCheckedAt.IsZero() && now.Sub(e.LastCheckedAt) < cooldown {
-				continue
-			}
-			e := e
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-				case <-serverContext(s).Done():
-					return
-				}
-				defer func() { <-sem }()
-				res := s.runProxyProbe(serverContext(s), e.RawURL, "", s.m.egressProbes(), proxyPoolProbeTimeout)
-				s.m.markProxyProbe(e.ID, res)
-				probeMu.Lock()
-				probeResults[e.ID] = res.OK
-				probeMu.Unlock()
-			}()
-		}
-		wg.Wait()
-		probeMu.Lock()
-		confirmed := probeResults[activeAtProbe]
-		probeMu.Unlock()
-		if confirmed {
-			outcome.confirmed = true
-		}
-		if s.reconcileProxyPoolAfterProbe(confirmed) {
-			outcome.switched = true
-		}
-	}
+	return healthDue
+}
 
-	// Health reconciliation runs before timed rotation. This matters when an
-	// import starts a fresh probe round: tasks are not paused or rerouted until
-	// the new members have been checked. A successful recovery switch already
-	// selected the best available member for this round, so avoid immediately
-	// rotating away from it.
-	timed, rotateInterval, _, _ := s.m.proxyRotateConfig()
-	if timed && !outcome.switched {
-		s.m.proxyPool.mu.Lock()
-		due := s.m.proxyPool.lastTimed.IsZero() || now.Sub(s.m.proxyPool.lastTimed) >= rotateInterval
-		if due {
-			s.m.proxyPool.lastTimed = now
-		}
-		s.m.proxyPool.mu.Unlock()
-		if due {
-			before := s.m.proxyPoolActiveID()
-			if s.m.rotateProxy("timed") && before != s.m.proxyPoolActiveID() {
-				outcome.switched = true
-				s.proxyReconnectSuccess()
-			}
-		}
+// proxyProbeResults holds the probe results of one round, by entry id.
+type proxyProbeResults struct {
+	mu sync.Mutex
+	ok map[string]bool
+}
+
+// probeProxyPool probes the enabled entries, at most proxyPoolMaxProbeConcurrency
+// at a time. It returns true when the probe confirmed the active entry.
+func (s *Server) probeProxyPool(ctx context.Context, now time.Time, threshold int, cooldown time.Duration, forceHealth bool) bool {
+	entries := s.m.proxyPoolEntries()
+	sem := s.proxyPoolProbeSem
+	if sem == nil {
+		sem = make(chan struct{}, proxyPoolMaxProbeConcurrency)
 	}
-	return outcome
+	activeAtProbe := s.m.proxyPoolActiveID()
+	results := &proxyProbeResults{ok: make(map[string]bool, len(entries))}
+	var wg sync.WaitGroup
+	for _, e := range entries {
+		if !e.Enabled || strings.TrimSpace(e.RawURL) == "" {
+			continue
+		}
+		if !forceHealth && e.Health == "unhealthy-cooling" && e.ConsecutiveFailures >= threshold && !e.LastCheckedAt.IsZero() && now.Sub(e.LastCheckedAt) < cooldown {
+			continue
+		}
+		wg.Add(1)
+		go s.probeProxyEntry(ctx, &wg, sem, e, results)
+	}
+	wg.Wait()
+	results.mu.Lock()
+	defer results.mu.Unlock()
+	return results.ok[activeAtProbe]
+}
+
+// probeProxyEntry probes one entry when a slot of sem is free, and saves the
+// result.
+func (s *Server) probeProxyEntry(ctx context.Context, wg *sync.WaitGroup, sem chan struct{}, e proxyPoolEntry, results *proxyProbeResults) {
+	defer wg.Done()
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-sem }()
+	res := s.runProxyProbe(ctx, e.RawURL, "", s.m.egressProbes(), proxyPoolProbeTimeout)
+	s.m.markProxyProbe(e.ID, res)
+	results.mu.Lock()
+	results.ok[e.ID] = res.OK
+	results.mu.Unlock()
+}
+
+// proxyTimedRotate rotates the proxy when timed rotate is on and due. It
+// returns true when the active proxy changed.
+func (s *Server) proxyTimedRotate(now time.Time) bool {
+	rotate := s.m.proxyRotateConfig()
+	if !rotate.timed {
+		return false
+	}
+	s.m.proxyPool.mu.Lock()
+	due := s.m.proxyPool.lastTimed.IsZero() || now.Sub(s.m.proxyPool.lastTimed) >= rotate.interval
+	if due {
+		s.m.proxyPool.lastTimed = now
+	}
+	s.m.proxyPool.mu.Unlock()
+	if !due {
+		return false
+	}
+	before := s.m.proxyPoolActiveID()
+	return s.m.rotateProxy("timed") && before != s.m.proxyPoolActiveID()
+}
+
+// detachedContext returns a context with the values of ctx that does not stop
+// when ctx stops, but stops at server shutdown. A probe round of a request uses
+// it: a client that goes away must not mark members as failed. The caller must
+// call the returned cancel.
+func (s *Server) detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(serverContext(s), cancel)
+	return out, func() {
+		stop()
+		cancel()
+	}
 }
 
 func serverContext(s *Server) context.Context {
@@ -631,18 +752,10 @@ func serverContext(s *Server) context.Context {
 func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
 	entries := s.m.proxyPoolEntries()
 	activeID := s.m.proxyPoolActiveID()
-	activeAvailable := false
-	for _, e := range entries {
-		if e.ID == activeID && e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" {
-			activeAvailable = true
-			break
+	if proxyEntryAvailable(entries, activeID) {
+		if activeConfirmed {
+			s.proxyReconnectSuccess()
 		}
-	}
-	if activeAvailable && activeConfirmed {
-		s.proxyReconnectSuccess()
-		return false
-	}
-	if activeAvailable {
 		return false
 	}
 	s.m.proxyPool.mu.Lock()
@@ -656,23 +769,38 @@ func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
 		s.proxyReconnectSuccess()
 		return true
 	}
-	allCooling := false
-	enabled := 0
-	for _, e := range entries {
-		if e.Enabled && e.RawURL != "" {
-			enabled++
-			if e.Health == "unhealthy-cooling" {
-				allCooling = true
-			} else {
-				allCooling = false
-				break
-			}
-		}
-	}
+	enabled, allCooling := proxyCoolingState(entries)
 	if id == "" && enabled > 0 && allCooling && (activeID != "" || strings.TrimSpace(s.m.GlobalProxy()) != "") {
 		s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
 	}
 	return false
+}
+
+// proxyEntryAvailable tells if the entry id is on, has a URL and is not in
+// cooldown.
+func proxyEntryAvailable(entries []proxyPoolEntry, id string) bool {
+	for _, e := range entries {
+		if e.ID == id && e.Enabled && e.RawURL != "" && e.Health != "unhealthy-cooling" {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyCoolingState counts the enabled entries with a URL, up to the first one
+// that is not in cooldown. It also returns true when all of them are in cooldown.
+func proxyCoolingState(entries []proxyPoolEntry) (enabled int, allCooling bool) {
+	for _, e := range entries {
+		if !e.Enabled || e.RawURL == "" {
+			continue
+		}
+		enabled++
+		if e.Health != "unhealthy-cooling" {
+			return enabled, false
+		}
+		allCooling = true
+	}
+	return enabled, allCooling
 }
 
 func (m *Manager) activateProxyID(id, reason string) error {
@@ -699,7 +827,7 @@ func (s *Server) handleProxyPoolFailure(cause error) bool {
 	if res.OK {
 		return false
 	}
-	_, _, onFailure, _ := s.m.proxyRotateConfig()
+	onFailure := s.m.proxyRotateConfig().onFailure
 	s.proxyPoolTickMu.Lock()
 	s.m.proxyPool.mu.Lock()
 	active := s.m.proxyPool.active
@@ -744,30 +872,58 @@ func (s *Server) pauseAllProxyTasks(cause error) {
 	}
 }
 
-func (s *Server) getProxyPool(w http.ResponseWriter, r *http.Request) {
+func (s *Server) getProxyPool(w http.ResponseWriter, _ *http.Request) {
 	entries, active, logs := s.m.ProxyPoolSnapshot()
-	timed, interval, onFailure, strategy := s.m.proxyRotateConfig()
+	rotate := s.m.proxyRotateConfig()
 	threshold, cooldown, healthInterval := s.m.proxyHealthConfig()
-	writeJSON(w, 200, map[string]any{"entries": entries, "active_id": active, "active_proxy": maskSecrets(s.m.GlobalProxy()), "switch_log": logs, "timed_enabled": timed, "interval_seconds": int(interval / time.Second), "on_failure": onFailure, "strategy": strategy, "health_fail_threshold": threshold, "health_cooldown_seconds": int(cooldown / time.Second), "health_check_interval_seconds": int(healthInterval / time.Second)})
+	writeJSON(w, 200, map[string]any{"entries": entries, "active_id": active, "active_proxy": maskSecrets(s.m.GlobalProxy()), "switch_log": logs, "timed_enabled": rotate.timed, "interval_seconds": int(rotate.interval / time.Second), "on_failure": rotate.onFailure, "strategy": rotate.strategy, "health_fail_threshold": threshold, "health_cooldown_seconds": int(cooldown / time.Second), "health_check_interval_seconds": int(healthInterval / time.Second)})
+}
+
+// importProxyPoolReq is the body of a proxy batch import. A nil setting keeps
+// its value.
+type importProxyPoolReq struct {
+	Text           string  `json:"text"`
+	TimedEnabled   *bool   `json:"timed_enabled"`
+	Interval       *int    `json:"interval_seconds"`
+	OnFailure      *bool   `json:"on_failure"`
+	Strategy       *string `json:"strategy"`
+	Threshold      *int    `json:"health_fail_threshold"`
+	Cooldown       *int    `json:"health_cooldown_seconds"`
+	HealthInterval *int    `json:"health_check_interval_seconds"`
 }
 
 func (s *Server) importProxyPool(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Text           string  `json:"text"`
-		TimedEnabled   *bool   `json:"timed_enabled"`
-		Interval       *int    `json:"interval_seconds"`
-		OnFailure      *bool   `json:"on_failure"`
-		Strategy       *string `json:"strategy"`
-		Threshold      *int    `json:"health_fail_threshold"`
-		Cooldown       *int    `json:"health_cooldown_seconds"`
-		HealthInterval *int    `json:"health_check_interval_seconds"`
-	}
+	var req importProxyPoolReq
 	if err := decodeBody(w, r, maxFileBodyBytes, "#ImportProxyPoolRequest", &req); err != nil {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	parsed, errs := ParseProxyBatch(req.Text)
-	entries := s.m.proxyPoolEntries()
+	entries, errs := mergeImportedProxies(s.m.proxyPoolEntries(), parsed, errs)
+	active := s.m.proxyPoolActiveID()
+	if active != "" && !proxyEntryExists(entries, active) {
+		active = ""
+	}
+	if err := s.m.setProxyPoolEntries(entries, active); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.applyImportedProxySettings(r.Context(), &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// Probe the imported and unchecked entries before a pause decision for the
+	// full pool. The task state does not change until this round is complete.
+	ctx, cancel := s.detachedContext(r.Context())
+	defer cancel()
+	s.proxyPoolTickCtx(ctx)
+	entriesOut, activeOut, logs := s.m.ProxyPoolSnapshot()
+	writeJSON(w, 200, map[string]any{"entries": entriesOut, "active_id": activeOut, "switch_log": logs, "errors": errs})
+}
+
+// mergeImportedProxies adds the parsed entries to entries and skips each
+// duplicate with an import error.
+func mergeImportedProxies(entries []proxyPoolEntry, parsed []ProxyPoolEntry, errs []ProxyImportError) ([]proxyPoolEntry, []ProxyImportError) {
 	seen := map[string]bool{}
 	for _, e := range entries {
 		seen[proxyURLKeyRaw(e.RawURL)] = true
@@ -775,68 +931,60 @@ func (s *Server) importProxyPool(w http.ResponseWriter, r *http.Request) {
 	for _, p := range parsed {
 		key := proxyURLKeyRaw(p.URL)
 		if seen[key] {
-			line := 0
-			if i := strings.LastIndex(p.ID, "-"); i >= 0 {
-				_, _ = fmt.Sscanf(p.ID[i+1:], "%d", &line)
-			}
-			errs = append(errs, ProxyImportError{Line: line, Input: maskSecrets(p.URL), Error: "duplicate proxy, skipped"})
+			errs = append(errs, ProxyImportError{Line: proxyImportLine(p.ID), Input: maskSecrets(p.URL), Error: "duplicate proxy, skipped"})
 			continue
 		}
-		u, _ := traffic.ValidateProxyURL(p.URL)
+		u, err := traffic.ValidateProxyURL(p.URL)
+		if err != nil {
+			errs = append(errs, ProxyImportError{Line: proxyImportLine(p.ID), Input: maskSecrets(p.URL), Error: maskSecrets(err.Error())})
+			continue
+		}
 		entries = append(entries, proxyPoolEntry{ProxyPoolEntry: p, RawURL: u.String()})
 		seen[proxyURLKey(u)] = true
 	}
-	active := s.m.proxyPoolActiveID()
-	if active != "" {
-		foundActive := false
-		for _, e := range entries {
-			if e.ID == active {
-				foundActive = true
-				break
-			}
-		}
-		if !foundActive {
-			active = ""
+	return entries, errs
+}
+
+// proxyImportLine returns the import line number at the end of a parsed entry
+// id, or 0 when the id has none.
+func proxyImportLine(id string) int {
+	i := strings.LastIndex(id, "-")
+	if i < 0 {
+		return 0
+	}
+	line, err := strconv.Atoi(id[i+1:])
+	if err != nil {
+		return 0
+	}
+	return line
+}
+
+// proxyEntryExists tells if entries has the id.
+func proxyEntryExists(entries []proxyPoolEntry, id string) bool {
+	for _, e := range entries {
+		if e.ID == id {
+			return true
 		}
 	}
-	if err := s.m.setProxyPoolEntries(entries, active); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+	return false
+}
+
+// applyImportedProxySettings saves the rotate and health settings of an import
+// when the body has one of them. A field that is not in the body keeps its value.
+func (s *Server) applyImportedProxySettings(ctx context.Context, req *importProxyPoolReq) error {
+	if req.Interval == nil && req.TimedEnabled == nil && req.OnFailure == nil && req.Strategy == nil && req.Threshold == nil && req.Cooldown == nil && req.HealthInterval == nil {
+		return nil
 	}
-	if req.Interval != nil || req.TimedEnabled != nil || req.OnFailure != nil || req.Strategy != nil || req.Threshold != nil || req.Cooldown != nil || req.HealthInterval != nil {
-		timed, interval, onFailure, strategy := s.m.proxyRotateConfig()
-		threshold, cooldown, healthInterval := s.m.proxyHealthConfig()
-		if req.TimedEnabled != nil {
-			timed = *req.TimedEnabled
-		}
-		if req.Interval != nil {
-			interval = time.Duration(*req.Interval) * time.Second
-		}
-		if req.OnFailure != nil {
-			onFailure = *req.OnFailure
-		}
-		if req.Strategy != nil {
-			strategy = *req.Strategy
-		}
-		if req.Threshold != nil {
-			threshold = *req.Threshold
-		}
-		if req.Cooldown != nil {
-			cooldown = time.Duration(*req.Cooldown) * time.Second
-		}
-		if req.HealthInterval != nil {
-			healthInterval = time.Duration(*req.HealthInterval) * time.Second
-		}
-		if err := s.m.SetProxyPoolSettings(timed, int(interval/time.Second), onFailure, strategy, threshold, int(cooldown/time.Second), int(healthInterval/time.Second)); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-	}
-	// Probe imported/unchecked entries before any pool-wide pause decision. The
-	// task state is untouched until this round has completed.
-	s.proxyPoolTick()
-	entriesOut, activeOut, logs := s.m.ProxyPoolSnapshot()
-	writeJSON(w, 200, map[string]any{"entries": entriesOut, "active_id": activeOut, "switch_log": logs, "errors": errs})
+	rotate := s.m.proxyRotateConfig()
+	threshold, cooldown, healthInterval := s.m.proxyHealthConfig()
+	timed := derefOr(req.TimedEnabled, rotate.timed)
+	interval := secondsOr(req.Interval, rotate.interval)
+	onFailure := derefOr(req.OnFailure, rotate.onFailure)
+	strategy := derefOr(req.Strategy, rotate.strategy)
+	threshold = derefOr(req.Threshold, threshold)
+	cooldown = secondsOr(req.Cooldown, cooldown)
+	healthInterval = secondsOr(req.HealthInterval, healthInterval)
+	return s.m.SetProxyPoolSettings(ctx, timed, int(interval/time.Second), onFailure, strategy, threshold, int(cooldown/time.Second), int(healthInterval/time.Second))
 }
 
 func (m *Manager) proxyPoolActiveID() string {
@@ -857,37 +1005,68 @@ func mergeMaskedProxyURL(raw, old string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s", maskSecrets(err.Error()))
 	}
-	if ou, _ := traffic.ValidateProxyURL(old); ou != nil && nu.User != nil && ou.User != nil {
-		newUser := nu.User.Username()
-		newPW, hasNewPW := nu.User.Password()
-		maskedUser := newUser == "***" || newUser == "******"
-		maskedPW := hasNewPW && (strings.Contains(newPW, "***") || strings.Contains(newPW, "******"))
-		if maskedUser {
-			oldPW, hasOldPW := ou.User.Password()
-			if hasOldPW {
-				nu.User = url.UserPassword(ou.User.Username(), oldPW)
-			} else {
-				nu.User = url.User(ou.User.Username())
-			}
-		} else if maskedPW {
-			if oldPW, hasOldPW := ou.User.Password(); hasOldPW {
-				nu.User = url.UserPassword(newUser, oldPW)
-			} else {
-				nu.User = url.User(newUser)
-			}
-		}
+	if ou, oldErr := traffic.ValidateProxyURL(old); oldErr == nil && nu.User != nil && ou.User != nil {
+		nu.User = mergeMaskedUserinfo(nu.User, ou.User)
 	}
 	return nu.String(), nil
 }
 
+// mergeMaskedUserinfo returns the userinfo of an edited proxy URL. A masked user
+// name keeps the old user name and password. A masked password keeps the old
+// password with the new user name.
+func mergeMaskedUserinfo(nu, ou *url.Userinfo) *url.Userinfo {
+	newUser := nu.Username()
+	newPW, hasNewPW := nu.Password()
+	maskedUser := newUser == "***" || newUser == "******"
+	maskedPW := hasNewPW && (strings.Contains(newPW, "***") || strings.Contains(newPW, "******"))
+	oldPW, hasOldPW := ou.Password()
+	switch {
+	case maskedUser && hasOldPW:
+		return url.UserPassword(ou.Username(), oldPW)
+	case maskedUser:
+		return url.User(ou.Username())
+	case maskedPW && hasOldPW:
+		return url.UserPassword(newUser, oldPW)
+	case maskedPW:
+		return url.User(newUser)
+	default:
+		return nu
+	}
+}
+
+// updateProxyReq is the body of a proxy entry edit. A nil field keeps its value.
+type updateProxyReq struct {
+	URL     *string `json:"url"`
+	Name    *string `json:"name"`
+	Remark  *string `json:"remark"`
+	Enabled *bool   `json:"enabled"`
+}
+
+// proxyRouteChange tells what the server must do after an edit or delete of a
+// pool entry changed the route.
+type proxyRouteChange struct {
+	needPause     bool
+	switched      bool
+	recoverPaused bool
+}
+
+// apply pauses the proxy tasks, or resumes them after a switch or a cleared
+// route, as rc tells.
+func (s *Server) applyProxyRouteChange(rc proxyRouteChange, proxyGuards map[string]proxyReconnectGuard) {
+	if rc.needPause {
+		s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
+	}
+	if rc.switched {
+		s.proxyReconnectSuccess()
+	}
+	if rc.recoverPaused {
+		s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
+	}
+}
+
 func (s *Server) updateProxyPool(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var req struct {
-		URL     *string `json:"url"`
-		Name    *string `json:"name"`
-		Remark  *string `json:"remark"`
-		Enabled *bool   `json:"enabled"`
-	}
+	var req updateProxyReq
 	if err := decodeBody(w, r, 64<<10, "#UpdateProxyRequest", &req); err != nil {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
@@ -896,132 +1075,147 @@ func (s *Server) updateProxyPool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "proxy pool is empty")
 		return
 	}
-	needPause := false
-	switched := false
-	routed := false
-	recoverPaused := false
 	proxyGuards := s.snapshotProxyReconnectGuards(false)
 	s.m.proxyPool.mu.Lock()
-	for i := range s.m.proxyPool.entries {
-		e := &s.m.proxyPool.entries[i]
-		if e.ID != id {
-			continue
-		}
-		oldEntry := *e
-		oldRaw := e.RawURL
-		if req.URL != nil {
-			raw, err := mergeMaskedProxyURL(*req.URL, oldRaw)
-			if err != nil {
-				s.m.proxyPool.mu.Unlock()
-				writeErr(w, 400, err.Error())
-				return
-			}
-			e.RawURL, e.URL = raw, maskSecrets(raw)
-			if e.ID == s.m.proxyPool.active && e.Enabled && raw != "" {
-				// A validated edit replaces the endpoint and starts a fresh health round,
-				// including when the old endpoint was cooling down.
-				e.Health, e.ConsecutiveFailures, e.LastError = "healthy", 0, ""
-			}
-		}
-		if req.Name != nil {
-			e.Name = strings.TrimSpace(*req.Name)
-		}
-		if req.Remark != nil {
-			e.Remark = strings.TrimSpace(*req.Remark)
-		}
-		if req.Enabled != nil {
-			e.Enabled = *req.Enabled
-			if !e.Enabled {
-				e.Health = "disabled"
-			} else if e.Health == "disabled" {
-				e.Health = "healthy"
-			}
-		}
-		if s.m.proxyPool.active == id {
-			if req.URL != nil || req.Enabled != nil {
-				if e.Enabled && e.RawURL != "" {
-					if err := s.m.applyActiveProxyLockedWithHealth(id, "manual", req.URL != nil); err != nil {
-						*e = oldEntry
-						s.m.proxyPool.mu.Unlock()
-						writeErr(w, 400, maskSecrets(err.Error()))
-						return
-					}
-					routed = true
-				} else if next := s.m.selectHealthyLocked(id); next != "" {
-					for _, candidate := range s.m.proxyPool.entries {
-						if candidate.ID == next && candidate.RawURL == "" {
-							next = ""
-							break
-						}
-					}
-					if next == "" {
-						// Fall through to the enabled-member fallback below.
-					} else {
-						if err := s.m.applyActiveProxyLocked(next, "manual"); err != nil {
-							s.m.proxyPool.mu.Unlock()
-							writeErr(w, 400, maskSecrets(err.Error()))
-							return
-						}
-						switched = true
-						routed = true
-					}
-				}
-				if !routed {
-					// A disabled or cleared active member must never remain the
-					// runtime route. Keep traffic on any surviving enabled member,
-					// including a cooling one, until the normal reconnect loop can
-					// establish a healthy route.
-					next := ""
-					for _, candidate := range s.m.proxyPool.entries {
-						if candidate.ID != id && candidate.Enabled && candidate.RawURL != "" {
-							next = candidate.ID
-							break
-						}
-					}
-					if next != "" {
-						if err := s.m.applyActiveProxyLockedWithHealth(next, "manual", true); err != nil {
-							s.m.proxyPool.mu.Unlock()
-							writeErr(w, 400, maskSecrets(err.Error()))
-							return
-						}
-						needPause = true
-					} else {
-						if err := s.m.applyActiveProxyLocked("", "manual"); err != nil {
-							s.m.proxyPool.mu.Unlock()
-							writeErr(w, 400, maskSecrets(err.Error()))
-							return
-						}
-						needPause = false
-						recoverPaused = true
-					}
-				}
-			}
-		}
-		if err := s.m.persistProxyPoolLocked(); err != nil {
-			s.m.proxyPool.mu.Unlock()
-			writeErr(w, 500, err.Error())
-			return
-		}
-		out := e.ProxyPoolEntry
-		out.URL = maskSecrets(e.RawURL)
-		if !out.Enabled {
-			out.Health = "disabled"
-		}
-		s.m.proxyPool.mu.Unlock()
-		if needPause {
-			s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
-		}
-		if switched {
-			s.proxyReconnectSuccess()
-		}
-		if recoverPaused {
-			s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
-		}
-		writeJSON(w, 200, map[string]any{"entry": out})
+	out, rc, status, msg := s.updateProxyEntryLocked(id, &req)
+	s.m.proxyPool.mu.Unlock()
+	if status != 0 {
+		writeErr(w, status, msg)
 		return
 	}
-	s.m.proxyPool.mu.Unlock()
-	writeErr(w, 404, "proxy not found")
+	s.applyProxyRouteChange(rc, proxyGuards)
+	writeJSON(w, 200, map[string]any{"entry": out})
+}
+
+// updateProxyEntryLocked applies the edit req to the entry id, moves the route
+// when the edit changed the active entry, and saves the pool. On a failure it
+// returns an HTTP status and a message. The caller holds the pool lock.
+func (s *Server) updateProxyEntryLocked(id string, req *updateProxyReq) (out ProxyPoolEntry, rc proxyRouteChange, status int, msg string) {
+	idx := -1
+	for i := range s.m.proxyPool.entries {
+		if s.m.proxyPool.entries[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return out, rc, 404, "proxy not found"
+	}
+	e := &s.m.proxyPool.entries[idx]
+	oldEntry := *e
+	if err := s.editProxyEntryLocked(e, req); err != nil {
+		return out, rc, 400, err.Error()
+	}
+	if s.m.proxyPool.active == id && (req.URL != nil || req.Enabled != nil) {
+		var err error
+		rc, err = s.rerouteEditedActiveLocked(e, oldEntry, req.URL != nil)
+		if err != nil {
+			return out, rc, 400, maskSecrets(err.Error())
+		}
+	}
+	if err := s.m.persistProxyPoolLocked(); err != nil {
+		return out, rc, 500, err.Error()
+	}
+	out = e.ProxyPoolEntry
+	out.URL = maskSecrets(e.RawURL)
+	if !out.Enabled {
+		out.Health = "disabled"
+	}
+	return out, rc, 0, ""
+}
+
+// editProxyEntryLocked applies the fields of req to e. It returns an error when
+// the new URL is not valid, before it changes e.
+func (s *Server) editProxyEntryLocked(e *proxyPoolEntry, req *updateProxyReq) error {
+	if req.URL != nil {
+		raw, err := mergeMaskedProxyURL(*req.URL, e.RawURL)
+		if err != nil {
+			return err
+		}
+		e.RawURL, e.URL = raw, maskSecrets(raw)
+		if e.ID == s.m.proxyPool.active && e.Enabled && raw != "" {
+			// A checked edit replaces the endpoint and starts a new health round,
+			// also when the old endpoint was in cooldown.
+			e.Health, e.ConsecutiveFailures, e.LastError = "healthy", 0, ""
+		}
+	}
+	if req.Name != nil {
+		e.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Remark != nil {
+		e.Remark = strings.TrimSpace(*req.Remark)
+	}
+	if req.Enabled != nil {
+		e.Enabled = *req.Enabled
+		if !e.Enabled {
+			e.Health = "disabled"
+		} else if e.Health == "disabled" {
+			e.Health = "healthy"
+		}
+	}
+	return nil
+}
+
+// rerouteEditedActiveLocked moves the route after an edit of the active entry
+// e. When e can still route, it applies e again. If not, it changes to a
+// healthy member, or to a fallback. On the first failure it puts back oldEntry.
+func (s *Server) rerouteEditedActiveLocked(e *proxyPoolEntry, oldEntry proxyPoolEntry, urlChanged bool) (proxyRouteChange, error) {
+	if e.Enabled && e.RawURL != "" {
+		if err := s.m.applyActiveProxyLockedWithHealth(e.ID, "manual", urlChanged); err != nil {
+			*e = oldEntry
+			return proxyRouteChange{}, err
+		}
+		return proxyRouteChange{}, nil
+	}
+	if next := s.m.selectHealthyLocked(e.ID); next != "" && proxyEntryHasURL(s.m.proxyPool.entries, next) {
+		if err := s.m.applyActiveProxyLocked(next, "manual"); err != nil {
+			return proxyRouteChange{}, err
+		}
+		return proxyRouteChange{switched: true}, nil
+	}
+	// A disabled or cleared active member must never stay the run-time route.
+	// Keep traffic on another enabled member, also one in cooldown, until the
+	// normal reconnect loop can find a healthy route.
+	return s.m.fallbackActiveProxyLocked(e.ID)
+}
+
+// proxyEntryHasURL tells if the entry id has a URL.
+func proxyEntryHasURL(entries []proxyPoolEntry, id string) bool {
+	for _, c := range entries {
+		if c.ID == id {
+			return c.RawURL != ""
+		}
+	}
+	return true
+}
+
+// fallbackActiveProxyLocked routes to the first enabled member with a URL other
+// than exclude, also one in cooldown, and then asks for a pause. With no such
+// member, it clears the route. Then only an enabled member in cooldown needs
+// the pause of the full pool. If not, the paused tasks can recover.
+func (m *Manager) fallbackActiveProxyLocked(exclude string) (proxyRouteChange, error) {
+	next := ""
+	for _, c := range m.proxyPool.entries {
+		if c.ID != exclude && c.Enabled && c.RawURL != "" {
+			next = c.ID
+			break
+		}
+	}
+	if next != "" {
+		if err := m.applyActiveProxyLockedWithHealth(next, "manual", true); err != nil {
+			return proxyRouteChange{}, err
+		}
+		return proxyRouteChange{needPause: true}, nil
+	}
+	if err := m.applyActiveProxyLocked("", "manual"); err != nil {
+		return proxyRouteChange{}, err
+	}
+	for _, c := range m.proxyPool.entries {
+		if c.Enabled && c.RawURL != "" && c.Health == "unhealthy-cooling" {
+			return proxyRouteChange{needPause: true}, nil
+		}
+	}
+	return proxyRouteChange{recoverPaused: true}, nil
 }
 
 func (s *Server) deleteProxyPool(w http.ResponseWriter, r *http.Request) {
@@ -1030,11 +1224,22 @@ func (s *Server) deleteProxyPool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "proxy not found")
 		return
 	}
-	needPause := false
-	switched := false
-	recoverPaused := false
 	proxyGuards := s.snapshotProxyReconnectGuards(false)
 	s.m.proxyPool.mu.Lock()
+	rc, status, msg := s.deleteProxyEntryLocked(id)
+	s.m.proxyPool.mu.Unlock()
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	s.applyProxyRouteChange(rc, proxyGuards)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// deleteProxyEntryLocked removes the entry id, moves the route when id was the
+// active entry, and saves the pool. On a failure it returns an HTTP status and
+// a message. The caller holds the pool lock.
+func (s *Server) deleteProxyEntryLocked(id string) (rc proxyRouteChange, status int, msg string) {
 	found := false
 	out := s.m.proxyPool.entries[:0]
 	for _, e := range s.m.proxyPool.entries {
@@ -1045,74 +1250,28 @@ func (s *Server) deleteProxyPool(w http.ResponseWriter, r *http.Request) {
 		out = append(out, e)
 	}
 	if !found {
-		s.m.proxyPool.mu.Unlock()
-		writeErr(w, 404, "proxy not found")
-		return
+		return rc, 404, "proxy not found"
 	}
 	s.m.proxyPool.entries = out
 	s.m.proxyPoolConfigured.Store(len(out) > 0)
 	if s.m.proxyPool.active == id {
+		var err error
 		if next := s.m.selectHealthyLocked(id); next != "" {
-			if err := s.m.applyActiveProxyLocked(next, "manual"); err != nil {
-				s.m.proxyPool.mu.Unlock()
-				writeErr(w, 500, maskSecrets(err.Error()))
-				return
-			}
-			switched = true
+			err = s.m.applyActiveProxyLocked(next, "manual")
+			rc.switched = err == nil
 		} else {
-			// Keep runtime traffic attached to a surviving pool member even when
-			// every remaining member is cooling down; never retain the deleted URL.
-			next := ""
-			for _, e := range s.m.proxyPool.entries {
-				if e.Enabled && e.RawURL != "" {
-					next = e.ID
-					break
-				}
-			}
-			if next != "" {
-				if err := s.m.applyActiveProxyLockedWithHealth(next, "manual", true); err != nil {
-					s.m.proxyPool.mu.Unlock()
-					writeErr(w, 500, maskSecrets(err.Error()))
-					return
-				}
-				needPause = true
-			} else {
-				if err := s.m.applyActiveProxyLocked("", "manual"); err != nil {
-					s.m.proxyPool.mu.Unlock()
-					writeErr(w, 500, maskSecrets(err.Error()))
-					return
-				}
-				// Clearing the last usable route leaves no proxy to recover.
-				// Only an enabled member that is actually cooling warrants the
-				// pool-wide proxy pause barrier.
-				for _, candidate := range s.m.proxyPool.entries {
-					if candidate.Enabled && candidate.RawURL != "" && candidate.Health == "unhealthy-cooling" {
-						needPause = true
-						break
-					}
-				}
-				if !needPause {
-					recoverPaused = true
-				}
-			}
+			// Keep run-time traffic on a pool member that stays, also when all
+			// other members are in cooldown. Never keep the deleted URL.
+			rc, err = s.m.fallbackActiveProxyLocked(id)
+		}
+		if err != nil {
+			return proxyRouteChange{}, 500, maskSecrets(err.Error())
 		}
 	}
 	if err := s.m.persistProxyPoolLocked(); err != nil {
-		s.m.proxyPool.mu.Unlock()
-		writeErr(w, 500, err.Error())
-		return
+		return proxyRouteChange{}, 500, err.Error()
 	}
-	s.m.proxyPool.mu.Unlock()
-	if needPause {
-		s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
-	}
-	if switched {
-		s.proxyReconnectSuccess()
-	}
-	if recoverPaused {
-		s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	return rc, 0, ""
 }
 
 func (s *Server) activateProxyPool(w http.ResponseWriter, r *http.Request) {
@@ -1133,15 +1292,16 @@ func (s *Server) testProxyPoolEntry(w http.ResponseWriter, r *http.Request) {
 	defer s.proxyPoolTickMu.Unlock()
 	id := r.PathValue("id")
 	for _, e := range s.m.proxyPoolEntries() {
-		if e.ID == id && e.Enabled && strings.TrimSpace(e.RawURL) != "" {
-			res := s.runProxyProbe(r.Context(), e.RawURL, "", s.m.egressProbes(), proxyPoolProbeTimeout)
-			s.m.markProxyProbe(id, res)
-			if res.OK {
-				s.reconcileProxyPoolAfterProbe(id == s.m.proxyPoolActiveID())
-			}
-			writeJSON(w, 200, map[string]any{"ok": res.OK, "result": res})
-			return
+		if e.ID != id || !e.Enabled || strings.TrimSpace(e.RawURL) == "" {
+			continue
 		}
+		res := s.runProxyProbe(r.Context(), e.RawURL, "", s.m.egressProbes(), proxyPoolProbeTimeout)
+		s.m.markProxyProbe(id, res)
+		if res.OK {
+			s.reconcileProxyPoolAfterProbe(id == s.m.proxyPoolActiveID())
+		}
+		writeJSON(w, 200, map[string]any{"ok": res.OK, "result": res})
+		return
 	}
 	writeErr(w, 404, "proxy not found")
 }
@@ -1153,7 +1313,9 @@ func (s *Server) testAllProxyPool(w http.ResponseWriter, r *http.Request) {
 		s.m.proxyPool.lastHealth = time.Time{}
 		s.m.proxyPool.mu.Unlock()
 	}
-	s.proxyPoolTickLocked(true)
+	ctx, cancel := s.detachedContext(r.Context())
+	defer cancel()
+	s.proxyPoolTickLocked(ctx, true)
 	s.proxyPoolTickMu.Unlock()
 	entries, active, logs := s.m.ProxyPoolSnapshot()
 	writeJSON(w, 200, map[string]any{"entries": entries, "active_id": active, "switch_log": logs})

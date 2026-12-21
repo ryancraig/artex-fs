@@ -175,7 +175,7 @@ func TestProxyPoolHealthUsesSavedEgressProbe(t *testing.T) {
 		}
 		return egressProbeResult{Error: "offline test"}
 	}
-	s.proxyPoolTickLocked(true)
+	s.proxyPoolTickLocked(t.Context(), true)
 	if calls != 1 {
 		t.Fatalf("health probe calls=%d", calls)
 	}
