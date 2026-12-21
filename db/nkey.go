@@ -6,8 +6,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/infrashift/lantern/internal/assert"
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // DomainKey normalizes a domain name to lowercase without a final dot.

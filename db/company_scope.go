@@ -7,9 +7,10 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/infrashift/lantern/internal/assert"
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // ParsedScope holds one parsed company scope rule.

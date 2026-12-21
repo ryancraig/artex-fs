@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/norma/agentcore"
+
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/sidequestion"
 )

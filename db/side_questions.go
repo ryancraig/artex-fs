@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/sidequestion"
 )

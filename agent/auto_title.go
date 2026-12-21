@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
+
 	"github.com/infrashift/lantern/internal/assert"
 )
 

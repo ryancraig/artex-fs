@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/internal/assert"
 )
 

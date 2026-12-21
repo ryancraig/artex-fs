@@ -9,8 +9,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/infrashift/lantern/internal/assert"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Rune length limits for task template fields.

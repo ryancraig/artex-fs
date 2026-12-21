@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept"
 	"github.com/infrashift/lantern/internal/assert"

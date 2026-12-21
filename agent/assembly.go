@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/toolguard"
 	"github.com/infrashift/lantern/internal/untrusted"

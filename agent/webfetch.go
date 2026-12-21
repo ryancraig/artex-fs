@@ -3,6 +3,7 @@ package agent
 import (
 	"github.com/Autumn-27/norma/agentcore"
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/webfetch"
 )

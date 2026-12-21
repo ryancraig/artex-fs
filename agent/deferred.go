@@ -5,6 +5,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/infrashift/lantern/internal/assert"
 )
 

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/norma/harness"
+
 	"github.com/infrashift/lantern/internal/assert"
 )
 

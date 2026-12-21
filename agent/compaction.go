@@ -12,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
 )

@@ -6,6 +6,7 @@ import (
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/noaadapter"
+
 	"github.com/infrashift/lantern/internal/assert"
 )
 
