@@ -17,7 +17,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/infrashift/lantern/internal/assert"
 )
@@ -559,21 +558,13 @@ func copyTaskZipFile(zw *zip.Writer, root *os.Root, base, name string, info fs.F
 	return err
 }
 
-// abortTaskFilesResponse breaks the response, so the client does not get a
-// part of a ZIP as a full download. HTTP/1 closes the connection. HTTP/2
-// cannot take the connection, so a write deadline in the past resets the stream.
+// abortTaskFilesResponse stops a ZIP download that failed after the response
+// started, so the client never gets a partial ZIP that looks complete. The
+// net/http server catches http.ErrAbortHandler and resets the HTTP/1 connection
+// or the HTTP/2 stream. .golangci.yml allows this one panic.
 func abortTaskFilesResponse(w http.ResponseWriter) {
-	rc := http.NewResponseController(w)
-	conn, _, err := rc.Hijack()
-	if err == nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			log.Printf("[task-files] close the connection of a failed ZIP download: %v", closeErr)
-		}
-		return
-	}
-	if deadlineErr := rc.SetWriteDeadline(time.Unix(1, 0)); deadlineErr != nil {
-		log.Printf("[task-files] cannot stop a failed ZIP download: %v; %v", err, deadlineErr)
-	}
+	assert.That(w != nil, "response writer must not be nil")
+	panic(http.ErrAbortHandler)
 }
 
 func (s *Server) taskFilesArchive(w http.ResponseWriter, r *http.Request) {
