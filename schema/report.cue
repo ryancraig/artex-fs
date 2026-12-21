@@ -122,6 +122,20 @@ import "strings"
 	denied_cidrs: [...string & !=""] | *["169.254.169.254/32"]
 }
 
+// #ModelRouting names the LLM profile for kinds of work. Each entry is the name
+// of an LLM profile. A missing entry keeps the usual choice of profile.
+#ModelRouting: {
+	tiers?: {
+		recon?:   #ProfileName
+		exploit?: #ProfileName
+		verify?:  #ProfileName
+	}
+	compaction?: #ProfileName
+	titles?:     #ProfileName
+}
+
+#ProfileName: string & =~"^[^\\x00-\\x1f]{1,200}$"
+
 #RunBudget: {
 	max_turns_per_intent:  int & >=1 & <=200 | *30
 	max_tokens_per_intent: int & >=0 | *0

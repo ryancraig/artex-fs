@@ -55,6 +55,9 @@ type taskLLMRuntime struct {
 	taskID       string
 	agentKey     string
 	pinProfileID *int64
+	// routeKind names the kind of work in the model routing, such as
+	// routeCompaction. A routed profile acts as a pin.
+	routeKind string
 }
 
 type taskLLMError struct {
@@ -116,13 +119,13 @@ type taskLLMStreamHooks struct {
 // decide whether a quota error should advance the task's failover state (the binding/global
 // paths do not change the task-chain state, keeping the existing semantics).
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
-	if r.pinProfileID != nil {
+	if pin := r.profilePin(); pin != nil {
 		// Pinned worker runtimes are exclusive: resolve their profile before
 		// touching bindings or the task failover state. A missing or invalid
 		// profile is an error, never an invitation to use another model.
-		prov, cfg, ok := r.s.providerForProfile(*r.pinProfileID)
+		prov, cfg, ok := r.s.providerForProfile(*pin)
 		if !ok {
-			return taskLLMSelection{}, fmt.Errorf("LLM profile #%d is missing or invalid", *r.pinProfileID)
+			return taskLLMSelection{}, fmt.Errorf("LLM profile #%d is missing or invalid", *pin)
 		}
 		t, _ := r.s.m.Task(r.taskID)
 		return taskLLMSelection{task: t, provider: prov, retry: cfg.Retry}, nil
@@ -171,8 +174,8 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
-	if r.pinProfileID != nil {
-		_, cfg, ok := r.s.providerForProfile(*r.pinProfileID)
+	if pin := r.profilePin(); pin != nil {
+		_, cfg, ok := r.s.providerForProfile(*pin)
 		return cfg, ok
 	}
 	taskNum, err := parseTaskID(r.taskID)
@@ -498,8 +501,8 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if r.pinProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*r.pinProfileID); ok {
+	if pin := r.profilePin(); pin != nil {
+		if _, cfg, ok := r.s.providerForProfile(*pin); ok {
 			return cfg.CompactionWindow()
 		}
 		return (agent.Config{}).CompactionWindow()
@@ -638,7 +641,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// what the engine actually drives through the authoritative resolver, so the Compactor must be
 	// wired here. It uses the task-routed planner provider (§4: same model as the agent, resolved
 	// through the task LLM chain), and compaction generates the body in one shot with Complete.
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	compactRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner", routeKind: routeCompaction}
+	pl.SetCompactor(agent.NewCompactor(compactRuntime, "task-router"))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(taskRuntimeCompactionWindow{r: mainRuntime})

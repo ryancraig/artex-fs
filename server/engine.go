@@ -146,6 +146,8 @@ type Engine struct {
 	budgetUse   sync.Map
 	budgetHold  sync.Map
 	budgetPause func(taskID, reason string)
+	// tierWorker returns the worker for an intent tier, or nil to keep the slot's worker.
+	tierWorker func(t *Task, tier string) (*agent.Worker, error)
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
@@ -1120,7 +1122,11 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, contr
 		control.pool.mu.Unlock()
 		if intent != nil {
 			log.Printf("[worker %s] task %s claimed intent #%d", name, t.ID, intent.ID)
-			e.runIntent(ctx, t, name, worker, intent, "", "")
+			run := worker
+			if slot.ProfileID == 0 {
+				run = e.workerForTier(t, intent, worker)
+			}
+			e.runIntent(ctx, t, name, run, intent, "", "")
 		}
 		e.decInflight(t.ID)
 		if intent == nil && sleepCtx(idleCtx, 800*time.Millisecond) {

@@ -477,7 +477,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				profileID := s.effectiveProfileForAgent(agentKey, pinnedProfile)
+				profileID := s.routedTitleProfile(s.effectiveProfileForAgent(agentKey, pinnedProfile))
 				var prov llm.Provider
 				providerOK := false
 				if profileID != nil {

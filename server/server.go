@@ -121,7 +121,9 @@ type Server struct {
 	// limiter. applyLLM also resolves the persisted global-active profile through this
 	// cache, so global fallback and task chains do not accidentally double the
 	// configured request rate. Cleared on profile edits, then repopulated by active reapply.
-	provCacheMu   sync.Mutex
+	provCacheMu sync.Mutex
+	// routing reads LANTERN_MODEL_ROUTING.
+	routing       agent.RoutingSource
 	provByProfile map[int64]*provEntry
 	provCacheGen  uint64
 	// Quota histories survive provider/agent cache invalidation. Key 0 belongs
@@ -242,6 +244,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	})
 	s.engine.SetProxyFailureHandler(s.handleProxyFailure)
 	s.engine.SetBudgetPauseHandler(s.pauseTaskForBudget)
+	s.engine.SetTierWorkerResolver(s.workerForTier)
 	if m.traffic != nil {
 		m.traffic.SetUpstreamFailureHandler(serverTrafficUpstreamObserver{server: s})
 	}

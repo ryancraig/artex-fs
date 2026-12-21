@@ -60,6 +60,18 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS)
 }
 
+// ProfileIDByName returns the ID of the LLM profile name, or 0 when no profile has that name.
+func (d *DB) ProfileIDByName(name string) (int64, error) {
+	assert.That(d != nil && d.DB != nil, "DB must not be nil")
+	assert.That(name != "", "profile name must not be empty")
+	var id int64
+	err := d.queryRowBG(`SELECT id FROM llm_profiles WHERE name = $1`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // ListProfiles returns all configured LLM profiles without raw API keys.
 func (d *DB) ListProfiles() (out []*LLMProfile, err error) {
 	assert.That(d != nil, "DB must not be nil")
