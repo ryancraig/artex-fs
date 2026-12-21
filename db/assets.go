@@ -268,11 +268,11 @@ func rootDomainOrSelf(domain string) string {
 		return ""
 	}
 	// The second result tells if domain is the apex. It is not a success flag.
-	root, _ := RootDomain(domain)
-	if root == "" {
-		return domain
+	root, isApex := RootDomain(domain)
+	if isApex || root != "" {
+		return root
 	}
-	return root
+	return domain
 }
 
 func parseURLHost(raw string) string {

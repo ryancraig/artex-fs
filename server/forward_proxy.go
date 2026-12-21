@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+
+	"github.com/infrashift/lantern/traffic"
 )
 
 // dynamicForwardProxy is a credential-free, stable local proxy. Each request
@@ -23,6 +25,7 @@ type dynamicForwardProxy struct {
 	addr    string
 	current func() string
 	direct  func() bool
+	scope   traffic.TargetChecker
 	server  *http.Server
 	once    sync.Once
 	mu      sync.Mutex
@@ -79,6 +82,12 @@ func (p *dynamicForwardProxy) track(c net.Conn) func() {
 }
 
 func (p *dynamicForwardProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.scope != nil {
+		if reason := traffic.CheckRequestTarget(p.scope, r); reason != "" {
+			http.Error(w, "Lantern scope policy: "+reason, http.StatusForbidden)
+			return
+		}
+	}
 	if r.Method == http.MethodConnect {
 		p.serveConnect(w, r)
 		return

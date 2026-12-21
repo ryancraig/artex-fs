@@ -4,6 +4,7 @@ package enrich
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"html"
 	"io"
 	"log"
@@ -21,6 +22,7 @@ import (
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/httpidentity"
+	"github.com/infrashift/lantern/traffic"
 )
 
 type jobKind int
@@ -39,9 +41,11 @@ const (
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`) // semscope: allow(NASA-P10-06) compiled regexp constant
 
-// ProxyResolver supplies the active outbound proxy URL per HTTP probe.
+// ProxyResolver supplies the outbound proxy URL and the scope check for each
+// HTTP probe.
 type ProxyResolver interface {
 	ProxyAddr() string
+	CheckProxyTarget(host string, port int) string
 }
 
 type job struct {
@@ -102,7 +106,11 @@ func buildClient(proxy ProxyResolver) *http.Client {
 		TLSHandshakeTimeout: httpTimeout,
 	}
 	if proxy != nil {
-		tr.Proxy = func(*http.Request) (*url.URL, error) {
+		// The transport calls this function for each request, also without a proxy.
+		tr.Proxy = func(req *http.Request) (*url.URL, error) {
+			if reason := traffic.CheckRequestTarget(proxy, req); reason != "" {
+				return nil, fmt.Errorf("%w: %s", traffic.ErrOutOfScope, reason)
+			}
 			p := proxy.ProxyAddr()
 			if p == "" {
 				return nil, nil

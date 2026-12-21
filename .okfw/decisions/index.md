@@ -14,4 +14,6 @@
 * [ADR-0008: Headless API hardening](adr-0008-headless-api-hardening--01a28d6b33c5.md) - The API accepts Bearer headers only, rejects CORS, limits auth rates, and supports TLS 1.3 mTLS.
 * [ADR-0009: Token efficiency and run budgets](adr-0009-token-efficiency-and-run-budgets--01a28d6b33cd.md) - Stable prompt prefixes, scoped subgraphs, tiered models, and CUE budgets cut token burn.
 * [ADR-0010: Opt-in ACP authentication and isolation](adr-0010-opt-in-acp-authentication-and-isolation--01a28d6b33d4.md) - Lantern accepts Oathkeeper JWTs and keto-cue checks from a dedicated tooling ACP instance.
+* [ADR-0011: Mandatory scope and network enforcement](adr-0011-mandatory-scope-and-network-enforcement--01a29a14b822.md) - Each task needs an approved scope, and Lantern checks it in tools, proxies, probes and firewall rules.
+* [ADR-0012: Lantern identity in outbound requests](adr-0012-lantern-identity-in-outbound-requests--01a29a14b82a.md) - Requests identify Lantern by default, and a pool of browser values is an option.
 

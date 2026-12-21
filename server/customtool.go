@@ -353,6 +353,13 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 		payload["timeout_ms"] = spec.TimeoutMs
 	}
 	bashIn, _ := json.Marshal(payload)
+	scope, err := s.toolScope(ctx)
+	if err != nil {
+		return actool.Errorf("scope policy failed to load: " + err.Error()), nil
+	}
+	if blocked, reason := scope.CheckToolInput("Bash", bashIn); blocked {
+		return actool.Errorf("blocked by the scope policy: " + reason), nil
+	}
 	return toolguard.NewBash().Call(ctx, bashIn, tc)
 }
 
@@ -454,7 +461,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if perr != nil {
 		return actool.Errorf("invalid http url: " + maskSecrets(perr.Error())), nil
 	}
-	scope, serr := guard.LoadScopePolicyFromEnv()
+	scope, serr := s.toolScope(ctx)
 	if serr != nil {
 		return actool.Errorf("scope policy failed to load: " + serr.Error()), nil
 	}
@@ -593,7 +600,7 @@ func isBlockedMetadataIP(addr netip.Addr) bool {
 func safeCustomHTTPDialer(scope *guard.ScopeEnforcer) func(context.Context, string, string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, portStr, err := net.SplitHostPort(address)
+		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
 		}
@@ -601,22 +608,27 @@ func safeCustomHTTPDialer(scope *guard.ScopeEnforcer) func(context.Context, stri
 		if err != nil {
 			return nil, err
 		}
-		port, _ := strconv.Atoi(portStr)
 		for _, ip := range ips {
 			u := ip.Unmap()
 			if isBlockedMetadataIP(u) {
 				return nil, fmt.Errorf("resolved IP %s is a blocked metadata/link-local address", u)
 			}
 			if scope != nil {
-				if reason := scope.CheckTarget(u.String(), port); reason != "" {
-					// If host itself was allowlisted by DNS name, allow; only deny explicit denied CIDRs.
-					if strings.Contains(reason, "denied CIDR") {
-						return nil, errors.New(reason)
-					}
+				if reason := scope.CheckResolvedIP(u); reason != "" {
+					return nil, errors.New(reason)
 				}
 			}
 		}
-		return dialer.DialContext(ctx, network, address)
+		// Connect to a checked address. A second DNS lookup can give a different one.
+		dialErr := fmt.Errorf("no address found for %s", host)
+		for _, ip := range ips {
+			conn, cerr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if cerr == nil {
+				return conn, nil
+			}
+			dialErr = cerr
+		}
+		return nil, dialErr
 	}
 }
 

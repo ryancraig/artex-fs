@@ -29,6 +29,11 @@ type AuditEntry struct {
 	Command string `json:"command,omitempty"`
 }
 
+// ScopeSource gives the scope that applies to a tool call.
+type ScopeSource interface {
+	ScopeFor(ctx context.Context) (*ScopeEnforcer, error)
+}
+
 // Guard enforces the side-effect policy via agent-core hooks.
 type Guard struct {
 	mu          sync.Mutex
@@ -38,6 +43,7 @@ type Guard struct {
 	interceptor *intercept.Interceptor
 	scope       *ScopeEnforcer
 	scopeErr    error
+	source      ScopeSource
 }
 
 // New creates a Guard without user intercept rules.
@@ -77,6 +83,32 @@ func (g *Guard) SetScopeEnforcer(s *ScopeEnforcer) {
 	assert.That(g.scopeErr == nil, "scope error must clear after override")
 }
 
+// SetScopeSource makes the guard read the scope of each call from source.
+func (g *Guard) SetScopeSource(source ScopeSource) {
+	assert.That(g != nil, "guard receiver must not be nil")
+	assert.That(source != nil, "scope source must not be nil")
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.source = source
+}
+
+// callScope returns the scope of a tool call. A guard without a source uses the
+// policy file only.
+func (g *Guard) callScope(ctx context.Context) (*ScopeEnforcer, error) {
+	assert.That(g != nil && ctx != nil, "guard and context must not be nil")
+	g.mu.Lock()
+	source, scope, err := g.source, g.scope, g.scopeErr
+	g.mu.Unlock()
+	if source != nil {
+		return source.ScopeFor(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	assert.That(scope == nil || err == nil, "a loaded scope must not have an error")
+	return CombineScopes(nil, scope), nil
+}
+
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry {
 	assert.That(g != nil, "guard receiver must not be nil")
@@ -112,17 +144,12 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	assert.That(g != nil, "guard receiver must not be nil")
 	assert.That(ctx != nil, "context must not be nil")
 	cmd := extractAuditCommand(ev.ToolName, ev.Input)
-	g.mu.Lock()
-	scope := g.scope
-	scopeErr := g.scopeErr
-	g.mu.Unlock()
+	scope, scopeErr := g.callScope(ctx)
 	if scopeErr != nil {
 		return g.block(ev.ToolName, systemBlockMessage("scope policy failed to load: "+scopeErr.Error()), cmd)
 	}
-	if scope != nil {
-		if blocked, reason := scope.CheckToolInput(ev.ToolName, ev.Input); blocked {
-			return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
-		}
+	if blocked, reason := scope.CheckToolInput(ev.ToolName, ev.Input); blocked {
+		return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)

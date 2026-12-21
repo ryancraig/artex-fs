@@ -366,7 +366,15 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 					return actool.Errorf(err.Error()), nil
 				}
 			}
+			scope, scopeErr := parseTaskScope(s.inheritedScope(a.ParentRef, sourceIDs))
+			if scopeErr == nil {
+				scopeErr = s.requireTaskScope(scope)
+			}
+			if scopeErr != nil {
+				return actool.Errorf(scopeErr.Error() + ". Ask the operator to create the task with a scope, or use parent_ref or source_task_ids to use the scope of a different task"), nil
+			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
+				ScopePolicy:     scope.raw,
 				Name:            name,
 				SourceTaskIDs:   sourceIDs,
 				LLMProfileIDs:   llmIDs,

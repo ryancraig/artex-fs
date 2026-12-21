@@ -1,0 +1,43 @@
+# Compose overlay that limits the outbound traffic of Lantern with firewall
+# rules. The scope guard reads tool input, but a script can hide a target from
+# it. These rules also apply to scripts.
+#
+# Set LANTERN_EGRESS_CIDRS and LANTERN_EGRESS_HOSTS in .env.safe. The host list
+# must include the LLM provider. Then start the stack:
+#   docker compose --env-file .env.safe \
+#     -f docker-compose.safe.yml -f docker-compose.restricted.yml up -d --build
+#
+# This file needs Docker Compose 2.24 or later.
+
+services:
+  egress:
+    build:
+      context: deploy/egress
+    image: infrashift/lantern-egress:v0.1.0-dev
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LANTERN_EGRESS_CIDRS: ${LANTERN_EGRESS_CIDRS:-}
+      LANTERN_EGRESS_HOSTS: ${LANTERN_EGRESS_HOSTS:-}
+    ports:
+      - "127.0.0.1:8787:8787"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/lantern-egress-ready && nft list table inet lantern_egress >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  lantern:
+    # Lantern has no network of its own. It starts after the rules are active.
+    network_mode: service:egress
+    ports: !reset []
+    depends_on:
+      egress:
+        condition: service_healthy
+        restart: true

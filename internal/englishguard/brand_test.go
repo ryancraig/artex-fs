@@ -26,10 +26,10 @@ func TestRepositoryHasNoUpstreamBrand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := exec.LookPath("git"); err != nil {
+	if _, lookErr := exec.LookPath("git"); lookErr != nil {
 		t.Skip("git is not available")
 	}
-	out, err := exec.CommandContext(t.Context(), "git", "-C", root, "ls-files", "-z").Output()
+	out, err := exec.CommandContext(t.Context(), "git", "-C", root, "ls-files", "-z").Output() //nolint:gosec // root is the path of this repository.
 	if err != nil {
 		t.Skipf("not a git work tree: %v", err)
 	}

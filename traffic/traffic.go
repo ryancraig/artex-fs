@@ -115,6 +115,8 @@ type Traffic struct {
 	upstream          atomic.Pointer[url.URL]
 	upstreamMu        sync.RWMutex
 	upstreamFailure   UpstreamFailureHandler
+	checkerMu         sync.RWMutex
+	checker           TargetChecker
 }
 
 // Open initializes the traffic directories, SQLite index, and embedded MITM proxy.
@@ -199,7 +201,13 @@ func (t *Traffic) newMITMProxy(addr, caDir string) (*mproxy.Proxy, error) {
 	if chmodErr := os.Chmod(caKey, 0o600); chmodErr != nil && !os.IsNotExist(chmodErr) {
 		log.Printf("[traffic] chmod CA key failed: %v", chmodErr)
 	}
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// The proxy calls this function before each connection to a target.
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		if reason := t.checkTarget(req); reason != "" {
+			return nil, fmt.Errorf("%w: %s", ErrOutOfScope, reason)
+		}
+		return t.upstream.Load(), nil
+	})
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
 		_, tunnel := t.pass.Load(hostOnly(req.Host))
 		return !tunnel
@@ -409,6 +417,7 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		f.Request.Header.Set("User-Agent", "")
 	}
 	assert.That(f.Request.Header != nil, "request header map must be non-nil")
+	s.refuseOutOfScope(f)
 }
 
 // Response records one completed HTTP exchange.

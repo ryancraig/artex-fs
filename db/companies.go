@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"unicode/utf8"
 
@@ -850,6 +851,29 @@ func prepareReplaceScopeInputs(inputs []ScopeInput) (rules []ParsedScope, invali
 func (s *CompanyStore) ResolveCompany(rootDomain, ipStr string) (*int64, error) {
 	assert.That(s != nil, "company store must not be nil")
 	return s.ResolveCompanyWithICP(rootDomain, ipStr, "")
+}
+
+// OwnsPrefix reports if the companies own each address of the CIDR range. The
+// narrowest range that contains cidr sets the owner, and no range of a different
+// company can be inside it.
+func (s *CompanyStore) OwnsPrefix(ctx context.Context, cidr string, companyIDs []int64) (bool, error) {
+	assert.That(s != nil && s.db != nil && ctx != nil, "company store and context must not be nil")
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return false, fmt.Errorf("parse CIDR: %w", err)
+	}
+	assert.That(prefix.IsValid(), "parsed prefix must be valid")
+	var owned bool
+	err = s.db.QueryRowContext(ctx, `
+SELECT COALESCE((
+    SELECT company_id = ANY($2) FROM company_scope
+    WHERE kind IN ('ip','cidr') AND net >>= $1::cidr
+    ORDER BY masklen(net) DESC, company_id LIMIT 1), false)
+  AND NOT EXISTS (
+    SELECT 1 FROM company_scope
+    WHERE kind IN ('ip','cidr') AND net << $1::cidr AND NOT company_id = ANY($2))`,
+		prefix.Masked().String(), companyIDs).Scan(&owned)
+	return owned, err
 }
 
 // ResolveCompanyWithICP resolves company ownership by domain, IP or CIDR, then exact ICP.

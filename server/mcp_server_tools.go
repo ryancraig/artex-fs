@@ -142,6 +142,7 @@ func (s *Server) mcpTools() []mcpTool {
 				"parent_ref":        strParam("Optional: parent task id, to link parent and child"),
 				"timeout_seconds":   intParam("Optional: task-level timeout in seconds; when reached the task wraps up and ends. Omitted or 0 = no limit"),
 				"seed_first_intent": map[string]any{"type": "boolean", "description": "Optional: can be enabled for simple tasks to skip the first planning round and start testing directly; default false"},
+				"scope":             scopeSchema(),
 			}, "goal"),
 			Run: s.mcpSpawnTask,
 		},
@@ -400,7 +401,7 @@ func (s *Server) mcpListCompanies(_ context.Context, token *db.APIToken, _ json.
 
 // --- write tools ---
 
-func (s *Server) mcpSpawnTask(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 	var a struct {
 		Goal            string          `json:"goal"`
 		Description     string          `json:"description"`
@@ -411,6 +412,7 @@ func (s *Server) mcpSpawnTask(_ context.Context, token *db.APIToken, in json.Raw
 		ParentRef       json.RawMessage `json:"parent_ref"`
 		TimeoutSeconds  int             `json:"timeout_seconds"`
 		SeedFirstIntent bool            `json:"seed_first_intent"`
+		Scope           json.RawMessage `json:"scope"`
 	}
 	if err := json.Unmarshal(in, &a); err != nil {
 		return actool.Errorf("invalid arguments: " + err.Error()), nil
@@ -432,11 +434,15 @@ func (s *Server) mcpSpawnTask(_ context.Context, token *db.APIToken, in json.Raw
 	if msg := s.mcpCheckCompanyScope(token, a.CompanyIDs, a.Description+" "+a.Goal); msg != "" {
 		return actool.Errorf(msg), nil
 	}
+	if msg := s.mcpCheckScopeOwner(ctx, token, a.Scope); msg != "" {
+		return actool.Errorf(msg), nil
+	}
 	req := createTaskReq{
 		Name: a.Name, Description: a.Description, Goal: a.Goal,
 		CompanyIDs: a.CompanyIDs, CategoryID: a.CategoryID,
 		TimeoutSeconds:  a.TimeoutSeconds,
 		SeedFirstIntent: &a.SeedFirstIntent,
+		Scope:           a.Scope,
 		Remark:          "Created through MCP (access token: " + token.Name + ")",
 	}
 	if id := parseProfileID(a.LLMProfileID); id > 0 {

@@ -78,6 +78,8 @@ type TaskDTO struct {
 	NoResultMinFindings int    `json:"no_result_min_findings"`
 	NoResultMinSeverity string `json:"no_result_min_severity"`
 	StopReason          string `json:"stop_reason"`
+	// Scope is the scope policy of the task. The policy file also applies.
+	Scope json.RawMessage `json:"scope,omitempty"`
 }
 
 type ProxyReconnectDTO struct {
@@ -173,6 +175,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CoverageEnabled:    t.CoverageEnabled,
 		ShareGlobalAssets:  lifecycle.ShareGlobalAssets,
 		WorkerCount:        lifecycle.WorkerCount,
+		Scope:              taskScopeJSON(t),
 
 		NoResultSeconds:     t.NoResultSeconds,
 		NoResultMinFindings: t.NoResultMinFindings,

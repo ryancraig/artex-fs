@@ -86,11 +86,14 @@ package contracts
 	}]
 }
 
+// A host name, an IPv4 address, or "*." and a domain for its subdomains.
+#ScopeHost: string & =~"^(\\*\\.)?[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?$"
+
 #ScopePolicy: {
-	allowed_hosts: [...string & !=""] | *[]
+	allowed_hosts: [...#ScopeHost] | *[]
 	allowed_cidrs: [...string & !=""] | *[]
 	allowed_ports: [...int & >=1 & <=65535] | *[]
-	denied_hosts:  [...string & !=""] | *["metadata.google.internal"]
+	denied_hosts:  [...#ScopeHost] | *["metadata.google.internal"]
 	denied_cidrs:  [...string & !=""] | *["169.254.169.254/32"]
 }
 

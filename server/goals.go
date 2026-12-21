@@ -157,6 +157,9 @@ func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode strin
 		return false, fmt.Errorf("task is being deleted")
 	}
 	defer s.engine.decInflight(t.ID)
+	if err := s.requireTaskScope(t.scope.Load()); err != nil {
+		return false, err
+	}
 	lifecycle := t.lifecycleSnapshot()
 	if scheduled {
 		var managed bool

@@ -3,6 +3,7 @@ package server
 import (
 	"database/sql"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/infrashift/lantern/db"
@@ -13,6 +14,10 @@ import (
 // server test suite so cross-package DELETE cleanup races with db/agent
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
+	// Most tests need a scope, but do not test it. The scope tests set their own.
+	if err := os.Setenv("LANTERN_SCOPE_POLICY", filepath.Join("testdata", "scope.json")); err != nil {
+		panic(err)
+	}
 	dsn, _, err := db.DSN()
 	if err != nil {
 		os.Exit(m.Run())

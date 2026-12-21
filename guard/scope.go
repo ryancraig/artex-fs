@@ -1,14 +1,11 @@
 package guard
 
 import (
-	"encoding/json"
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -20,12 +17,6 @@ const (
 	envScopePolicyPath = "LANTERN_SCOPE_POLICY"
 	maxScopeFileBytes  = 256 << 10
 	maxScopeEntries    = 256
-	maxExtractedURLs   = 32
-)
-
-var (
-	scopeURLRe      = regexp.MustCompile(`(?i)\b(?:https?|ssh|tcp|tls)://[^\s"'<>\]\)]+`)  // semscope: allow(NASA-P10-06) compiled regexp constant
-	scopeHostPortRe = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9._-]{1,120}:\d{1,5})\b`) // semscope: allow(NASA-P10-06) compiled regexp constant
 )
 
 // ScopePolicy mirrors CUE #ScopePolicy for strict PreToolUse target checks.
@@ -38,7 +29,11 @@ type ScopePolicy struct {
 }
 
 // ScopeEnforcer checks target hosts, IPs, and ports against a ScopePolicy.
+// An enforcer from CombineScopes has layers, and a target must pass each layer.
 type ScopeEnforcer struct {
+	layers       []*ScopeEnforcer
+	combined     bool
+	trusted      map[string]bool
 	allowedHosts map[string]bool
 	allowedCIDRs []netip.Prefix
 	allowedPorts map[int]bool
@@ -102,19 +97,10 @@ func LoadScopePolicyFromEnv() (*ScopeEnforcer, error) {
 }
 
 func compileScopePolicy(p ScopePolicy) (*ScopeEnforcer, error) {
-	e := &ScopeEnforcer{
-		allowedHosts: make(map[string]bool, min(len(p.AllowedHosts), maxScopeEntries)),
-		allowedPorts: make(map[int]bool, min(len(p.AllowedPorts), maxScopeEntries)),
-		deniedHosts:  make(map[string]bool, min(len(p.DeniedHosts), maxScopeEntries)),
-	}
-	for i := 0; i < len(p.AllowedHosts) && i < maxScopeEntries; i++ {
-		e.allowedHosts[strings.ToLower(strings.TrimSpace(p.AllowedHosts[i]))] = true
-	}
-	for i := 0; i < len(p.DeniedHosts) && i < maxScopeEntries; i++ {
-		e.deniedHosts[strings.ToLower(strings.TrimSpace(p.DeniedHosts[i]))] = true
-	}
-	for i := 0; i < len(p.AllowedPorts) && i < maxScopeEntries; i++ {
-		e.allowedPorts[p.AllowedPorts[i]] = true
+	for _, size := range []int{len(p.AllowedHosts), len(p.AllowedCIDRs), len(p.AllowedPorts), len(p.DeniedHosts), len(p.DeniedCIDRs)} {
+		if size > maxScopeEntries {
+			return nil, fmt.Errorf("a scope policy list has %d entries, and the maximum is %d", size, maxScopeEntries)
+		}
 	}
 	allowedCIDRs, err := parsePrefixes(p.AllowedCIDRs)
 	if err != nil {
@@ -124,16 +110,99 @@ func compileScopePolicy(p ScopePolicy) (*ScopeEnforcer, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.allowedCIDRs = allowedCIDRs
-	e.deniedCIDRs = deniedCIDRs
+	e := &ScopeEnforcer{
+		allowedHosts: hostSet(p.AllowedHosts),
+		allowedPorts: make(map[int]bool, len(p.AllowedPorts)),
+		deniedHosts:  hostSet(p.DeniedHosts),
+		allowedCIDRs: allowedCIDRs,
+		deniedCIDRs:  deniedCIDRs,
+	}
+	for _, port := range p.AllowedPorts {
+		e.allowedPorts[port] = true
+	}
 	assert.That(e.deniedHosts != nil && e.allowedHosts != nil, "scope host maps must be initialized")
-	assert.That(e.allowedPorts != nil, "scope port map must be initialized")
+	assert.That(len(e.allowedPorts) <= maxScopeEntries, "scope port map must stay bounded")
 	return e, nil
 }
 
+func hostSet(raw []string) map[string]bool {
+	assert.That(len(raw) <= maxScopeEntries, "scope host list exceeds cap")
+	out := make(map[string]bool, len(raw))
+	for _, host := range raw {
+		out[normalizeHost(host)] = true
+	}
+	assert.That(len(out) <= len(raw), "host set cannot grow")
+	return out
+}
+
+func normalizeHost(host string) string {
+	out := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	out = strings.TrimSuffix(out, ".")
+	assert.That(len(out) <= len(host), "normalized host cannot grow")
+	return out
+}
+
+// matchHost reports if set has host, or a "*." entry for a parent of host.
+func matchHost(host string, set map[string]bool) bool {
+	assert.That(host != "", "host must not be empty")
+	if set[host] {
+		return true
+	}
+	rest := host
+	for range strings.Count(host, ".") {
+		_, parent, found := strings.Cut(rest, ".")
+		if !found {
+			return false
+		}
+		if set["*."+parent] {
+			return true
+		}
+		rest = parent
+	}
+	assert.That(!set[host], "an exact match must return early")
+	return false
+}
+
+// CombineScopes returns an enforcer that applies each policy that is not nil.
+// It refuses each target when no policy has an allowed host or CIDR. Trusted
+// entries are Lantern services, in the form "host", "*.domain" or "host:port".
+func CombineScopes(trusted []string, policies ...*ScopeEnforcer) *ScopeEnforcer {
+	assert.That(len(policies) <= maxScopeEntries, "scope policy count exceeds cap")
+	e := &ScopeEnforcer{combined: true, trusted: make(map[string]bool, len(trusted))}
+	for _, policy := range policies {
+		if policy != nil {
+			e.layers = append(e.layers, policy)
+		}
+	}
+	for _, entry := range trusted {
+		if host := normalizeHost(entry); host != "" {
+			e.trusted[host] = true
+		}
+	}
+	assert.That(len(e.layers) <= len(policies), "layer count cannot grow")
+	return e
+}
+
+// HasTargets reports if a policy names an allowed host or CIDR.
+func (e *ScopeEnforcer) HasTargets() bool {
+	if e == nil {
+		return false
+	}
+	if !e.combined {
+		return len(e.allowedHosts) > 0 || len(e.allowedCIDRs) > 0
+	}
+	for _, layer := range e.layers {
+		assert.That(!layer.combined, "a scope layer must not have layers")
+		if len(layer.allowedHosts) > 0 || len(layer.allowedCIDRs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func parsePrefixes(raw []string) ([]netip.Prefix, error) {
-	assert.That(maxScopeEntries > 0, "maxScopeEntries must be positive")
-	out := make([]netip.Prefix, 0, min(len(raw), maxScopeEntries))
+	assert.That(len(raw) <= maxScopeEntries, "CIDR input exceeds cap")
+	out := make([]netip.Prefix, 0, len(raw))
 	for i := 0; i < len(raw) && i < maxScopeEntries; i++ {
 		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw[i]))
 		if err != nil {
@@ -150,12 +219,35 @@ func (e *ScopeEnforcer) CheckTarget(host string, port int) string {
 	if e == nil {
 		return ""
 	}
-	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	h := normalizeHost(host)
 	if h == "" {
 		return ""
 	}
-	assert.That(port >= 0 && port <= 65535, "port must be in valid TCP/UDP range")
-	if e.deniedHosts[h] {
+	if port < 0 || port > 65535 {
+		return fmt.Sprintf("port %d is not valid", port)
+	}
+	if !e.combined {
+		return e.checkLayer(h, port)
+	}
+	if matchHost(h, e.trusted) || e.trusted[h+":"+strconv.Itoa(port)] {
+		return ""
+	}
+	if !e.HasTargets() {
+		return "no scope policy names an allowed host or CIDR, so each target is refused"
+	}
+	for _, layer := range e.layers {
+		assert.That(layer != nil, "scope layer must not be nil")
+		if reason := layer.checkLayer(h, port); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func (e *ScopeEnforcer) checkLayer(h string, port int) string {
+	assert.That(e != nil && !e.combined, "checkLayer needs a single policy")
+	assert.That(h != "", "normalized host must not be empty")
+	if matchHost(h, e.deniedHosts) {
 		return fmt.Sprintf("host %q is explicitly denied by scope policy", h)
 	}
 	addr, isIP := parseIPAddr(h)
@@ -168,93 +260,69 @@ func (e *ScopeEnforcer) CheckTarget(host string, port int) string {
 	if len(e.allowedHosts) == 0 && len(e.allowedCIDRs) == 0 {
 		return ""
 	}
-	if e.allowedHosts[h] || (isIP && matchPrefix(addr, e.allowedCIDRs)) {
+	if matchHost(h, e.allowedHosts) || (isIP && matchPrefix(addr, e.allowedCIDRs)) {
 		return ""
 	}
-	assert.That(h != "", "normalized host must not be empty")
 	return fmt.Sprintf("target host %q is outside allowed scope policy", h)
 }
 
-// CheckToolInput inspects URLs and host:port targets in tool inputs before the tool runs.
-func (e *ScopeEnforcer) CheckToolInput(toolName string, input []byte) (blocked bool, reason string) {
-	if e == nil {
-		return false, ""
+// CheckResolvedIP returns a denial reason when a DNS answer is in a denied CIDR.
+func (e *ScopeEnforcer) CheckResolvedIP(addr netip.Addr) string {
+	if e == nil || !addr.IsValid() {
+		return ""
 	}
-	assert.That(maxExtractedURLs > 0, "maxExtractedURLs must be positive")
-	corpus := extractScopeCorpus(toolName, input)
-	if corpus == "" {
-		return false, ""
+	layers := e.layers
+	if !e.combined {
+		layers = []*ScopeEnforcer{e}
 	}
-	if blocked, reason = e.checkExtractedURLs(corpus); blocked {
-		return true, reason
-	}
-	if blocked, reason = e.checkExtractedHostPorts(corpus); blocked {
-		return true, reason
-	}
-	assert.That(!blocked, "allowed input must not report blocked")
-	return false, ""
-}
-
-func (e *ScopeEnforcer) checkExtractedURLs(corpus string) (blocked bool, reason string) {
-	assert.That(e != nil, "scope enforcer must not be nil")
-	urls := scopeURLRe.FindAllString(corpus, maxExtractedURLs)
-	assert.That(len(urls) <= maxExtractedURLs, "extracted URL count exceeds cap")
-	for i := 0; i < len(urls); i++ {
-		u, err := url.Parse(strings.TrimRight(urls[i], ".,;:)"))
-		if err != nil || u.Hostname() == "" {
-			continue
-		}
-		port := parseURLPort(u)
-		if reason = e.CheckTarget(u.Hostname(), port); reason != "" {
-			return true, reason
+	assert.That(len(layers) <= maxScopeEntries, "scope layer count exceeds cap")
+	for _, layer := range layers {
+		if matchPrefix(addr.Unmap(), layer.deniedCIDRs) {
+			return fmt.Sprintf("IP %s is inside a denied CIDR range", addr)
 		}
 	}
-	return false, ""
-}
-
-func (e *ScopeEnforcer) checkExtractedHostPorts(corpus string) (blocked bool, reason string) {
-	assert.That(e != nil, "scope enforcer must not be nil")
-	matches := scopeHostPortRe.FindAllStringSubmatch(corpus, maxExtractedURLs)
-	assert.That(len(matches) <= maxExtractedURLs, "extracted host:port count exceeds cap")
-	for i := 0; i < len(matches); i++ {
-		if len(matches[i]) != 2 {
-			continue
-		}
-		host, portStr, err := net.SplitHostPort(matches[i][1])
-		if err != nil {
-			continue
-		}
-		port, perr := strconv.Atoi(portStr)
-		if perr != nil || port < 1 || port > 65535 {
-			continue
-		}
-		if reason = e.CheckTarget(host, port); reason != "" {
-			return true, reason
-		}
-	}
-	return false, ""
-}
-
-func extractScopeCorpus(toolName string, input []byte) string {
-	assert.That(toolName != "", "toolName must not be empty")
-	switch toolName {
-	case "Bash", "shell_open":
-		var in struct {
-			Command string `json:"command"`
-		}
-		if json.Unmarshal(input, &in) == nil {
-			return in.Command
-		}
-	case "WebFetch", "deepseek_fetch":
-		var in struct {
-			URL string `json:"url"`
-		}
-		if json.Unmarshal(input, &in) == nil {
-			return in.URL
-		}
-	}
-	assert.That(toolName != "", "toolName must remain non-empty")
 	return ""
+}
+
+// checkPrefix returns a denial reason unless each address of prefix is in scope.
+func (e *ScopeEnforcer) checkPrefix(prefix netip.Prefix) string {
+	assert.That(e != nil, "scope enforcer must not be nil")
+	assert.That(prefix.IsValid(), "prefix must be valid")
+	if prefix.IsSingleIP() {
+		return e.CheckTarget(prefix.Addr().String(), 0)
+	}
+	if !e.HasTargets() {
+		return "no scope policy names an allowed host or CIDR, so each target is refused"
+	}
+	layers := e.layers
+	if !e.combined {
+		layers = []*ScopeEnforcer{e}
+	}
+	for _, layer := range layers {
+		for _, denied := range layer.deniedCIDRs {
+			if denied.Overlaps(prefix) {
+				return fmt.Sprintf("range %s overlaps the denied range %s", prefix, denied)
+			}
+		}
+		if len(layer.allowedHosts) == 0 && len(layer.allowedCIDRs) == 0 {
+			continue
+		}
+		if !containsPrefix(layer.allowedCIDRs, prefix) {
+			return fmt.Sprintf("range %s is outside allowed scope policy", prefix)
+		}
+	}
+	return ""
+}
+
+func containsPrefix(allowed []netip.Prefix, prefix netip.Prefix) bool {
+	assert.That(prefix.IsValid(), "prefix must be valid")
+	assert.That(len(allowed) <= maxScopeEntries, "prefix count exceeds cap")
+	for _, candidate := range allowed {
+		if candidate.Bits() <= prefix.Bits() && candidate.Contains(prefix.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseIPAddr(host string) (addr netip.Addr, ok bool) {

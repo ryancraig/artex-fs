@@ -115,6 +115,10 @@ func (s *Server) sendRepeater(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.repeaterCheckScope(target.origin); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
 
 	timeoutMs := in.TimeoutMs
 	if timeoutMs <= 0 {
@@ -197,6 +201,9 @@ func (s *Server) sendRepeater(w http.ResponseWriter, r *http.Request) {
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("too many redirects")
+			}
+			if err := s.repeaterCheckScope(next.URL); err != nil {
+				return err
 			}
 			if err := repeaterCheckURL(next.URL); err != nil {
 				return err

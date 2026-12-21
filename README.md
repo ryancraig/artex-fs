@@ -45,12 +45,12 @@ You need Docker Engine with Compose v2, 5 GB of free disk and an API key for an 
      -d '{"username":"LANTERN","password":"<your password>"}' | jq -r .token)
    ```
 
-6. Create a task:
+6. Create a task. The `scope` names the systems that you have permission to test. Lantern refuses a task that has no scope:
 
    ```bash
    curl -s http://127.0.0.1:8787/api/tasks -H "Authorization: Bearer $TOKEN" \
      -H 'Content-Type: application/json' \
-     -d '{"name":"staging check","goal":"Find access control issues in https://staging.example.com"}'
+     -d '{"name":"staging check","goal":"Find access control issues in https://staging.example.com","scope":{"allowed_hosts":["staging.example.com"]}}'
    ```
 
 7. Export the results:
@@ -61,6 +61,21 @@ You need Docker Engine with Compose v2, 5 GB of free disk and an API key for an 
    ```
 
 Run `make down` to stop the stack. This command keeps your data.
+
+## Scope
+
+Each task needs a scope with an allowed host or CIDR range:
+
+| Field | Contents |
+| --- | --- |
+| `allowed_hosts` | Host names. `*.example.com` permits each subdomain of `example.com` |
+| `allowed_cidrs` | IP ranges |
+| `allowed_ports` | Ports. An empty list permits each port |
+| `denied_hosts`, `denied_cidrs` | Targets that the task must not use |
+
+Set `LANTERN_SCOPE_POLICY` to a JSON file with the same fields to limit all tasks. If a task has its own scope, a target must agree with both. Use `PUT /api/tasks/{id}/scope-policy` to change the scope of a task.
+
+Lantern checks the scope before each tool call, and also in the recording proxy, the Repeater and the asset probes. A script can hide a target from these checks. For firewall rules that a script cannot go around, set `LANTERN_EGRESS_CIDRS` and `LANTERN_EGRESS_HOSTS` in `.env.safe`, and start the stack with [docker-compose.restricted.yml](docker-compose.restricted.yml).
 
 ## How it works
 

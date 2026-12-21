@@ -216,6 +216,7 @@ func TestRepeaterClosesIdleConnections(t *testing.T) {
 			payload := map[string]any{"url": srv.URL, "use_recording_proxy": false, "insecure_skip_verify": true}
 			if mode == "global proxy" || mode == "recording proxy fallback" {
 				s.m = &Manager{globalProxy: srv.URL}
+				s.m.loadFileScope()
 				payload["url"] = "http://target.example/"
 				if mode == "recording proxy fallback" {
 					delete(payload, "use_recording_proxy")
@@ -518,6 +519,7 @@ func TestRepeaterPreservesRawRequestTarget(t *testing.T) {
 	// Plain HTTP through an HTTP proxy must retain proxy-form absolute URI for both normal and opaque raw paths.
 	proxyAddr, proxyLines := startRawWireCaptureServer(t)
 	proxiedServer := &Server{m: &Manager{globalProxy: "http://" + proxyAddr}}
+	proxiedServer.m.loadFileScope()
 	for _, target := range []string{"/item?id=1'", "/a\\b?id=1'"} {
 		t.Run("h1-proxy/"+target, func(t *testing.T) {
 			rawURL := "http://target.example" + target

@@ -45,6 +45,23 @@ package contracts
 	no_result_min_severity?: "" | #Severity
 	parent_ref?:             string
 	intercept_rules?:        [..._]
+	plan_heartbeat_seconds?: int & >=0
+	schedule?:               #ScheduleRequest
+	scope?:                  #ScopePolicy
+}
+
+#ScheduleRequest: {
+	name?:              string
+	enabled?:           bool | null
+	timezone_mode?:     string
+	schedule_type?:     string
+	run_date?:          string
+	end_date?:          string
+	weekdays?:          null | [...int & >=1 & <=7]
+	start_time?:        string
+	end_time?:          string
+	start_immediately?: bool
+	task_ids?:          null | [...int & >0]
 }
 
 #MCPRPCRequest: {
@@ -64,6 +81,7 @@ package contracts
 	parent_ref?:        string
 	timeout_seconds?:   int & >=0
 	seed_first_intent?: bool
+	scope?:             #ScopePolicy
 }
 
 #MCPTaskIDInput: {

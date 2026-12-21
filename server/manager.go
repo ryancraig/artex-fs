@@ -83,6 +83,8 @@ type Task struct {
 	RunSegmentStartedAt  int64                  `json:"run_segment_started_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
+	scope                atomic.Pointer[taskScope]
+	scopeUsedAt          atomic.Int64 // Unix time of the last tool call
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
@@ -309,6 +311,8 @@ type Manager struct {
 	globalProxy         string
 	proxyPool           *proxyPoolState
 	forwardProxy        *dynamicForwardProxy
+	fileScope           *guard.ScopeEnforcer
+	fileScopeErr        error
 	proxyPoolConfigured atomic.Bool
 }
 
@@ -653,8 +657,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m.loadFileScope()
 	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
 		m.forwardProxy = fp
+		fp.scope = m
 		// An empty runtime route means direct egress, even when the persisted
 		// pool still contains disabled or blank entries.
 		fp.direct = func() bool { return strings.TrimSpace(m.GlobalProxy()) == "" }
@@ -675,6 +681,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			tr.SetTargetChecker(m)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -1215,7 +1222,7 @@ func unixNanoOrZero(t *time.Time) int64 {
 }
 
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
-	return &Task{
+	t := &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
 		Remark:     pt.Remark,
@@ -1238,6 +1245,13 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		ActiveRunSeconds: pt.ActiveRunSeconds, RunSegmentStartedAt: unixOrZero(pt.RunSegmentStartedAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
+	scope, err := parseTaskScope(pt.ScopePolicy)
+	if err != nil {
+		log.Printf("[scope] task %d: %v", pt.ID, err)
+		return t
+	}
+	t.scope.Store(scope)
+	return t
 }
 
 // UpdateTaskMetadata changes task metadata, asset visibility, and worker policy
@@ -1291,6 +1305,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t.Guard.SetScopeSource(m)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1491,6 +1506,7 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t.Guard.SetScopeSource(m)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

@@ -65,7 +65,7 @@ doc-lint:
 
 ## shellcheck: lint repository shell scripts
 shellcheck:
-	$(SHELLCHECK) -x scripts/*.sh
+	$(SHELLCHECK) -x scripts/*.sh deploy/egress/*.sh
 
 ## wiki: validate the OKF wiki schema and conformance
 wiki:

@@ -727,20 +727,24 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	if _, err := mcpCallTool(t, scoped, "list_companies", map[string]any{}, &companies); err != nil || len(companies.Companies) != 1 {
 		t.Fatalf("restricted list_companies=%+v err=%v", companies, err)
 	}
+	scope := map[string]any{"allowed_hosts": []string{inScope}}
+	otherScope := map[string]any{"allowed_hosts": []string{inScope, outOfScope}}
 	for name, args := range map[string]map[string]any{
-		"no company":       {"goal": "test https://" + inScope},
-		"other company":    {"goal": "test https://" + inScope, "company_ids": []int64{otherID}},
-		"target elsewhere": {"goal": "test https://" + outOfScope, "company_ids": []int64{allowedID}},
-		"hidden parent":    {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "parent_ref": child.TaskID},
+		"no scope":         {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}},
+		"other scope":      {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "scope": otherScope},
+		"no company":       {"goal": "test https://" + inScope, "scope": scope},
+		"other company":    {"goal": "test https://" + inScope, "company_ids": []int64{otherID}, "scope": scope},
+		"target elsewhere": {"goal": "test https://" + outOfScope, "company_ids": []int64{allowedID}, "scope": scope},
+		"hidden parent":    {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "parent_ref": child.TaskID, "scope": scope},
 	} {
 		if _, err := spawn(scoped, args); err == nil {
 			t.Errorf("restricted token: %s accepted", name)
 		}
 	}
-	if _, err := spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{allowedID}}); err != nil {
+	if _, err := spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "scope": scope}); err != nil {
 		t.Fatalf("restricted spawn in scope: %v", err)
 	}
-	if _, err := spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{allowedID}}); err == nil || !strings.Contains(err.Error(), "unfinished") {
+	if _, err := spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "scope": scope}); err == nil || !strings.Contains(err.Error(), "unfinished") {
 		t.Fatalf("active-task quota not enforced: %v", err)
 	}
 

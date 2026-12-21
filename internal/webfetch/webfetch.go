@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	maxFetchBytes    = 2 << 20
-	maxCACertBytes   = 2 << 20
-	maxOutputChars   = 50000
-	maxHTMLWalkNodes = 100000
-	maxReconLinks    = 100
-	fetchTimeout     = 30 * time.Second
+	maxFetchBytes     = 2 << 20
+	maxCACertBytes    = 2 << 20
+	maxOutputChars    = 50000
+	maxHTMLWalkNodes  = 100000
+	maxReconLinks     = 100
+	maxFetchRedirects = 10
+	fetchTimeout      = 30 * time.Second
 )
 
 var (
@@ -77,10 +78,24 @@ func newFetchClient(cfg actool.WebFetchConfig) *http.Client {
 		}
 	}
 	applyFetchTLS(tr, cfg)
-	client := &http.Client{Transport: tr}
+	client := &http.Client{Transport: tr, CheckRedirect: sameHostRedirect}
 	assert.That(client.Transport != nil, "fetch client transport must not be nil")
 	assert.That(tr != nil, "transport must not be nil")
 	return client
+}
+
+// sameHostRedirect stops at a redirect to a different host. The model gets the
+// new address and can ask for it, so the scope guard sees each host.
+func sameHostRedirect(next *http.Request, via []*http.Request) error {
+	assert.That(next != nil && next.URL != nil, "redirect request must have a URL")
+	assert.That(len(via) > 0, "a redirect must have a first request")
+	if len(via) >= maxFetchRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxFetchRedirects)
+	}
+	if !strings.EqualFold(next.URL.Host, via[0].URL.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 func applyFetchTLS(tr *http.Transport, cfg actool.WebFetchConfig) {
@@ -246,6 +261,9 @@ func (f *fetcher) doWithFallback(ctx context.Context, targetURL, userAgent strin
 
 func formatFetchResponse(resp *http.Response, targetURL string, extract bool) actool.Result {
 	assert.That(resp != nil && resp.Body != nil, "HTTP response and body must not be nil")
+	if location, err := resp.Location(); err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return actool.Text(fmt.Sprintf("%s redirects to a different host: %s. Call WebFetch with that URL if it is in scope.", targetURL, location))
+	}
 	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxFetchBytes))
 	if rerr != nil {
 		return actool.Errorf("Error reading response: " + rerr.Error())

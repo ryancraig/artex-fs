@@ -37,7 +37,7 @@ func runUserAgentCase(t *testing.T, ua string) {
 	if ua != "" {
 		flow.Request.Header.Set("User-Agent", ua)
 	}
-	(&sink{}).Requestheaders(flow)
+	(&sink{t: &Traffic{}}).Requestheaders(flow)
 	// go-mitmproxy rebuilds the outbound request from each header value.
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, http.NoBody)
 	if err != nil {
