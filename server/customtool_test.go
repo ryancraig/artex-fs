@@ -18,7 +18,7 @@ func TestRenderTemplateCommand(t *testing.T) {
 	got := renderTemplate("nmap -p {ports} {target}", map[string]any{
 		"target": "10.0.0.1; rm -rf /", // injection attempt → must be single-quoted
 		"ports":  []any{80.0, 443.0},
-	}, shellQuote)
+	}, true)
 	if !strings.Contains(got, `'10.0.0.1; rm -rf /'`) {
 		t.Fatalf("target not shell-quoted: %q", got)
 	}
@@ -31,8 +31,8 @@ func TestRenderTemplateCommand(t *testing.T) {
 }
 
 func TestRenderTemplateHTTP(t *testing.T) {
-	// http: identity (no shell quoting) — raw substitution into url/body.
-	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
+	// http: no shell quotes — raw substitution into url/body.
+	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, false)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"sort"
 	"strconv"
@@ -17,13 +18,15 @@ import (
 	"github.com/infrashift/lantern/report"
 )
 
-// This file is the allowlist of tools the MCP server exposes. Only the tools listed here can be
-// called by external agents. Creating or editing custom tools, MCP servers and skills, reading or
-// writing workspace files, LLM keys and system settings are never exposed, because they amount
-// to remote code execution or key access.
+// This file is the allowlist of the tools that the MCP server shows. External
+// agents can call only the tools in this list. The server never shows tools that
+// create or edit custom tools, MCP servers or skills. It also never shows tools
+// that read or write workspace files, LLM keys or system settings. Such tools
+// let a caller run code on the server or get the keys.
 //
-// A token restricted to companies can only see and control tasks whose associated companies are
-// all within its allowed set; to it, every other task appears not to exist.
+// A token with a company limit can see and control only the tasks whose
+// companies are all in its permitted set. For that token, all other tasks do
+// not exist.
 
 const mcpInstructions = "Lantern is an automated penetration-testing platform. Creating a task launches real security testing against the target and must only be done for authorized targets. " +
 	"Lantern has no separate notion of a \"project\": tasks are grouped by company and by task category. " +
@@ -40,10 +43,16 @@ type mcpTool struct {
 	// NoResultContract is true for plain text, and for a report that its own
 	// package compares with a contract.
 	NoResultContract bool
-	Run              func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error)
+	Run              func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) // semscope: allow(NASA-P10-09) the tool table maps each MCP tool name to its handler
 }
 
+// mcpTools returns the tools that the MCP server shows, in their list order.
 func (s *Server) mcpTools() []mcpTool {
+	return append(s.mcpReadTools(), s.mcpWriteTools()...)
+}
+
+// mcpReadTools returns the MCP tools that only read.
+func (s *Server) mcpReadTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name: "list_tasks", Scope: db.APIScopeRead,
@@ -54,14 +63,7 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "get_task", Scope: db.APIScopeRead,
 			Description: "Show the progress of one task: status, run duration, completed goals, running workers, finding counts by severity, and the pause/stop reason. Use it to poll task progress. " + mcpUntrustedNote,
-			Run: func(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
-				t, failure := s.mcpTask(token, in)
-				if t == nil {
-					return failure, nil
-				}
-				metrics, _ := s.m.PG().TaskListMetricsAll()
-				return jsonResult(s.mcpTaskRow(t, metrics, true))
-			},
+			Run:         s.mcpGetTask,
 		},
 		{
 			Name: "get_task_graph", Scope: db.APIScopeRead,
@@ -91,17 +93,7 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "list_task_categories", Scope: db.APIScopeRead,
 			Description: "List task categories (id, name, task count). Use category_id to categorize a new task.",
-			Run: func(context.Context, *db.APIToken, json.RawMessage) (actool.Result, error) {
-				categories, err := s.m.pg.ListTaskCategories()
-				if err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				out := make([]map[string]any, 0, len(categories))
-				for _, c := range categories {
-					out = append(out, map[string]any{"id": c.ID, "name": c.Name, "task_count": c.TaskCount})
-				}
-				return jsonResult(map[string]any{"categories": out})
-			},
+			Run:         s.mcpListTaskCategories,
 		},
 		{
 			Name: "list_llm_profiles", Scope: db.APIScopeRead,
@@ -110,6 +102,12 @@ func (s *Server) mcpTools() []mcpTool {
 				return s.toolListLLMProfiles().Call(ctx, in, nil)
 			},
 		},
+	}
+}
+
+// mcpWriteTools returns the MCP tools that create or control tasks.
+func (s *Server) mcpWriteTools() []mcpTool {
+	return []mcpTool{
 		{
 			Name: "spawn_task", Scope: db.APIScopeTaskCreate,
 			Description: "Create a task and start it immediately; returns task_id. The task launches real security testing against the target and must only be used for authorized targets. " +
@@ -149,9 +147,9 @@ func mcpCompanyAllowed(token *db.APIToken, id int64) bool {
 	return false
 }
 
-// mcpTaskVisible reports whether the token may see and control the task. An
-// unrestricted token sees everything; a company-restricted one sees only tasks
-// whose companies all fall inside its allowed set.
+// mcpTaskVisible tells if the token can see and control the task. A token with
+// no company limit sees all tasks. A token with a company limit sees only the
+// tasks whose companies are all in its permitted set.
 func mcpTaskVisible(token *db.APIToken, t *Task) bool {
 	if len(token.CompanyIDs) == 0 {
 		return true
@@ -168,7 +166,7 @@ func mcpTaskVisible(token *db.APIToken, t *Task) bool {
 	return true
 }
 
-// mcpLookupTask resolves a task id the token is allowed to see.
+// mcpLookupTask finds the task of a task id that the token can see.
 func (s *Server) mcpLookupTask(token *db.APIToken, raw string) (*Task, bool) {
 	id, ok := canonicalTaskID(strings.TrimSpace(raw))
 	if !ok {
@@ -181,14 +179,16 @@ func (s *Server) mcpLookupTask(token *db.APIToken, raw string) (*Task, bool) {
 	return t, true
 }
 
-// mcpTask reads task_id (string or number) from the arguments. On failure the
-// task is nil and the result explains why; a task hidden from the token is
-// reported exactly like a missing one.
+// mcpTask reads task_id (string or number) from the arguments. On a failure the
+// task is nil and the result tells why. The result for a task that the token
+// cannot see is the same as for a task that is not there.
 func (s *Server) mcpTask(token *db.APIToken, in json.RawMessage) (*Task, actool.Result) {
 	var head struct {
 		TaskID json.RawMessage `json:"task_id"`
 	}
-	_ = json.Unmarshal(in, &head)
+	if err := json.Unmarshal(in, &head); err != nil {
+		return nil, mcpInvalidArgs(err)
+	}
 	raw := mcpIDString(head.TaskID)
 	if raw == "" {
 		return nil, actool.Errorf("task_id is required")
@@ -213,14 +213,32 @@ func mcpIDString(raw json.RawMessage) string {
 	return ""
 }
 
-// mcpDelegate runs an existing per-task orchestration tool once access is checked.
+// mcpInvalidArgs returns the tool result for arguments that do not decode.
+func mcpInvalidArgs(err error) actool.Result {
+	return actool.Errorf("invalid arguments: " + err.Error())
+}
+
+// mcpDelegate runs a per-task tool of the orchestrator after the access check.
 func (s *Server) mcpDelegate(ctx context.Context, token *db.APIToken, in json.RawMessage, tool actool.CoreTool) (actool.Result, error) {
 	t, failure := s.mcpTask(token, in)
 	if t == nil {
 		return failure, nil
 	}
-	args, _ := json.Marshal(map[string]any{"task_id": t.ID})
+	args, err := json.Marshal(map[string]any{"task_id": t.ID})
+	if err != nil {
+		return actool.Result{}, fmt.Errorf("encode task id arguments: %w", err)
+	}
 	return tool.Call(ctx, args, nil)
+}
+
+// mcpTaskMetrics returns the list metrics of all tasks. When they do not load,
+// it logs the error and returns no metrics.
+func (s *Server) mcpTaskMetrics() map[int64]db.TaskListMetrics {
+	metrics, err := s.m.PG().TaskListMetricsAll()
+	if err != nil {
+		log.Printf("[mcp] load task metrics: %v", err)
+	}
+	return metrics
 }
 
 // --- read tools ---
@@ -270,15 +288,40 @@ func (s *Server) mcpTaskRow(t *Task, metrics map[int64]db.TaskListMetrics, detai
 	return row
 }
 
-func (s *Server) mcpListTasks(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
-	var a struct {
-		CompanyID  int64  `json:"company_id"`
-		CategoryID int64  `json:"category_id"`
-		Status     string `json:"status"`
-		Limit      int    `json:"limit"`
+// mcpGetTask returns the progress of one task.
+func (s *Server) mcpGetTask(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+	t, failure := s.mcpTask(token, in)
+	if t == nil {
+		return failure, nil
 	}
+	return jsonResult(s.mcpTaskRow(t, s.mcpTaskMetrics(), true))
+}
+
+// mcpListTaskCategories returns all task categories.
+func (s *Server) mcpListTaskCategories(context.Context, *db.APIToken, json.RawMessage) (actool.Result, error) {
+	categories, err := s.m.pg.ListTaskCategories()
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	out := make([]map[string]any, 0, len(categories))
+	for _, c := range categories {
+		out = append(out, map[string]any{"id": c.ID, "name": c.Name, "task_count": c.TaskCount})
+	}
+	return jsonResult(map[string]any{"categories": out})
+}
+
+// mcpListTasksArgs holds the arguments of list_tasks.
+type mcpListTasksArgs struct {
+	CompanyID  int64  `json:"company_id"`
+	CategoryID int64  `json:"category_id"`
+	Status     string `json:"status"`
+	Limit      int    `json:"limit"`
+}
+
+func (s *Server) mcpListTasks(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+	var a mcpListTasksArgs
 	if err := json.Unmarshal(in, &a); err != nil {
-		return actool.Errorf("invalid arguments: " + err.Error()), nil
+		return mcpInvalidArgs(err), nil
 	}
 	if a.Limit <= 0 {
 		a.Limit = 100
@@ -287,43 +330,53 @@ func (s *Server) mcpListTasks(_ context.Context, token *db.APIToken, in json.Raw
 	wantStatus := strings.ToLower(strings.TrimSpace(a.Status))
 	matched := make([]*Task, 0)
 	for _, t := range s.m.List() {
-		if !mcpTaskVisible(token, t) {
-			continue
+		if mcpTaskVisible(token, t) && s.mcpTaskMatches(t, a, wantStatus) {
+			matched = append(matched, t)
 		}
-		lifecycle := t.lifecycleSnapshot()
-		if a.CompanyID > 0 {
-			found := false
-			for _, id := range lifecycle.CompanyIDs {
-				found = found || id == a.CompanyID
-			}
-			if !found {
-				continue
-			}
-		}
-		if a.CategoryID > 0 && (lifecycle.CategoryID == nil || *lifecycle.CategoryID != a.CategoryID) {
-			continue
-		}
-		if wantStatus != "" && s.resolvedTaskStatusFromSnapshot(t, lifecycle) != wantStatus {
-			continue
-		}
-		matched = append(matched, t)
 	}
-	// Manager.List puts pinned tasks first; an external caller wants plain recency.
+	// Manager.List puts pinned tasks first. An external caller wants the newest first.
 	sort.SliceStable(matched, func(i, j int) bool {
-		a, _ := strconv.ParseInt(matched[i].ID, 10, 64)
-		b, _ := strconv.ParseInt(matched[j].ID, 10, 64)
-		return a > b
+		return mcpTaskNumber(matched[i].ID) > mcpTaskNumber(matched[j].ID)
 	})
 	total := len(matched)
 	if total > a.Limit {
 		matched = matched[:a.Limit]
 	}
-	metrics, _ := s.m.PG().TaskListMetricsAll()
+	metrics := s.mcpTaskMetrics()
 	rows := make([]map[string]any, 0, len(matched))
 	for _, t := range matched {
 		rows = append(rows, s.mcpTaskRow(t, metrics, false))
 	}
 	return jsonResult(map[string]any{"tasks": rows, "total": total, "truncated": total > len(rows)})
+}
+
+// mcpTaskMatches tells if t matches the company, category and status filters
+// of list_tasks.
+func (s *Server) mcpTaskMatches(t *Task, a mcpListTasksArgs, wantStatus string) bool {
+	lifecycle := t.lifecycleSnapshot()
+	if a.CompanyID > 0 {
+		found := false
+		for _, id := range lifecycle.CompanyIDs {
+			found = found || id == a.CompanyID
+		}
+		if !found {
+			return false
+		}
+	}
+	if a.CategoryID > 0 && (lifecycle.CategoryID == nil || *lifecycle.CategoryID != a.CategoryID) {
+		return false
+	}
+	return wantStatus == "" || s.resolvedTaskStatusFromSnapshot(t, lifecycle) == wantStatus
+}
+
+// mcpTaskNumber returns the number of a task id, or 0 for an id that is not a
+// number.
+func mcpTaskNumber(id string) int64 {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // mcpGetTaskGraph returns the overview of one task. The overview also has a
@@ -333,13 +386,22 @@ func (s *Server) mcpGetTaskGraph(ctx context.Context, token *db.APIToken, in jso
 	if err != nil || result.IsError || len(token.CompanyIDs) == 0 {
 		return result, err
 	}
-	var overview map[string]json.RawMessage
+	overview, msg := s.mcpVisibleOverview(token, result.Flatten())
+	if msg != "" {
+		return actool.Errorf(msg), nil
+	}
+	return jsonResult(overview)
+}
+
+// mcpVisibleOverview decodes a task overview and keeps only the linked tasks
+// that the token can see. On a failure it returns a message for the caller.
+func (s *Server) mcpVisibleOverview(token *db.APIToken, flat string) (overview map[string]json.RawMessage, msg string) {
 	var related []json.RawMessage
-	if err := json.Unmarshal([]byte(result.Flatten()), &overview); err != nil {
-		return actool.Errorf("failed to parse the task overview"), nil
+	if err := json.Unmarshal([]byte(flat), &overview); err != nil {
+		return nil, "failed to parse the task overview"
 	}
 	if err := json.Unmarshal(overview["related_tasks"], &related); err != nil {
-		return actool.Errorf("failed to parse the linked tasks"), nil
+		return nil, "failed to parse the linked tasks"
 	}
 	visible := make([]json.RawMessage, 0, len(related))
 	for _, raw := range related {
@@ -347,29 +409,41 @@ func (s *Server) mcpGetTaskGraph(ctx context.Context, token *db.APIToken, in jso
 			TaskID int64 `json:"source_task_id"`
 		}
 		if err := json.Unmarshal(raw, &item); err != nil {
-			return actool.Errorf("failed to parse a linked task"), nil
+			return nil, "failed to parse a linked task"
 		}
 		if _, ok := s.mcpLookupTask(token, strconv.FormatInt(item.TaskID, 10)); ok {
 			visible = append(visible, raw)
 		}
 	}
-	if overview["related_tasks"], err = json.Marshal(visible); err != nil {
-		return actool.Errorf("failed to encode the linked tasks"), nil
+	encoded, err := json.Marshal(visible)
+	if err != nil {
+		return nil, "failed to encode the linked tasks"
 	}
-	return jsonResult(overview)
+	overview["related_tasks"] = encoded
+	return overview, ""
 }
 
-// mcpListTaskFindings reuses the in-task findings tool. That tool also returns
-// findings inherited from source tasks, so entries belonging to a task the token
-// may not see are dropped.
+// mcpListTaskFindings uses the findings tool of a task. That tool also returns
+// findings that come from source tasks. So this tool removes the entries of a
+// task that the token cannot see.
 func (s *Server) mcpListTaskFindings(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 	result, err := s.mcpDelegate(ctx, token, in, s.toolListTaskFindings())
 	if err != nil || result.IsError || len(token.CompanyIDs) == 0 {
 		return result, err
 	}
-	var findings []map[string]any
-	if json.Unmarshal([]byte(result.Flatten()), &findings) != nil {
+	visible, ok := s.mcpVisibleFindings(token, result.Flatten())
+	if !ok {
 		return actool.Errorf("failed to parse the finding list"), nil
+	}
+	return jsonResult(visible)
+}
+
+// mcpVisibleFindings decodes a finding list and keeps only the findings of the
+// tasks that the token can see. It returns false when the list does not decode.
+func (s *Server) mcpVisibleFindings(token *db.APIToken, flat string) ([]map[string]any, bool) {
+	var findings []map[string]any
+	if json.Unmarshal([]byte(flat), &findings) != nil {
+		return nil, false
 	}
 	visible := make([]map[string]any, 0, len(findings))
 	for _, finding := range findings {
@@ -377,7 +451,7 @@ func (s *Server) mcpListTaskFindings(ctx context.Context, token *db.APIToken, in
 			visible = append(visible, finding)
 		}
 	}
-	return jsonResult(visible)
+	return visible, true
 }
 
 func (s *Server) mcpListCompanies(_ context.Context, token *db.APIToken, _ json.RawMessage) (actool.Result, error) {
@@ -397,21 +471,24 @@ func (s *Server) mcpListCompanies(_ context.Context, token *db.APIToken, _ json.
 
 // --- write tools ---
 
+// mcpSpawnArgs holds the arguments of spawn_task.
+type mcpSpawnArgs struct {
+	Goal            string          `json:"goal"`
+	Description     string          `json:"description"`
+	Name            string          `json:"name"`
+	CompanyIDs      []int64         `json:"company_ids"`
+	CategoryID      *int64          `json:"category_id"`
+	LLMProfileID    json.RawMessage `json:"llm_profile_id"`
+	ParentRef       json.RawMessage `json:"parent_ref"`
+	TimeoutSeconds  int             `json:"timeout_seconds"`
+	SeedFirstIntent bool            `json:"seed_first_intent"`
+	Scope           json.RawMessage `json:"scope"`
+}
+
 func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
-	var a struct {
-		Goal            string          `json:"goal"`
-		Description     string          `json:"description"`
-		Name            string          `json:"name"`
-		CompanyIDs      []int64         `json:"company_ids"`
-		CategoryID      *int64          `json:"category_id"`
-		LLMProfileID    json.RawMessage `json:"llm_profile_id"`
-		ParentRef       json.RawMessage `json:"parent_ref"`
-		TimeoutSeconds  int             `json:"timeout_seconds"`
-		SeedFirstIntent bool            `json:"seed_first_intent"`
-		Scope           json.RawMessage `json:"scope"`
-	}
+	var a mcpSpawnArgs
 	if err := json.Unmarshal(in, &a); err != nil {
-		return actool.Errorf("invalid arguments: " + err.Error()), nil
+		return mcpInvalidArgs(err), nil
 	}
 	if strings.TrimSpace(a.Goal) == "" {
 		return actool.Errorf("goal is required"), nil
@@ -433,6 +510,53 @@ func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.R
 	if msg := s.mcpCheckScopeOwner(ctx, token, a.Scope); msg != "" {
 		return actool.Errorf(msg), nil
 	}
+	req := mcpCreateTaskReq(ctx, token, &a)
+
+	// The quota check and the task create are one critical section for each
+	// server. Two requests on the same token must not both pass the check with
+	// the same count.
+	s.mcpCreateMu.Lock()
+	defer s.mcpCreateMu.Unlock()
+	if msg, err := s.mcpCheckQuota(token); err != nil {
+		return actool.Errorf("quota check failed: " + err.Error()), nil
+	} else if msg != "" {
+		return actool.Errorf(msg), nil
+	}
+	t, cerr := s.createTaskFromRequest(req)
+	if cerr != nil {
+		return actool.Errorf(cerr.Msg), nil
+	}
+	return s.mcpSpawnResult(token, t, parentRef)
+}
+
+// mcpSpawnResult saves the parent and the quota row of a new task, and returns
+// the result of spawn_task.
+func (s *Server) mcpSpawnResult(token *db.APIToken, t *Task, parentRef string) (actool.Result, error) {
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		log.Printf("[mcp] task id %q is not a number: %v", t.ID, err)
+	}
+	if parentRef != "" {
+		t.ParentRef = parentRef
+		if err := s.m.PG().SetParentRef(taskID, parentRef); err != nil {
+			log.Printf("[mcp] save parent of task %s: %v", t.ID, err)
+		}
+	}
+	out := map[string]any{"task_id": t.ID, "status": s.resolvedTaskStatus(t)}
+	if token.ID == 0 {
+		// An ACP caller has no token row and no Lantern quota (ADR-0013).
+		return jsonResult(out)
+	}
+	if err := s.m.pg.RecordAPITokenTask(token.ID, taskID); err != nil {
+		// The task already runs. A failed quota row must not hide it.
+		out["warning"] = "the task was created, but writing the quota record failed: " + err.Error()
+	}
+	return jsonResult(out)
+}
+
+// mcpCreateTaskReq builds the create request of spawn_task, with the token and
+// the ACP caller in the remark.
+func mcpCreateTaskReq(ctx context.Context, token *db.APIToken, a *mcpSpawnArgs) createTaskReq {
 	req := createTaskReq{
 		Name: a.Name, Description: a.Description, Goal: a.Goal,
 		CompanyIDs: a.CompanyIDs, CategoryID: a.CategoryID,
@@ -448,43 +572,15 @@ func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.R
 	if id := parseProfileID(a.LLMProfileID); id > 0 {
 		req.LLMProfileIDs = []int64{id}
 	}
-
-	// Quota check and creation are one critical section per server: two requests
-	// on the same token must not both pass the check off the same count.
-	s.mcpCreateMu.Lock()
-	defer s.mcpCreateMu.Unlock()
-	if msg, err := s.mcpCheckQuota(token); err != nil {
-		return actool.Errorf("quota check failed: " + err.Error()), nil
-	} else if msg != "" {
-		return actool.Errorf(msg), nil
-	}
-	t, cerr := s.createTaskFromRequest(req)
-	if cerr != nil {
-		return actool.Errorf(cerr.Msg), nil
-	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	if parentRef != "" {
-		t.ParentRef = parentRef
-		_ = s.m.PG().SetParentRef(taskID, parentRef)
-	}
-	out := map[string]any{"task_id": t.ID, "status": s.resolvedTaskStatus(t)}
-	if token.ID == 0 {
-		// An ACP caller has no token row and no Lantern quota (ADR-0013).
-		return jsonResult(out)
-	}
-	if err := s.m.pg.RecordAPITokenTask(token.ID, taskID); err != nil {
-		// The task is already running; losing the quota row must not hide it.
-		out["warning"] = "the task was created, but writing the quota record failed: " + err.Error()
-	}
-	return jsonResult(out)
+	return req
 }
 
-// mcpCheckCompanyScope enforces a token's company restriction on a new task:
-// the task must be bound to allowed companies, and the target named in its text
-// must not be attributed to a company outside them. It returns "" when allowed.
+// mcpCheckCompanyScope applies the company limit of a token to a new task. The
+// task must have only permitted companies. The target in the task text must
+// not belong to a company out of that set. It returns "" when the task can go.
 //
-// This binds the task to the company's asset scope; it is not a network-level
-// block. Hard limits on what a task may touch belong in intercept rules.
+// This keeps the task in the asset scope of the company. It is not a network
+// block. Put hard limits on what a task can touch in intercept rules.
 func (s *Server) mcpCheckCompanyScope(token *db.APIToken, companyIDs []int64, text string) string {
 	if len(token.CompanyIDs) == 0 {
 		return ""
@@ -505,7 +601,7 @@ func (s *Server) mcpCheckCompanyScope(token *db.APIToken, companyIDs []int64, te
 	if net.ParseIP(host) != nil {
 		ip = host
 	} else {
-		root, _ = db.RootDomain(host)
+		root, _ = db.RootDomain(host) // semscope: allow(NASA-P10-07) the second result is the apex flag, not an error, and the check does not use it
 	}
 	owner, err := s.m.pg.Companies().ResolveCompany(root, ip)
 	if err != nil {
@@ -517,8 +613,8 @@ func (s *Server) mcpCheckCompanyScope(token *db.APIToken, companyIDs []int64, te
 	return ""
 }
 
-// mcpCheckQuota applies the token's task limits. It returns "" when a new task
-// is allowed. Callers hold mcpCreateMu.
+// mcpCheckQuota applies the task limits of the token. It returns "" when the
+// token can create a new task. Callers hold mcpCreateMu.
 func (s *Server) mcpCheckQuota(token *db.APIToken) (string, error) {
 	if token.MaxActiveTasks <= 0 && token.MaxTasksPerHour <= 0 {
 		return "", nil
@@ -576,7 +672,7 @@ func (s *Server) mcpAddTaskHint(ctx context.Context, token *db.APIToken, in json
 		} `json:"hints"`
 	}
 	if err := json.Unmarshal(in, &a); err != nil {
-		return actool.Errorf("invalid arguments: " + err.Error()), nil
+		return mcpInvalidArgs(err), nil
 	}
 	// Forward only the text fields: asset and traffic anchors are task-internal.
 	args := map[string]any{"task_id": t.ID}
@@ -594,11 +690,14 @@ func (s *Server) mcpAddTaskHint(ctx context.Context, token *db.APIToken, in json
 	default:
 		return actool.Errorf("at least one of text or hints is required"), nil
 	}
-	forwarded, _ := json.Marshal(args)
+	forwarded, err := json.Marshal(args)
+	if err != nil {
+		return actool.Result{}, fmt.Errorf("encode hint arguments: %w", err)
+	}
 	return s.toolAddHint().Call(ctx, forwarded, nil)
 }
 
-func (s *Server) mcpExportTaskSARIF(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+func (s *Server) mcpExportTaskSARIF(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 	t, failure := s.mcpTask(token, in)
 	if t == nil {
 		return failure, nil
@@ -623,7 +722,7 @@ func (s *Server) mcpExportTaskSARIF(ctx context.Context, token *db.APIToken, in 
 	return actool.Text(string(raw)), nil
 }
 
-func (s *Server) mcpExportTaskReport(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+func (s *Server) mcpExportTaskReport(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 	t, failure := s.mcpTask(token, in)
 	if t == nil {
 		return failure, nil
