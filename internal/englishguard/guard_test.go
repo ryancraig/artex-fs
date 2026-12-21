@@ -57,6 +57,7 @@ func TestCheckSkipsTestsGeneratedAndVendoredFiles(t *testing.T) {
 	writeFile(t, root, "node_modules/pkg/index.js", "const s = \"中文\";\n")
 	writeFile(t, root, "server/webui/dist/app.js", "const s = \"中文\";\n")
 	writeFile(t, root, "vendor/lib.go", "package lib\nvar s = \"中文\"\n")
+	writeFile(t, root, ".claude/worktrees/agent-1/db/x.go", "package db\nvar s = \"中文\"\n")
 
 	violations, err := Check(root, nil)
 	if err != nil {

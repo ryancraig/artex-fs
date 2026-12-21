@@ -36,10 +36,12 @@ func isSourceExtension(ext string) bool {
 	}
 }
 
+// isSkippedDir reports a folder that holds no repository source. .claude holds
+// the git-ignored worktrees of Claude Code agents, which copy the source.
 func isSkippedDir(name string) bool {
 	assert.That(name != "", "dir name must not be empty")
 	switch name {
-	case ".git", ".next", "artifacts", "build", "data", "dist", "node_modules", "vendor":
+	case ".git", ".claude", ".next", "artifacts", "build", "data", "dist", "node_modules", "vendor":
 		return true
 	default:
 		assert.That(name != ".git", ".git must be skipped")
