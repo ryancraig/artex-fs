@@ -83,7 +83,7 @@ Read the consumer code to verify: how `getResultTree(tree, permissions)` filters
 
 **Manual forgery** (small sites): build a permissive payload → `stubs`.
 
-**Full permission-tree rebuild** (large sites where the sidebar/submodules remain blank): see **section I**.
+**Full permission-tree reconstruction** (large sites where the sidebar/submodules remain blank): see **section I**.
 
 ---
 
@@ -298,13 +298,13 @@ When the server verifies the session progressively (unforgeable signed cookies, 
 
 1. Verify the authorization scope
 2. **Read** `scripts/harvest_static.py` → adjust for the target → run → review `api_static.txt`, `routes.txt`
-3. **Phase 1b**: path anchor window + binding layer → `param_candidates.json` (section J)
+3. **Phase 1b**: path anchor windowing + binding layer → `param_candidates.json` (section J)
 4. Reverse A1/A2/A3 → write the site-specific `config.json`
 5. **Read and adjust** `runtime_harvest.js` / `preload.js` before running
 6. `runtimeMode=depth`: `npm install` → run the adjusted harvest script
 7. `runtimeMode=coverage/both`: inject the adjusted preload at document-start → browser MCP dynamic enumeration + **parameter trigger matrix**
-8. Module does not render → **section I permission-tree rebuild** → patch stubs → rerun
-9. Multi-sample parameter diff + reverse analysis of error responses → `params_merged.json`
+8. Module does not render → **section I permission-tree reconstruction** → patch stubs → rerun
+9. Multi-sample parameter diff + error reverse-inference → `params_merged.json`
 10. Merge → `site_map.json` + `api_merged.txt`, and honestly note coverage, gaps, and script changes
 
 ---
@@ -387,7 +387,7 @@ node recon/runtime_harvest.js recon/config.json
 
 ## J. Parameter reverse engineering (Phase 1b / 5b / 5c)
 
-**Methodology, not a universal script.** Find paths with regex; find parameters with anchor window + UI binding chain + multi-sample diff + reverse analysis of error responses.
+**Methodology, not a universal script.** Find paths with regex; find parameters with anchor windowing + UI binding chain + multi-sample diff + error reverse-inference.
 
 ### J1. Anchor windowing — find the request-assembly object from a path
 

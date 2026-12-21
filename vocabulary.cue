@@ -39,6 +39,9 @@ vocabulary: {
 	transaction:    true // PostgreSQL or SQLite atomic unit
 	ingestion:      true // deterministic scan-output parsing
 	injection:      true // a weakness class such as SQL injection (CWE-89)
+	inference:      true // "error reverse-inference", a technique of the api-recon skill
+	reconstruction: true // "permission-tree reconstruction", a technique of the api-recon skill
+	windowing:      true // "anchor windowing", a technique of the api-recon skill
 
 	// Model API request fields.
 	thinking:     true // the thinking field of an Anthropic request

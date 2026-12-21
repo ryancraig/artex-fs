@@ -18,6 +18,10 @@ internal/httpidentity
 internal/webfetch
 cmd/lantern-gate
 guard
+skills/api-recon
+skills/nuclei-scan
+skills/playwright-cli
+skills/scopesentry
 skills/sshadowforge-posture
 llmhttp
 config

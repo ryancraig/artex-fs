@@ -64,7 +64,7 @@ This skill does **only recon of the API and parameter surface**. It is not a pha
 | **coverage** | browser + `preload.js` | Click tabs/dialogs/tables for deeper feature-point coverage |
 | **both** | depth first, then coverage | Most complete, most time-consuming |
 
-**Parameter methodology** (no universal script): find paths with harvest/regex. Find parameters with **anchor window + UI binding chain + multi-sample diff + reverse analysis of error responses** (grep recipes in [reference.md](reference.md) section J).
+**Parameter methodology** (no universal script): find paths with harvest/regex. Find parameters with **anchor windowing + UI binding chain + multi-sample diff + error reverse-inference** (grep recipes in [reference.md](reference.md) section J).
 
 ---
 
@@ -76,7 +76,7 @@ You may claim that recon is complete only when all these conditions are true:
 - [ ] **Runtime**: at least one of depth or coverage; coverage/both must have **hooks that work + a dynamic enumeration loop**
 - [ ] **In the shell**: business paths do not resolve to `/login` (mind hash routing)
 - [ ] **Parameters**: coverage/both completed the parameter trigger matrix + `param_samples.json`; Phase 5 merged `params_merged.json`
-- [ ] **Depth** (if module pages are blank): Phase 4 permission-tree rebuild and rerun until **module-level APIs** appear (not only locale/bootstrap)
+- [ ] **Depth** (if module pages are blank): Phase 4 permission-tree reconstruction and rerun until **module-level APIs** appear (not only locale/bootstrap)
 - [ ] **Delivery**: Phase 5 outputs are complete (see the Phase 5 output table); `insert_assets` writes service and endpoint assets
 
 ---
@@ -135,7 +135,7 @@ Check items in order; **do not enter the next Phase until the previous item is c
 
 1. [ ] **Phase 0**: recon the SPA/MPA; create `OUTDIR` → [Phase 0](#phase-0--classification)
 2. [ ] **Gate A + Phase 1**: copy scripts → harvest **immediately** → verify with `wc -l` → [Phase 1](#phase-1--static)
-3. [ ] **Phase 1b**: anchor window + binding layer → `param_candidates.json` → [Phase 1b](#phase-1b--parameter-reverse-engineering)
+3. [ ] **Phase 1b**: anchor windowing + binding layer → `param_candidates.json` → [Phase 1b](#phase-1b--parameter-reverse-engineering)
 4. [ ] **Phase 2**: three auth gates → `config.json` → [Phase 2](#phase-2--three-auth-gates)
 5. [ ] **Gate B**: adjust runtime scripts → [Phase 3](#phase-3--runtime)
 6. [ ] **Phase 3**: depth / coverage / both; verify that the SPA entered the shell; parameter trigger matrix → `param_samples.json`
@@ -246,7 +246,7 @@ The interceptor gate (Phase 2) also reads globally injected fields (Authorizatio
 
 #### 1b.4 — Handoff to Phase 3
 
-Candidate fields come from static analysis/the binding layer. **Required/optional/conditional dependencies** must come from the Phase 3 parameter matrix + diff + Phase 5 reverse analysis of error responses.
+Candidate fields come from static analysis/the binding layer. **Required/optional/conditional dependencies** must come from the Phase 3 parameter matrix + diff + Phase 5 error reverse-inference.
 
 ---
 
