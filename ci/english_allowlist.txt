@@ -19,7 +19,7 @@ server/orchestration.go                  # legacy v1 reporter trigger text, comp
 # Backwards-compatible input aliases and detection of Chinese target content.
 db/company_scope.go                      # ICP filing detection ("备案")
 server/chat_mentions.go                  # legacy Chinese mention aliases ("漏洞#12" etc.)
-server/server.go                         # legacy Chinese intent/hint input aliases ("意图:" / "提示:")
+server/server_chat.go                    # legacy Chinese intent/hint input aliases ("意图:" / "提示:")
 #
 # Deliberate matcher for Chinese target sites, not product copy.
 skills/api-recon/scripts/preload.js      # matches Chinese login/unauthenticated copy on target sites
