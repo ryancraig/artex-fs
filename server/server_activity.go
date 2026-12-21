@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -10,10 +12,12 @@ import (
 	"time"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// activity returns the worker execution step log (incremental via ?since=seq).
+// activity returns the log of the worker steps (incremental via ?since=seq).
 func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "cursor": 0})
@@ -21,12 +25,7 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 	}
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	limit := atoiDefault(r.URL.Query().Get("limit"), 300)
-	var intentPtr *int64
-	if iv := r.URL.Query().Get("intent"); iv != "" {
-		if n, err := strconv.ParseInt(iv, 10, 64); err == nil {
-			intentPtr = &n
-		}
-	}
+	intentPtr := parseIntentParam(r.URL.Query().Get("intent"))
 	var (
 		items  []db.Activity
 		cursor int64
@@ -38,20 +37,36 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		items, cursor, err = t.Store.ActivityList(nil, since, limit)
 	}
 	if err != nil {
-		log.Printf("[activity] task=%s since=%d limit=%d intent=%v: %v", t.ID, since, limit, intentPtr, err)
+		intentText := "<nil>"
+		if intentPtr != nil {
+			intentText = strconv.FormatInt(*intentPtr, 10)
+		}
+		log.Printf("[activity] task=%s since=%s limit=%s intent=%s: %s", strconv.Quote(t.ID), strconv.FormatInt(since, 10), strconv.Itoa(limit), intentText, strconv.Quote(err.Error()))
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor})
 }
 
+// parseIntentParam gives the intent id in the query value v, or nil when v is empty or not a number.
+func parseIntentParam(v string) *int64 {
+	if v == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
 // parseActivitySession maps a stable session key (main | plan | intent:<ID>) to a
-// DB session filter. Goal Agent + Planner both live under worker="planner" (the
-// single Plan session); a Worker session is one intent, keyed by its node id.
+// DB session filter. The Goal Agent and the Planner both use worker="planner" (the
+// single Plan session). A Worker session is one intent, with its node id as the key.
 func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 	switch {
 	case sess == "" || sess == "main":
-		// bare "main" = the current segment; caller resolves MainSeg via the store.
+		// bare "main" = the current segment; the caller gets MainSeg from the store.
 		return db.ActivitySessionFilter{Main: true}, true
 	case strings.HasPrefix(sess, "main:"):
 		seg, err := strconv.Atoi(strings.TrimPrefix(sess, "main:"))
@@ -71,10 +86,11 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 	return db.ActivitySessionFilter{}, false
 }
 
-// activitySessionStore resolves a worker session against the current task and
-// its direct sources. Planner/main always stay local; inherited intent sessions
-// are immutable history and use the source exploration only for reads.
-func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.ExplorationStore, int64, error) {
+// activitySessionStore finds the store of a worker session in the current task and
+// its direct sources. Planner/main always stay local. Inherited intent sessions
+// are history that does not change, and they use the source exploration only for reads.
+func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (store *db.ExplorationStore, sourceTaskID int64, err error) {
+	assert.That(t != nil && t.Store != nil, "task and its store must not be nil")
 	if filter.NodeID == nil {
 		return t.Store, 0, nil
 	}
@@ -103,12 +119,13 @@ func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.Explora
 	return nil, 0, nil
 }
 
-// activityHistory serves one reverse-paginated page of a session's activity history.
-// The latest page (no ?before) opens a session; ?before=<id> pulls the older page on
-// scroll-up. snapshot_cursor is the TASK-level max id at query time — the client uses
-// it to open the single task SSE at since=snapshot_cursor so history (id<=cursor) and
-// the live tail (id>cursor) meet with no gap and no overlap.
+// activityHistory gives one page of the activity history of a session, newest page first.
+// The latest page (no ?before) opens a session. When the user scrolls up, ?before=<id>
+// gets the older page. snapshot_cursor is the TASK-level max id at query time. The client
+// opens the single task SSE at since=snapshot_cursor with it. So the history (id<=cursor)
+// and the live tail (id>cursor) meet with no gap and no overlap.
 func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
@@ -140,33 +157,19 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "session not found")
 		return
 	}
-	// The browser tails only this task's broadcaster. Keep the SSE join cursor
-	// local even when the opened worker transcript comes from a related task.
+	// The browser tails only the broadcaster of this task. Keep the SSE join cursor
+	// local, also when the open worker transcript comes from a related task.
 	snapshot, err := t.Store.ActivityMaxID()
 	if err != nil {
-		log.Printf("[activity/history] task=%s session=%s snapshot: %v", t.ID, sess, err)
+		log.Printf("[activity/history] task=%s session=%s snapshot: %s", strconv.Quote(t.ID), strconv.Quote(sess), strconv.Quote(err.Error()))
 		writeErr(w, 500, err.Error())
 		return
 	}
-	var items []db.Activity
-	var hasMore bool
-	if sourceTaskID > 0 {
-		// Source sessions are readable only while the intent remains terminal. The
-		// DB query also removes model reasoning/accounting rows from inherited data.
-		items, hasMore, err = store.ActivityPageForTerminalIntent(*filter.NodeID, before, limit)
-	} else {
-		items, hasMore, err = store.ActivityPage(filter, before, limit)
-	}
+	items, hasMore, err := activityHistoryPage(store, sourceTaskID, filter, before, limit)
 	if err != nil {
-		log.Printf("[activity/history] task=%s session=%s before=%d limit=%d: %v", t.ID, sess, before, limit, err)
+		log.Printf("[activity/history] task=%s session=%s before=%s limit=%s: %s", strconv.Quote(t.ID), strconv.Quote(sess), strconv.FormatInt(before, 10), strconv.Itoa(limit), strconv.Quote(err.Error()))
 		writeErr(w, 500, err.Error())
 		return
-	}
-	if sourceTaskID > 0 {
-		for i := range items {
-			items[i].SourceTaskID = sourceTaskID
-			items[i].Inherited = true
-		}
 	}
 	earliest := before
 	if len(items) > 0 {
@@ -180,9 +183,31 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// tokenStats returns per-worker token usage (input/output/cache read/write) for a
-// task — main agent, planner, and each work#N.
+// activityHistoryPage reads one history page from store. A page from a source task
+// gets the source task id and the inherited mark on each row.
+func activityHistoryPage(store *db.ExplorationStore, sourceTaskID int64, filter db.ActivitySessionFilter, before int64, limit int) (items []db.Activity, hasMore bool, err error) {
+	assert.That(store != nil, "activity store must not be nil")
+	if sourceTaskID <= 0 {
+		return store.ActivityPage(filter, before, limit)
+	}
+	assert.That(filter.NodeID != nil, "a source session must name an intent")
+	// A source session is readable only while the intent stays terminal. The
+	// DB query also removes the model reasoning and cost rows from inherited data.
+	items, hasMore, err = store.ActivityPageForTerminalIntent(*filter.NodeID, before, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	for i := range items {
+		items[i].SourceTaskID = sourceTaskID
+		items[i].Inherited = true
+	}
+	return items, hasMore, nil
+}
+
+// tokenStats returns the token usage (input/output/cache read/write) of each worker of a
+// task: main agent, planner, and each work#N.
 func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{
@@ -210,9 +235,10 @@ func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"workers": stats, "sessions": sessions, "total": tokenTotalDTO(total)})
 }
 
-// tokenDailyStats returns global token consumption aggregated by calendar day
-// (UTC) across all tasks for the past ?days=N days (default 30).
+// tokenDailyStats returns the global token use of all tasks, added up for each calendar day
+// (UTC), for the past ?days=N days (default 30).
 func (s *Server) tokenDailyStats(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	days := atoiDefault(r.URL.Query().Get("days"), 30)
 	if s.m.pg == nil {
 		writeJSON(w, 200, []any{})
@@ -229,10 +255,11 @@ func (s *Server) tokenDailyStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, buckets)
 }
 
-// conversationTokens returns per-conversation token summaries so the dashboard can
-// merge chat (conversation) usage into its per-profile / daily token stats — which
-// otherwise count only task (exploration) usage.
-func (s *Server) conversationTokens(w http.ResponseWriter, r *http.Request) {
+// conversationTokens returns the token summary of each conversation. The dashboard adds
+// the chat (conversation) usage to its token stats for each profile and day. Without it,
+// these stats count only the task (exploration) usage.
+func (s *Server) conversationTokens(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	if s.m.pg == nil {
 		writeJSON(w, 200, []any{})
 		return
@@ -245,12 +272,9 @@ func (s *Server) conversationTokens(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, rows)
 }
 
-// streamActivity is the live SSE tail: it replays history after ?since=<seq>, then
-// pushes each newly appended activity for the task. The seq cursor makes history +
-// live join gap-free; on reconnect the client passes its last seq to catch any
-// dropped events. Optional ?intent=<id> scopes the stream to one worker session.
 // getLogs returns recent backend log lines (Seq > since), newest-last.
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	limit := atoiDefault(r.URL.Query().Get("limit"), 500)
 	sink := s.logs
@@ -265,6 +289,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 // GET /api/logs/history?before=<db_id>&limit=200
 // Returns {items:[LogLine], has_more: bool}.
 func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	if s.m.pg == nil {
 		writeJSON(w, 200, map[string]any{"items": []any{}, "has_more": false})
 		return
@@ -274,7 +299,7 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 	if limit > 500 {
 		limit = 500
 	}
-	// If no before given, return the most recent DB rows (mirrors ring restore).
+	// With no before value, return the most recent DB rows (as the ring restore does).
 	var (
 		rows []*db.Log
 		err  error
@@ -301,19 +326,17 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
 }
 
-// streamLogs is the live SSE tail of the backend log: replays history after
-// ?since=<seq>, then pushes each new line.
+// streamLogs is the live SSE tail of the backend log: it sends the history after
+// ?since=<seq> again, then sends each new line.
 func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
+	setSSEHeaders(w)
 
 	sink := s.logs
 	if sink == nil {
@@ -321,25 +344,27 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	sub := sink.subscribe()
 	defer sub.Close()
-	ch := sub.Events
-	send := func(l LogLine) {
-		b, _ := json.Marshal(l)
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
-	}
 	lines, cursor := sink.recent(since, 1000)
 	for _, l := range lines {
-		send(l)
+		if err := sendLogLine(w, flusher, l); err != nil {
+			log.Printf("[logs/stream] write: %v", err)
+			return
+		}
 	}
 	if cursor > since {
 		since = cursor
 	}
 	flusher.Flush()
+	tailLogs(r.Context(), w, flusher, sub.Events, since)
+}
 
-	ctx := r.Context()
+// tailLogs sends each new log line after since until the client goes away or the channel closes.
+func tailLogs(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ch <-chan LogLine, since int64) {
+	assert.That(ctx != nil && w != nil && flusher != nil, "context, writer, and flusher must not be nil")
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
-	for {
+	for ctx.Err() == nil {
+		var err error
 		select {
 		case <-ctx.Done():
 			return
@@ -351,15 +376,59 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			since = l.Seq
-			send(l)
+			err = sendLogLine(w, flusher, l)
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			err = writeSSE(w, flusher, ": ping\n\n")
+		}
+		if err != nil {
+			log.Printf("[logs/stream] write: %v", err)
+			return
 		}
 	}
 }
 
+// setSSEHeaders sets the response headers of a server-sent event stream.
+func setSSEHeaders(w http.ResponseWriter) {
+	assert.That(w != nil, "writer must not be nil")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no") // tell the proxy not to buffer
+}
+
+// writeSSE writes one SSE frame and flushes it.
+func writeSSE(w http.ResponseWriter, flusher http.Flusher, frame string) error {
+	assert.That(w != nil && flusher != nil, "writer and flusher must not be nil")
+	_, err := io.WriteString(w, frame)
+	flusher.Flush()
+	return err
+}
+
+// sendLogLine writes one log line as an SSE data frame.
+func sendLogLine(w http.ResponseWriter, flusher http.Flusher, l LogLine) error {
+	b, err := json.Marshal(l)
+	if err != nil {
+		return fmt.Errorf("encode log line %d: %w", l.Seq, err)
+	}
+	return writeSSE(w, flusher, fmt.Sprintf("data: %s\n\n", b))
+}
+
+// sendActivity writes one activity as an SSE frame. The standard SSE id: line makes
+// the browser send it back as Last-Event-ID on an automatic reconnect.
+func sendActivity(w http.ResponseWriter, flusher http.Flusher, a db.Activity) error {
+	b, err := json.Marshal(activityDTO(a))
+	if err != nil {
+		return fmt.Errorf("encode activity %d: %w", a.ID, err)
+	}
+	return writeSSE(w, flusher, fmt.Sprintf("id: %d\ndata: %s\n\n", a.ID, b))
+}
+
+// streamActivity is the live SSE tail: it sends the history after ?since=<seq> again,
+// then sends each new activity of the task. The seq cursor joins the history and
+// the live events with no gap. On a reconnect, the client sends its last seq to get
+// the events that it lost. The optional ?intent=<id> limits the stream to one worker session.
 func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "task not found")
@@ -370,72 +439,78 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
-	var intentPtr *int64
-	if iv := r.URL.Query().Get("intent"); iv != "" {
-		if n, err := strconv.ParseInt(iv, 10, 64); err == nil {
-			intentPtr = &n
-		}
+	intentPtr := parseIntentParam(r.URL.Query().Get("intent"))
+	since := activityStreamCursor(r)
+	setSSEHeaders(w)
+
+	// Subscribe BEFORE the history replay, so the stream loses no events in between.
+	// The live loop skips the channel events with an id that the replay already sent.
+	sub := s.engine.Broadcaster().Subscribe(t.ID)
+	defer sub.Close()
+
+	since, ok = replayActivityBacklog(w, flusher, t, intentPtr, since)
+	if !ok {
+		return
 	}
-	// Cursor precedence: the browser's automatic reconnect sends Last-Event-ID (the
-	// last id it received) — trust it over the query so an auto-reconnect resumes
-	// exactly where it dropped. A fresh/manual connect has no header and passes
-	// since=<snapshot_cursor> from the history page instead.
+	flusher.Flush()
+	tailActivity(r.Context(), w, flusher, sub.Events, intentPtr, since)
+}
+
+// activityStreamCursor gives the start cursor of an activity stream. The automatic
+// reconnect of the browser sends Last-Event-ID (the last id that it got). Use it before
+// the query, so an automatic reconnect resumes exactly where it stopped. A new or manual
+// connect has no header and sends since=<snapshot_cursor> from the history page.
+func activityStreamCursor(r *http.Request) int64 {
+	assert.That(r != nil, "request must not be nil")
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	if le := r.Header.Get("Last-Event-ID"); le != "" {
 		if n, err := strconv.ParseInt(le, 10, 64); err == nil {
 			since = n
 		}
 	}
+	return since
+}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no") // disable proxy buffering
-
-	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
-	// overlap by skipping channel events whose id was already replayed.
-	sub := s.engine.Broadcaster().Subscribe(t.ID)
-	defer sub.Close()
-	ch := sub.Events
-
-	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
-	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
-		b, _ := json.Marshal(activityDTO(a))
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
-		flusher.Flush()
-	}
-
-	// Compensate the DB backlog after `since` in batches until caught up. This is the
-	// gap between the history snapshot and the live tail — NOT the first-page history
-	// (that's the /activity/history endpoint). A long task can have far more than one
-	// batch, so loop instead of a single fixed read; on a query error log it and close
-	// so the client reconnects and retries from its last id (broadcast is lossy — the
-	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
-	// the id<=since skip below drops any that this replay already covered.
+// replayActivityBacklog sends the DB backlog after since in batches until it catches up.
+// This is the gap between the history snapshot and the live tail, NOT the first history
+// page (the /activity/history endpoint gives that). A long task can have much more than
+// one batch, so the replay reads in a loop. On a query error, it logs the error and gives
+// ok=false. The handler then closes the stream, and the client reconnects and tries again
+// from its last id. The broadcast can lose events, so the DB has the true data. The
+// Broadcaster keeps live events in its buffer meanwhile. The live loop drops each event
+// that this replay already sent (id<=since).
+func replayActivityBacklog(w http.ResponseWriter, flusher http.Flusher, t *Task, intentPtr *int64, since int64) (cursorOut int64, ok bool) {
+	assert.That(t != nil && t.Store != nil, "task and its store must not be nil")
 	const replayBatch = 500
-	for {
+	full := true
+	for full {
 		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
 		if err != nil {
-			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
-			return
+			log.Printf("[activity/stream] task=%s replay since=%s: %s", strconv.Quote(t.ID), strconv.FormatInt(since, 10), strconv.Quote(err.Error()))
+			return since, false
 		}
 		for _, a := range items {
-			sendSSE(a)
+			if sendErr := sendActivity(w, flusher, a); sendErr != nil {
+				log.Printf("[activity/stream] write: %v", sendErr)
+				return since, false
+			}
 		}
 		if cursor > since {
 			since = cursor
 		}
-		if len(items) < replayBatch {
-			break
-		}
+		full = len(items) >= replayBatch
 	}
-	flusher.Flush()
+	return since, true
+}
 
-	ctx := r.Context()
+// tailActivity sends each new activity after since until the client goes away or the
+// channel closes. When intentPtr is not nil, it sends only the steps of that intent.
+func tailActivity(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, ch <-chan db.Activity, intentPtr *int64, since int64) {
+	assert.That(ctx != nil && w != nil && flusher != nil, "context, writer, and flusher must not be nil")
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
-	for {
+	for ctx.Err() == nil {
+		var err error
 		select {
 		case <-ctx.Done():
 			return
@@ -447,25 +522,29 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				continue // already replayed
 			}
 			if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
-				continue // scoped session: only this intent's steps
+				continue // session of one intent: only the steps of this intent
 			}
 			since = a.ID
-			sendSSE(a)
+			err = sendActivity(w, flusher, a)
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			err = writeSSE(w, flusher, ": ping\n\n")
+		}
+		if err != nil {
+			log.Printf("[activity/stream] write: %v", err)
+			return
 		}
 	}
 }
 
 // activityDetail lazily returns the full detail blob for one step.
 func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no task")
 		return
 	}
-	seq, _ := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+	seq := parseInt64Default(r.PathValue("seq"), 0)
 	d, err := taskActivityDetail(t, seq)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -474,10 +553,11 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"detail": d})
 }
 
-// taskActivityDetail keeps the legacy local-task behavior (including thinking
-// rows), while inherited details are restricted to terminal worker intents.
-// This prevents a guessed global activity id from exposing source planner/main
-// or in-flight transcripts.
+// taskActivityDetail keeps the legacy behavior for a local task (with the thinking
+// rows). Inherited details are only for terminal worker intents.
+// So a guessed global activity id cannot show the planner/main transcripts of a source
+// or transcripts that still run.
 func taskActivityDetail(t *Task, seq int64) (string, error) {
+	assert.That(t != nil && t.Store != nil, "task and its store must not be nil")
 	return t.Store.ActivityDetailWithSources(seq)
 }
