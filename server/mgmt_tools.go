@@ -3,15 +3,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
+func (s *Server) pgListTools(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -24,8 +27,9 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	if ts == nil {
 		ts = []*db.Tool{}
 	}
-	// Usage is best-effort decoration. Runtime tool resolution keeps using the plain
-	// catalog query, so agent assembly never pays for this aggregate.
+	assert.That(ts != nil, "tool list must not be nil")
+	// The usage counts are optional extra data. At run time, the tool lookup uses only the plain
+	// catalog query, so the agent assembly never pays for this aggregate.
 	counts, countErr := pg.ToolUsageCounts()
 	if countErr != nil {
 		log.Printf("[tools] failed to read usage stats: %v", countErr)
@@ -37,11 +41,12 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }
 
-// pgUpdateTool saves the page-editable fields of a built-in tool: description,
-// parameter schema (structure is expected unchanged — only per-param description/
-// default move), agent binding, and enabled. key is taken from the path and never
-// changes (it is welded to the Go handler).
+// pgUpdateTool saves the fields of a built-in tool that the page can edit: description,
+// parameter schema, agent binding, and enabled. The schema keeps its structure; only the
+// description and default of each parameter change. The key comes from the path and
+// never changes, because the Go handler of the tool has this key.
 func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -62,11 +67,16 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		Agents      []string        `json:"agents"`
 		Enabled     bool            `json:"enabled"`
 	}
-	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#UpdateToolRequest", &body); err != nil {
-		writeErr(w, bodyErrorStatus(err), err.Error())
+	if decErr := decodeBody(w, r, defaultAPIMaxBodyBytes, "#UpdateToolRequest", &body); decErr != nil {
+		writeErr(w, bodyErrorStatus(decErr), decErr.Error())
 		return
 	}
-	agents, _ := json.Marshal(body.Agents)
+	agents, err := json.Marshal(body.Agents)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	assert.That(len(agents) > 0, "encoded agent list must not be empty")
 	if err := pg.UpdateTool(key, body.Description, body.Schema, agents, body.Enabled); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -74,61 +84,85 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// pgResetTool overwrites a tool row with its code-defined defaults (description,
-// schema, agent binding) and re-enables it — the explicit "Restore defaults" action, since
-// startup seeding is first-insert-only and never overwrites edits.
+// pgResetTool writes the code defaults (description, schema, agent binding) over a
+// tool row and enables the tool again. This is the explicit "Restore defaults" action,
+// because the startup seed only adds new rows and never writes over edits.
 func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
 	key := r.PathValue("key")
+	def, found, err := s.builtinToolDefault(key)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "not a built-in tool, or tool not found: "+key)
+		return
+	}
+	assert.That(def.key == key, "default tool key must match the path key")
+	if err := pg.UpsertToolForce(def.key, def.desc, def.schema, def.agents); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// builtinToolDefault holds the code defaults of one built-in tool.
+type builtinToolDefault struct {
+	key, desc      string
+	schema, agents json.RawMessage
+}
+
+// builtinToolDefault finds the code defaults of the built-in tool key.
+// It looks at the agent seeds first, then the orchestrator tools, then the platform tools.
+func (s *Server) builtinToolDefault(key string) (def builtinToolDefault, found bool, err error) {
+	assert.That(s != nil, "server must not be nil")
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if sd.Key != key {
 			continue
 		}
-		schema, _ := json.Marshal(sd.Schema)
-		agents, _ := json.Marshal(sd.Agents)
-		if err := pg.UpsertToolForce(sd.Key, sd.Desc, schema, agents); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+		def = builtinToolDefault{key: sd.Key, desc: sd.Desc}
+		if def.schema, err = json.Marshal(sd.Schema); err != nil {
+			return def, false, fmt.Errorf("encode schema of tool %s: %w", key, err)
 		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
+		if def.agents, err = json.Marshal(sd.Agents); err != nil {
+			return def, false, fmt.Errorf("encode agents of tool %s: %w", key, err)
+		}
+		return def, true, nil
 	}
-	// orchestration tools use per-tool default bindings (auto / auto+mainagent / reporter).
+	// The orchestrator tools use default bindings for each tool (auto / auto+mainagent / reporter).
 	for _, t := range s.orchestrationTools() {
 		if t.Name() != key {
 			continue
 		}
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, defaultOrchestrationToolBindings(t.Name())); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+		def = builtinToolDefault{key: t.Name(), desc: t.Description(), agents: defaultOrchestrationToolBindings(t.Name())}
+		if def.schema, err = json.Marshal(t.InputSchema()); err != nil {
+			return def, false, fmt.Errorf("encode schema of tool %s: %w", key, err)
 		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
+		return def, true, nil
 	}
-	// platform tools (auto agent) — default-bind to "auto".
-	autoAgents, _ := json.Marshal([]string{"auto"})
+	// The platform tools (auto agent) bind to "auto" by default.
 	for _, t := range s.platformTools() {
 		if t.Name() != key {
 			continue
 		}
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, autoAgents); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+		def = builtinToolDefault{key: t.Name(), desc: t.Description(), agents: json.RawMessage(`["auto"]`)}
+		if def.schema, err = json.Marshal(t.InputSchema()); err != nil {
+			return def, false, fmt.Errorf("encode schema of tool %s: %w", key, err)
 		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-		return
+		return def, true, nil
 	}
-	writeErr(w, 404, "not a built-in tool, or tool not found: "+key)
+	return def, false, nil
 }
 
 // ---------- mcp ----------
 
-func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) pgListMCP(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -141,10 +175,12 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	if ms == nil {
 		ms = []*db.MCPServer{}
 	}
+	assert.That(ms != nil, "MCP server list must not be nil")
 	writeJSON(w, 200, map[string]any{"servers": ms})
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -160,9 +196,9 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// On initial add, auto-discover + cache the tool list so the UI shows it right
-	// away (bounded so a slow/broken server can't hang the request). Skipped on
-	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
+	// On the first add, find and cache the tool list, so the UI shows it at once.
+	// A time limit stops a slow or broken server from blocking the request. Plain updates
+	// (for example an enable toggle) do not do this, so the server does not start again each time.
 	if isNew && m.Enabled {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
@@ -175,11 +211,16 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	id, _ := pathInt(r, "id")
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad id")
+		return
+	}
 	if err := pg.DeleteMCP(id); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -187,14 +228,19 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
-// pgRefreshMCP re-discovers one MCP's tools on demand and re-caches them, so a
-// config change or an earlier discovery failure can be fixed without a restart.
+// pgRefreshMCP finds the tools of one MCP server again on request and caches them again.
+// So an operator can apply a config change or recover from an earlier failed lookup without a restart.
 func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	id, _ := pathInt(r, "id")
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 404, "MCP not found")
+		return
+	}
 	all, err := pg.ListMCP()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -213,21 +259,29 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
-		writeErr(w, 502, "tool discovery failed: "+err.Error())
+	if discErr := s.discoverAndCacheMCP(ctx, target); discErr != nil {
+		writeErr(w, 502, "tool discovery failed: "+discErr.Error())
 		return
 	}
-	tools, _ := pg.MCPToolsDetailed(id)
+	tools, err := pg.MCPToolsDetailed(id)
+	if err != nil {
+		log.Printf("[mcp] %d read cached tools after refresh: %v", id, err)
+	}
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
-// pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.
+// pgMCPTools returns the cached tools (name + description) of one MCP server for the detail UI.
 func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	id, _ := pathInt(r, "id")
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad id")
+		return
+	}
 	tools, err := pg.MCPToolsDetailed(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -236,10 +290,12 @@ func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
 	if tools == nil {
 		tools = []db.MCPTool{}
 	}
+	assert.That(tools != nil, "MCP tool list must not be nil")
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
 func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -253,6 +309,7 @@ func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -276,11 +333,16 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 // ---------- visibility (MCP resource side + toggle) ----------
 
 func (s *Server) pgResourceVisibility(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	id, _ := pathInt(r, "id")
+	id, ok := pathInt(r, "id")
+	if !ok {
+		writeErr(w, 400, "bad id")
+		return
+	}
 	agents, err := pg.ResourceAgents(r.PathValue("kind"), id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -290,6 +352,7 @@ func (s *Server) pgResourceVisibility(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
