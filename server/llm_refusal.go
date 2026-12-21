@@ -24,7 +24,7 @@ type refusalAudit struct {
 
 // noteRefusal pauses the task when err holds a refusal. Lantern does not send a
 // declined request again: the same conversation gets the same answer, and each
-// attempt costs money.
+// try costs money.
 func (r *taskLLMRuntime) noteRefusal(err error) {
 	assert.That(r != nil, "the runtime must not be nil")
 	ref := refusal.From(err)

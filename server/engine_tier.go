@@ -9,7 +9,7 @@ import (
 )
 
 // SetTierWorkerResolver sets the function that returns the worker for an intent tier.
-func (e *Engine) SetTierWorkerResolver(fn func(t *Task, tier string) (*agent.Worker, error)) {
+func (e *Engine) SetTierWorkerResolver(fn func(t *Task, tier string) (*agent.Worker, error)) { // semscope: allow(NASA-P10-09) the server gives this callback because the engine cannot import the server
 	assert.That(e != nil, "engine must not be nil")
 	e.tierWorker = fn
 }

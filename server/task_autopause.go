@@ -23,7 +23,7 @@ type taskAutoPause struct {
 }
 
 // pauseTaskFor pauses a running task, stores the pause reason and records the
-// pause in the task activity. It does nothing for a task that is paused or ended.
+// pause in the task activity. It does nothing for a task that has a pause or an end.
 func (s *Server) pauseTaskFor(taskID string, p taskAutoPause) {
 	assert.That(s != nil, "server must not be nil")
 	assert.That(p.reason != "" && p.kind != "", "an automatic pause has a reason and a kind")

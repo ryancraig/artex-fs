@@ -27,4 +27,10 @@ while IFS= read -r line; do
   paths+=("$line")
 done < .lint-clean
 
-exec "$LEXISCOPE_CMD" scan "${FLAGS[@]}" "${paths[@]}"
+# lexiscope reads Markdown, so it checks a copy of llms.txt.
+copy_dir="$(mktemp -d)"
+trap 'rm -rf "$copy_dir"' EXIT
+cp llms.txt "$copy_dir/llms.txt.md"
+paths+=("$copy_dir/llms.txt.md")
+
+"$LEXISCOPE_CMD" scan "${FLAGS[@]}" "${paths[@]}"

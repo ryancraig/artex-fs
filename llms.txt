@@ -1,11 +1,11 @@
 # Lantern
 
-> Lantern is a headless server that finds security issues in systems that you have permission to test. AI agents run security tools, and Lantern records the evidence. It is written in Go, with the AGPL-3.0 license.
+> Lantern is a headless server that finds security issues in systems that you have permission to test. AI agents run security tools, and Lantern records the evidence. Its code is Go, with the AGPL-3.0 license.
 
 ## Start here
 
 - [README](README.md): purpose, quick start and structure
-- [SECURITY](SECURITY.md): safe deployment and known risks
+- [SECURITY](SECURITY.md): how to deploy safely, and known risks
 - [CONTRIBUTING](CONTRIBUTING.md): rules and gates
 - [Wiki](.okfw/index.md): decisions, roadmap and runbooks
 - [NOTICE](NOTICE.md): origin of the code

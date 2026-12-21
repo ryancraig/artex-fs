@@ -35,4 +35,4 @@ Lantern runs shell commands and security tools, and it sends network traffic. Us
 1. **Source origin.** The upstream source came from a mirror. The build proves that the binary agrees with this source. It does not prove that the source agrees with the last release of the first author.
 2. **Dependencies.** No person did a line-by-line review of the Go modules, system packages, npm packages and Chromium.
 3. **Root and the browser.** Chromium runs as root with `--no-sandbox`. The container is the security boundary, not the browser.
-4. **Command inspection has limits.** The scope guard reads tool input before a tool runs. A script file can hide a target from it. The guard does not check the IP address of a host name. Use `docker-compose.restricted.yml` as the outer control.
+4. **The guard cannot see all commands.** The scope guard reads tool input before a tool runs. A script file can hide a target from it. The guard does not check the IP address of a host name. Use `docker-compose.restricted.yml` as the outer control.

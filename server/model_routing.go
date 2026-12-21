@@ -18,7 +18,7 @@ const (
 // routedProfileID returns the LLM profile that LANTERN_MODEL_ROUTING names for
 // kind, which is an intent tier, routeCompaction or routeTitles. It returns
 // false when the routing names no profile for kind.
-func (s *Server) routedProfileID(kind string) (int64, bool, error) {
+func (s *Server) routedProfileID(kind string) (id int64, found bool, err error) {
 	assert.That(s != nil && kind != "", "server and kind must be set")
 	r, err := s.routing.Load()
 	if err != nil {
@@ -37,7 +37,7 @@ func (s *Server) routedProfileID(kind string) (int64, bool, error) {
 	if s.m == nil || s.m.pg == nil {
 		return 0, false, errors.New("model routing needs the database")
 	}
-	id, err := s.m.pg.ProfileIDByName(name)
+	id, err = s.m.pg.ProfileIDByName(name)
 	if err != nil {
 		return 0, false, err
 	}

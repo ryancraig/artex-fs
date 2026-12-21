@@ -8,8 +8,8 @@ Lantern is a headless server. AI agents plan the work, run security tools and re
 
 ## What Lantern is not
 
-- It is not a stealth tool. It does not try to avoid detection.
-- It is not a red-team platform. It does not keep access to a target or move through a network without your approval.
+- It is not a stealth tool. It does not try to hide from defenders.
+- It is not a red-team platform. It does not keep access to a target or move through a network without the approval of the operator.
 - It does not replace a person. A security engineer must examine each result before you act on it.
 
 ## Quick start
@@ -60,7 +60,7 @@ You need Docker Engine with Compose v2, 5 GB of free disk and an API key for an 
      -H "Authorization: Bearer $TOKEN" -o findings.sarif.json
    ```
 
-Run `scripts/mk.sh down` to stop the stack. This command keeps your data.
+Run `scripts/mk.sh down` to stop the stack. This command keeps the data.
 
 ## Scope
 
@@ -79,7 +79,7 @@ Lantern checks the scope before each tool call, and also in the recording proxy,
 
 ## How it works
 
-1. The Goals agent changes your request into goals and limits.
+1. The Goals agent changes the request of the operator into goals and limits.
 2. The Planner reads the results and selects the next work items.
 3. Workers do the work items at the same time. Each worker has its own directory.
 4. The recording proxy keeps the HTTP traffic and links it to each finding.

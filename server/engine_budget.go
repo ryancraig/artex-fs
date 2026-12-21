@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	// budgetRefresh is how long a usage reading stays current. The engine reads
+	// budgetRefresh is how long a usage result stays current. The engine reads
 	// the totals from llm_usage, so they are correct after a restart.
 	budgetRefresh = 3 * time.Second
 	// budgetWrapupCalls is the number of tool calls that a worker can make after
@@ -33,42 +33,50 @@ type budgetReading struct {
 }
 
 // SetBudgetPauseHandler sets the function that pauses a task that reached its budget.
-func (e *Engine) SetBudgetPauseHandler(fn func(taskID, reason string)) {
+func (e *Engine) SetBudgetPauseHandler(fn func(taskID, reason string)) { // semscope: allow(NASA-P10-09) the server gives this callback because the engine cannot import the server
 	assert.That(e != nil, "engine must not be nil")
 	e.budgetPause = fn
 }
 
 // budgetReason returns why intentID or its task taskID must stop, and whether
-// the reason is for the whole task. It returns "" when no limit is reached. A
-// run budget file that cannot be read stops the task: a typing error must not
-// remove a cost limit.
+// the reason is for the whole task. It returns "" while the use stays under
+// each limit. When Lantern cannot read the run budget file, the task stops: an
+// error in the file must not remove a cost limit.
 func (e *Engine) budgetReason(taskID string, intentID int64) (reason string, taskWide bool) {
 	assert.That(e != nil, "engine must not be nil")
+	assert.That(taskID != "", "task ID must not be empty")
 	b, err := e.budget.Load()
 	if err != nil {
-		reason, taskWide = "the run budget file cannot be read: "+err.Error(), true
-	} else if !b.Limited() || e.m == nil || e.m.pg == nil {
-		return "", false
-	}
-	key := fmt.Sprintf("%s/%d", taskID, intentID)
-	if reason == "" {
-		if v, ok := e.budgetUse.Load(key); ok {
-			if r, ok := v.(budgetReading); ok && time.Since(r.at) < budgetRefresh {
-				return r.reason, r.taskWide
-			}
-		}
-		task, intent, err := e.m.pg.UsageTotals(taskID, intentID)
-		if err != nil {
-			log.Printf("[budget] read the use of task %s: %v", taskID, err)
-			return "", false
-		}
-		reason, taskWide = b.Exceeded(task, intent)
-		e.budgetUse.Store(key, budgetReading{at: time.Now(), reason: reason, taskWide: taskWide})
+		reason, taskWide = "Lantern cannot read the run budget file: "+err.Error(), true
+	} else {
+		reason, taskWide = e.recordedUse(b, taskID, intentID)
 	}
 	if taskWide {
 		e.holdForBudget(taskID, reason)
 	}
 	assert.That(reason != "" || !taskWide, "a task-wide result has a reason")
+	return reason, taskWide
+}
+
+// recordedUse compares the recorded use of taskID and intentID with b. It keeps
+// each result for budgetRefresh.
+func (e *Engine) recordedUse(b agent.RunBudget, taskID string, intentID int64) (reason string, taskWide bool) {
+	if !b.Limited() || e.m == nil || e.m.pg == nil {
+		return "", false
+	}
+	key := fmt.Sprintf("%s/%d", taskID, intentID)
+	if v, ok := e.budgetUse.Load(key); ok {
+		if r, ok := v.(budgetReading); ok && time.Since(r.at) < budgetRefresh {
+			return r.reason, r.taskWide
+		}
+	}
+	task, intent, err := e.m.pg.UsageTotals(taskID, intentID)
+	if err != nil {
+		log.Printf("[budget] read the use of task %s: %v", taskID, err)
+		return "", false
+	}
+	reason, taskWide = b.Exceeded(task, intent)
+	e.budgetUse.Store(key, budgetReading{at: time.Now(), reason: reason, taskWide: taskWide})
 	return reason, taskWide
 }
 
@@ -78,7 +86,7 @@ func (e *Engine) taskOverBudget(taskID string) bool {
 	return taskWide
 }
 
-// forgetBudget removes the cached reading of one intent.
+// forgetBudget removes the cached result of one intent.
 func (e *Engine) forgetBudget(taskID string, intentID int64) {
 	e.budgetUse.Delete(fmt.Sprintf("%s/%d", taskID, intentID))
 }

@@ -41,6 +41,8 @@ vocabulary: {
 
 	// Model API request fields.
 	thinking:     true // the thinking field of an Anthropic request
+	recording:    true // the recording proxy, a part of Lantern
+	enrichment:   true // the enrichment client, a part of Lantern
 	reasoning:    true // the reasoning effort setting of a model profile
 	compaction:   true // folding cold exploration nodes into digests
 	truncation:   true // capping tool output bytes with a disk spill pointer
