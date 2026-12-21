@@ -1,6 +1,6 @@
 # Tracing
 
-Capture detailed execution traces for debugging and analysis. Traces include DOM snapshots, screenshots, network activity, and console logs.
+Capture detailed traces of the run. Use them to debug and analyze the run. Traces include DOM snapshots, screenshots, network activity, and console logs.
 
 ## Basic Usage
 
@@ -19,15 +19,15 @@ playwright-cli tracing-stop
 
 ## Trace Output Files
 
-When you start tracing, Playwright creates a `traces/` directory with several files:
+When you start a trace, Playwright creates a `traces/` directory with several files:
 
 ### `trace-{timestamp}.trace`
 
-**Action log** - The main trace file containing:
+**Action log** - The main trace file. It contains:
 - Every action performed (clicks, fills, navigations)
 - DOM snapshots before and after each action
 - Screenshots at each step
-- Timing information
+- Time information
 - Console messages
 - Source locations
 
@@ -37,7 +37,7 @@ When you start tracing, Playwright creates a `traces/` directory with several fi
 - All HTTP requests and responses
 - Request headers and bodies
 - Response headers and bodies
-- Timing (DNS, connect, TLS, TTFB, download)
+- Time of each phase (DNS, connect, TLS, TTFB, download)
 - Resource sizes
 - Failed requests and errors
 
@@ -134,6 +134,6 @@ find .playwright-cli/traces -mtime +7 -delete
 
 ## Limitations
 
-- Traces add overhead to automation
+- Traces add overhead to automated runs
 - Large traces can consume significant disk space
 - Some dynamic content may not replay perfectly
