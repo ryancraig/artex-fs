@@ -87,7 +87,7 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func decodeDeepenFindingRequest(w http.ResponseWriter, r *http.Request) (string, int, string) {
+func decodeDeepenFindingRequest(w http.ResponseWriter, r *http.Request) (description string, status int, msg string) {
 	assert.That(w != nil && r != nil, "writer and request must not be nil")
 	var req struct {
 		Description string `json:"description"`
@@ -99,7 +99,7 @@ func decodeDeepenFindingRequest(w http.ResponseWriter, r *http.Request) (string,
 		}
 		return "", http.StatusBadRequest, "bad json: " + err.Error()
 	}
-	description := strings.TrimSpace(req.Description)
+	description = strings.TrimSpace(req.Description)
 	switch {
 	case description == "":
 		return "", 400, "description is required"
@@ -110,7 +110,7 @@ func decodeDeepenFindingRequest(w http.ResponseWriter, r *http.Request) (string,
 	return description, 0, ""
 }
 
-func (s *Server) resolveFindingOriginTask(id int64) (*db.Finding, *Task, int, string) {
+func (s *Server) resolveFindingOriginTask(id int64) (finding *db.Finding, t *Task, status int, msg string) {
 	assert.That(s != nil && id > 0, "server and finding id must be valid")
 	finding, err := s.m.pg.GetFinding(id)
 	if err != nil {

@@ -26,38 +26,51 @@ func (s *Server) prepareFindingCaseExport(fs []*db.Finding) ([]*db.Finding, *fin
 		plan.selected[f.ID] = true
 	}
 	for _, f := range fs {
-		cid, err := s.m.pg.FindingCaseID(f.ID)
+		var err error
+		expanded, err = s.addFindingCaseToExport(f.ID, plan, seen, expanded)
 		if err != nil {
 			return nil, nil, err
-		}
-		if cid == 0 {
-			continue
-		}
-		if _, ok := plan.cases[cid]; ok {
-			continue
-		}
-		c, err := s.m.pg.GetFindingCase(cid)
-		if err != nil {
-			return nil, nil, err
-		}
-		if c == nil || !c.Active {
-			continue
-		}
-		plan.cases[cid] = c
-		members, _, err := s.m.pg.FindingCaseMembers(cid, 1, 1000000)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, m := range members {
-			plan.membership[m.ID] = cid
-			if !seen[m.ID] {
-				seen[m.ID] = true
-				expanded = append(expanded, m)
-			}
 		}
 	}
 	assert.That(len(expanded) >= len(fs), "expanded findings must include all selected findings")
 	return expanded, plan, nil
+}
+
+// addFindingCaseToExport adds the active case of one finding to plan, and
+// appends the case members that are not in seen to expanded.
+func (s *Server) addFindingCaseToExport(findingID int64, plan *findingCaseExportPlan, seen map[int64]bool, expanded []*db.Finding) ([]*db.Finding, error) {
+	assert.That(s != nil && plan != nil && seen != nil, "server, export plan and seen set must not be nil")
+	cid, err := s.m.pg.FindingCaseID(findingID)
+	if err != nil {
+		return nil, err
+	}
+	if cid == 0 {
+		return expanded, nil
+	}
+	if _, ok := plan.cases[cid]; ok {
+		return expanded, nil
+	}
+	c, err := s.m.pg.GetFindingCase(cid)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil || !c.Active {
+		return expanded, nil
+	}
+	plan.cases[cid] = c
+	members, _, err := s.m.pg.FindingCaseMembers(cid, 1, 1000000)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range members {
+		plan.membership[m.ID] = cid
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			expanded = append(expanded, m)
+		}
+	}
+	assert.That(plan.cases[cid] == c, "export plan must hold the added case")
+	return expanded, nil
 }
 
 func (s *Server) buildCompositeCaseFinding(first *db.Finding, cid int64, fs []*db.Finding, plan *findingCaseExportPlan) (*db.Finding, error) {
@@ -89,11 +102,10 @@ func (s *Server) buildCompositeCaseFinding(first *db.Finding, cid int64, fs []*d
 	return composite, nil
 }
 
-func mergeCaseMembers(composite *db.Finding, cid int64, fs []*db.Finding, membership map[int64]int64) ([]string, string) {
+func mergeCaseMembers(composite *db.Finding, cid int64, fs []*db.Finding, membership map[int64]int64) (refs []string, evidence string) {
 	assert.That(composite != nil && cid > 0, "composite finding and case id must be valid")
 	assets := map[int64]bool{}
-	var refs []string
-	var evidence strings.Builder
+	var ev strings.Builder
 	for _, member := range fs {
 		if membership[member.ID] != cid {
 			continue
@@ -106,9 +118,9 @@ func mergeCaseMembers(composite *db.Finding, cid int64, fs []*db.Finding, member
 			}
 		}
 		refs = append(refs, fmt.Sprintf("#%d [%s] %s", member.ID, member.Severity, member.Name))
-		fmt.Fprintf(&evidence, "Original submission #%d: %s\n%s\n\n", member.ID, member.Summary, member.Evidence)
+		fmt.Fprintf(&ev, "Original submission #%d: %s\n%s\n\n", member.ID, member.Summary, member.Evidence)
 		if member.Report != "" {
-			fmt.Fprintf(&evidence, "Original report #%d:\n%s\n\n", member.ID, member.Report)
+			fmt.Fprintf(&ev, "Original report #%d:\n%s\n\n", member.ID, member.Report)
 		}
 		for _, b := range member.TrafficBindings {
 			b.Note = fmt.Sprintf("From submission #%d; %s", member.ID, b.Note)
@@ -116,7 +128,7 @@ func mergeCaseMembers(composite *db.Finding, cid int64, fs []*db.Finding, member
 		}
 	}
 	assert.That(len(composite.ExportMemberIDs) == len(refs), "member id and reference counts must match")
-	return refs, evidence.String()
+	return refs, ev.String()
 }
 
 // consolidateFindingCaseExport builds composite records after staging real

@@ -35,11 +35,11 @@ func (execPathLookup) LookPath(file string) (string, error) {
 
 // resolveStdioMCPCommand selects a local playwright-mcp binary when an MCP
 // server uses `npx @playwright/mcp ...`, or leaves the command as written.
-func resolveStdioMCPCommand(command string, args []string) (string, []string) {
+func resolveStdioMCPCommand(command string, args []string) (resolved string, resolvedArgs []string) {
 	return resolveStdioMCPCommandWith(command, args, execPathLookup{})
 }
 
-func resolveStdioMCPCommandWith(command string, args []string, finder pathLookup) (string, []string) {
+func resolveStdioMCPCommandWith(command string, args []string, finder pathLookup) (resolved string, resolvedArgs []string) {
 	assert.That(finder != nil, "path finder must not be nil")
 	out := append([]string(nil), args...)
 	if filepath.Base(strings.TrimSpace(command)) != "npx" {

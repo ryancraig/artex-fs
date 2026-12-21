@@ -200,7 +200,7 @@ func applyBatchCategoryResults(items []batchCategoryItem, updated map[string]boo
 			items[i].Error = "task not found"
 		}
 	}
-	assert.That(len(items) >= 0, "batch result loop finished")
+	assert.That(len(items) == 0 || items[len(items)-1].OK || items[len(items)-1].Error != "", "each batch item must have a result")
 }
 
 // updateTasksCategoryBatch moves each selected task into one category or clears it.

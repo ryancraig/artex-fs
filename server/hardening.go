@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/authz"
 )
 
@@ -62,7 +63,7 @@ func newIPRateLimiter(burst int, window time.Duration) *ipRateLimiter {
 	}
 }
 
-func (l *ipRateLimiter) allow(ip string, now time.Time) (bool, int) {
+func (l *ipRateLimiter) allow(ip string, now time.Time) (allowed bool, retryAfter int) {
 	if l == nil {
 		return true, 0
 	}
@@ -84,7 +85,7 @@ func (l *ipRateLimiter) allow(ip string, now time.Time) (bool, int) {
 		return true, 0
 	}
 	if b.count >= l.burst {
-		retryAfter := int(time.Until(b.resetAt).Seconds())
+		retryAfter = int(time.Until(b.resetAt).Seconds())
 		if retryAfter < 1 {
 			retryAfter = 1
 		}
@@ -232,6 +233,23 @@ func (s *Server) initHardeningFromEnv() error {
 	return nil
 }
 
+// readFileInRoot reads the file at path through an os.Root of its directory,
+// so that the read cannot leave that directory.
+func readFileInRoot(path string) (data []byte, err error) {
+	clean := filepath.Clean(path)
+	assert.That(clean != "", "clean file path must not be empty")
+	root, err := os.OpenRoot(filepath.Dir(clean))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := root.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	return root.ReadFile(filepath.Base(clean))
+}
+
 // SeedAdminPasswordFromEnv hashes and stores a bootstrap password when none exists yet.
 func (s *Server) SeedAdminPasswordFromEnv() error {
 	if s.m == nil || s.m.pg == nil {
@@ -240,7 +258,7 @@ func (s *Server) SeedAdminPasswordFromEnv() error {
 	pw := strings.TrimSpace(os.Getenv(envAdminPassword))
 	if pw == "" {
 		if path := strings.TrimSpace(os.Getenv(envAdminPasswordFile)); path != "" {
-			raw, err := os.ReadFile(path)
+			raw, err := readFileInRoot(path)
 			if err != nil {
 				return fmt.Errorf("read %s: %w", envAdminPasswordFile, err)
 			}
@@ -262,10 +280,15 @@ func (s *Server) SeedAdminPasswordFromEnv() error {
 }
 
 // ComputeRestoreManifestHMAC computes an HMAC-SHA256 tag over the staged manifest bytes.
-func ComputeRestoreManifestHMAC(key, manifest []byte) string {
+func ComputeRestoreManifestHMAC(key, manifest []byte) (string, error) {
+	assert.That(len(key) > 0, "restore HMAC key must not be empty")
 	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write(manifest)
-	return hex.EncodeToString(mac.Sum(nil))
+	if _, err := mac.Write(manifest); err != nil {
+		return "", fmt.Errorf("compute restore manifest HMAC: %w", err)
+	}
+	tag := hex.EncodeToString(mac.Sum(nil))
+	assert.That(len(tag) == 2*sha256.Size, "HMAC-SHA256 hex tag must be 64 characters")
+	return tag, nil
 }
 
 // WriteRestoreHMAC writes the restore manifest HMAC into keyDir outside worker-writable dataDir.
@@ -273,7 +296,10 @@ func WriteRestoreHMAC(keyDir string, key, manifest []byte) error {
 	if strings.TrimSpace(keyDir) == "" || len(key) == 0 {
 		return fmt.Errorf("restore HMAC requires keyDir and key")
 	}
-	tag := ComputeRestoreManifestHMAC(key, manifest)
+	tag, err := ComputeRestoreManifestHMAC(key, manifest)
+	if err != nil {
+		return err
+	}
 	return os.WriteFile(filepath.Join(keyDir, restoreHMACFileName), []byte(tag+"\n"), 0o600)
 }
 
@@ -282,12 +308,15 @@ func VerifyRestoreHMAC(keyDir string, key, manifest []byte) error {
 	if strings.TrimSpace(keyDir) == "" || len(key) == 0 {
 		return fmt.Errorf("restore HMAC verification requires keyDir and key")
 	}
-	raw, err := os.ReadFile(filepath.Join(keyDir, restoreHMACFileName))
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(keyDir, restoreHMACFileName)))
 	if err != nil {
 		return fmt.Errorf("missing restore signature in key directory: %w", err)
 	}
 	got := strings.TrimSpace(string(raw))
-	want := ComputeRestoreManifestHMAC(key, manifest)
+	want, err := ComputeRestoreManifestHMAC(key, manifest)
+	if err != nil {
+		return err
+	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 		return fmt.Errorf("restore manifest HMAC mismatch")
 	}

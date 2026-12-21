@@ -118,7 +118,7 @@ func (s *logSinkT) runLogDBWriter(ctx context.Context, pg *db.DB, ch <-chan dbWr
 			}
 			id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
 			if err != nil {
-				if _, wErr := os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n")); wErr != nil {
+				if _, wErr := os.Stderr.WriteString("[logsink] db write: " + err.Error() + "\n"); wErr != nil {
 					return
 				}
 				continue
@@ -172,7 +172,7 @@ func (s *logSinkT) Write(p []byte) (int, error) {
 	if strings.TrimSpace(line) != "" {
 		s.add(parseLog(line))
 	}
-	assert.That(len(p) >= 0, "written length must be non-negative")
+	assert.That(len(line) <= len(p), "trimmed line must not be longer than the input")
 	return len(p), nil
 }
 

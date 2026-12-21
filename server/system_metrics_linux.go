@@ -80,13 +80,13 @@ func readFileInDir(dir, name string) ([]byte, error) {
 	return data, readErr
 }
 
-func cgroupCPU() (uint64, float64, bool) {
+func cgroupCPU() (use uint64, limit float64, ok bool) {
 	for _, dir := range []string{"/sys/fs/cgroup", "/sys/fs/cgroup/cpu"} {
-		use, ok := parseCgroupCPUUsage(dir)
+		use, ok = parseCgroupCPUUsage(dir)
 		if !ok {
 			continue
 		}
-		limit := parseCgroupCPULimit(dir)
+		limit = parseCgroupCPULimit(dir)
 		assert.That(limit > 0, "cpu limit must be positive")
 		return use, limit, true
 	}
@@ -122,7 +122,7 @@ func parseCgroupCPULimit(dir string) float64 {
 	}
 	quota, qErr := strconv.ParseFloat(f[0], 64)
 	period, pErr := strconv.ParseFloat(f[1], 64)
-	if qErr == nil && pErr == nil && period > 0 {
+	if qErr == nil && pErr == nil && period > 0 && quota > 0 {
 		limit = quota / period
 	}
 	assert.That(limit > 0, "cpu limit must remain positive")
