@@ -7,9 +7,9 @@ import (
 	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Notify signals that the asset/exploration graph changed. A debounced consumer
+// Wake signals that the asset/exploration graph changed. A debounced consumer
 // wakes the planner. The call does not block.
-func (t *Task) Notify() {
+func (t *Task) Wake() {
 	assert.That(t != nil, "task must not be nil")
 	select {
 	case t.notify <- struct{}{}:
@@ -17,7 +17,7 @@ func (t *Task) Notify() {
 	}
 }
 
-// NotifyDone wakes the planner like `Notify` and adds a hint: a worker finished
+// NotifyDone wakes the planner like `Wake` and adds a hint: a worker finished
 // intentID, and that caused this wake-up. The planner reads the saved triggers in
 // the next round, so it can tell which intent finished, with its output. Events
 // collect (debounce) until the round drains them with drainTriggers.
@@ -29,7 +29,7 @@ func (t *Task) NotifyDone(intentID int64) {
 		assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 		t.trigMu.Unlock()
 	}
-	t.Notify()
+	t.Wake()
 }
 
 // NotifyFinding records that a worker reported a finding on intentID (summary),
@@ -40,7 +40,7 @@ func (t *Task) NotifyFinding(intentID int64, summary string) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "finding", IntentID: intentID, Detail: summary})
 	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
-	t.Notify()
+	t.Wake()
 }
 
 // NotifyGoal records that the human added one OR MORE goals in a single set_goals call
@@ -59,7 +59,7 @@ func (t *Task) NotifyGoal(texts []string) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal", Goals: texts})
 	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
-	t.Notify()
+	t.Wake()
 }
 
 // NotifyHint records that the human (through the main agent) or a cross-task orchestrator
@@ -76,7 +76,7 @@ func (t *Task) NotifyHint(texts []string) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "hint", Hints: texts})
 	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
-	t.Notify()
+	t.Wake()
 }
 
 // NotifyGoalDeleted records that the human deleted a goal in the goal panel of the overview.
@@ -92,7 +92,7 @@ func (t *Task) NotifyGoalDeleted(text string) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
 	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
-	t.Notify()
+	t.Wake()
 }
 
 // NotifyGoalEdited records that the human edited a goal in the goal panel of the overview.
@@ -108,7 +108,7 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
 	assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 	t.trigMu.Unlock()
-	t.Notify()
+	t.Wake()
 }
 
 // NotifyCancelled records that the human deleted intentID for the given reason.
@@ -124,7 +124,7 @@ func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 		assert.That(len(t.pendingTriggers) > 0, "trigger list must hold the new event")
 		t.trigMu.Unlock()
 	}
-	t.Notify()
+	t.Wake()
 }
 
 // drainTriggers returns and clears the trigger events accumulated since the last round.

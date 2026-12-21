@@ -231,9 +231,9 @@ func (c engineWorkController) SteerWork(intentID int64, msg string) error {
 
 type taskNotifier struct{ t *Task }
 
-func (n taskNotifier) Notify() {
+func (n taskNotifier) Wake() {
 	assert.That(n.t != nil, "notifier task must not be nil")
-	n.t.Notify()
+	n.t.Wake()
 }
 
 func (n taskNotifier) NotifyFinding(intentID int64, summary string) {

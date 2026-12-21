@@ -601,7 +601,7 @@ func (t *ToolSet) notifyAfterFinding(intentID int64, summary string) {
 		return
 	}
 	if t.notify != nil {
-		t.notify.Notify()
+		t.notify.Wake()
 	}
 }
 
@@ -829,7 +829,7 @@ func (r addHintRunner) Run(ctx context.Context, in json.RawMessage) (actool.Resu
 		case r.ts.notifyHint != nil:
 			r.ts.notifyHint.NotifyHints(addedTexts)
 		case r.ts.notify != nil:
-			r.ts.notify.Notify()
+			r.ts.notify.Wake()
 		}
 	}
 	assert.That(len(ids) == len(items), "hint result IDs must match input")
@@ -924,7 +924,7 @@ func (t *ToolSet) notifyAfterGoals(addedTexts []string) {
 	case t.notifyGoal != nil:
 		t.notifyGoal.NotifyGoals(addedTexts)
 	case t.notify != nil:
-		t.notify.Notify()
+		t.notify.Wake()
 	}
 	if t.resumeTask != nil {
 		t.resumeTask.ResumeTask()

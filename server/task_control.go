@@ -412,7 +412,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		if !changed {
 			return out, fmt.Errorf("%w: intent is no longer in the paused state", db.ErrIntentStateConflict)
 		}
-		t.Notify()
+		t.Wake()
 		out.State = "open"
 	case "cancel":
 		return s.cancelControlIntent(ctx, t, node, reason, mode)

@@ -36,7 +36,7 @@ type WorkSteerer interface {
 
 // TaskNotifier wakes the planner after a graph change.
 type TaskNotifier interface {
-	Notify()
+	Wake()
 }
 
 // TaskResumer moves a paused or stopped task back to running.

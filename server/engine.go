@@ -235,7 +235,7 @@ func (e *Engine) AbortDelete(taskID string, keepPaused bool) {
 	e.deleteMu.Unlock()
 	if !keepPaused && e.m != nil {
 		if t, ok := e.m.Task(taskID); ok {
-			t.Notify()
+			t.Wake()
 		}
 	}
 }
@@ -351,7 +351,7 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
-	t.Notify()
+	t.Wake()
 }
 
 // execContextFor returns a live per-task context derived from parent, recreating
@@ -852,7 +852,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		e.deleteMu.RUnlock()
-		t.Notify() // already running — just nudge a planning round
+		t.Wake() // already running — just nudge a planning round
 		return
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 1)
@@ -872,7 +872,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	// this check and would cause a spurious kick. On automatic recovery after a restart there may
 	// also be only running intents left, which should be skipped likewise.
 	if has, _ := t.Store.HasActiveIntent(); !has {
-		t.Notify() // kick the first planning round (acted on once LLM is ready)
+		t.Wake() // kick the first planning round (acted on once LLM is ready)
 	}
 }
 
@@ -1301,7 +1301,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		log.Printf("[worker %s] task %s intent #%d killed (stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
-		t.Notify()
+		t.Wake()
 		return true
 	}
 	if err != nil {

@@ -62,7 +62,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 			writeTaskAssetError(w, regErr)
 			return
 		}
-		task.Notify()
+		task.Wake()
 		writeJSON(w, http.StatusOK, mutation)
 		return
 	}
@@ -71,7 +71,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 		writeTaskAssetError(w, err)
 		return
 	}
-	task.Notify()
+	task.Wake()
 	writeJSON(w, http.StatusOK, mutation)
 }
 
@@ -102,7 +102,7 @@ func (s *Server) detachTaskAsset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "asset is not associated with this task")
 		return
 	}
-	task.Notify()
+	task.Wake()
 	writeJSON(w, http.StatusOK, map[string]any{"detached": assetID})
 }
 

@@ -225,7 +225,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 
 	// wake the active task so a task created while idle starts exploring.
 	if t := s.m.ActiveTask(); t != nil {
-		t.Notify()
+		t.Wake()
 	}
 	return nil
 }

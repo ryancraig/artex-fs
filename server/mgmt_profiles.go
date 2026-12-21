@@ -200,7 +200,7 @@ func (s *Server) restoreTaskAfterProfileDelete(pg *db.DB, task *Task) {
 			log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
 		}
 	}
-	task.Notify()
+	task.Wake()
 }
 
 // pgActivateProfile makes one LLM profile the active profile.
