@@ -171,6 +171,7 @@ func (s *Server) validateFindingReviewCompletion(conv int64) error {
 }
 
 func matchUnifiedReportSection(t string, aliases [][]string) int {
+	assert.That(len(aliases) > 0, "report section aliases must not be empty")
 	if !strings.HasPrefix(t, "#") {
 		return -1
 	}
@@ -189,58 +190,73 @@ func matchUnifiedReportSection(t string, aliases [][]string) int {
 	return -1
 }
 
+// unifiedReportScan holds the state of one pass over the lines of a unified
+// report.
+type unifiedReportScan struct {
+	aliases    [][]string
+	found      []bool
+	current    int
+	hasContent bool
+	fence      string
+}
+
+// finish marks the current section as found when it has content.
+func (sc *unifiedReportScan) finish() {
+	assert.That(sc != nil && len(sc.found) == len(sc.aliases), "report scan must be initialized")
+	if sc.current >= 0 && sc.hasContent {
+		sc.found[sc.current] = true
+	}
+}
+
+// line reads one trimmed line of the report.
+func (sc *unifiedReportScan) line(t string) {
+	assert.That(sc != nil, "report scan must not be nil")
+	if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+		marker := t[:3]
+		switch sc.fence {
+		case "":
+			sc.fence = marker
+		case marker:
+			sc.fence = ""
+		}
+		return
+	}
+	if sc.fence != "" {
+		if t != "" {
+			sc.hasContent = true
+		}
+		return
+	}
+	if next := matchUnifiedReportSection(t, sc.aliases); next >= 0 {
+		sc.finish()
+		sc.current = next
+		sc.hasContent = false
+		return
+	}
+	if strings.HasPrefix(t, "#") {
+		return
+	}
+	if t != "" && t != "---" && t != "***" && t != ">" {
+		sc.hasContent = true
+	}
+}
+
 // validateUnifiedFindingReport checks required report sections and balanced code
 // blocks.
 func validateUnifiedFindingReport(report string) error {
 	aliases := [][]string{{"overview", "summary"}, {"impact"}, {"prerequisite", "precondition"}, {"reproduction", "reproduce"}, {"evidence"}, {"poc", "full script", "verification script", "proof of concept"}, {"root cause"}, {"remediation", "recommendation", "fix"}}
 	names := []string{"Overview", "Impact", "Prerequisites", "Reproduction steps", "Evidence", "PoC", "Root cause analysis", "Remediation"}
 	assert.That(len(aliases) == len(names), "report section aliases and names must align")
-	found := make([]bool, len(aliases))
-	current := -1
-	hasContent := false
-	fence := ""
-	finish := func() {
-		if current >= 0 && hasContent {
-			found[current] = true
-		}
-	}
+	sc := &unifiedReportScan{aliases: aliases, found: make([]bool, len(aliases)), current: -1}
 	for _, line := range strings.Split(report, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			marker := t[:3]
-			switch fence {
-			case "":
-				fence = marker
-			case marker:
-				fence = ""
-			}
-			continue
-		}
-		if fence != "" {
-			if t != "" {
-				hasContent = true
-			}
-			continue
-		}
-		if next := matchUnifiedReportSection(t, aliases); next >= 0 {
-			finish()
-			current = next
-			hasContent = false
-			continue
-		}
-		if strings.HasPrefix(t, "#") {
-			continue
-		}
-		if t != "" && t != "---" && t != "***" && t != ">" {
-			hasContent = true
-		}
+		sc.line(strings.TrimSpace(line))
 	}
-	finish()
-	if fence != "" {
+	sc.finish()
+	if sc.fence != "" {
 		return errors.New("the unified report has an unclosed code block and may be truncated; complete it before saving")
 	}
 	missing := []string{}
-	for i, ok := range found {
+	for i, ok := range sc.found {
 		if !ok {
 			missing = append(missing, names[i])
 		}

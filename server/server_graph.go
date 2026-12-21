@@ -4,26 +4,29 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
-		// Back-compat: bare list shape when the task can't be resolved.
+		// Back-compat: bare list shape when the server cannot find the task.
 		writeJSON(w, 200, []any{})
 		return
 	}
 	q := r.URL.Query()
 	limit := min(atoiDefault(q.Get("limit"), 300), 500)
-	// No paging params → preserve the legacy bare-array response so existing callers
-	// (and the poll) keep working unchanged.
+	// No page params → keep the legacy bare-array response, so that the callers
+	// of today (and the poll) continue to work without change.
 	if q.Get("before") == "" && q.Get("page") == "" {
 		in, err := t.Store.ListByKind(db.KindIntent, limit)
 		if err != nil {
-			log.Printf("[intents] task=%s limit=%d: %v", t.ID, limit, err)
+			log.Printf("[intents] task=%s limit=%s: %v", t.ID, strconv.Itoa(limit), err)
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -37,7 +40,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 	before := int64(atoiDefault(q.Get("before"), 0))
 	in, hasMore, err := taskIntentHistoryPage(t.Store, before, limit, false, 0)
 	if err != nil {
-		log.Printf("[intents] task=%s before=%d limit=%d: %v", t.ID, before, limit, err)
+		log.Printf("[intents] task=%s before=%s limit=%s: %v", t.ID, strconv.FormatInt(before, 10), strconv.Itoa(limit), err)
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -72,12 +75,12 @@ func inheritedIntentResult(state string) bool {
 	}
 }
 
-// inheritedGraphSnapshot exposes immutable source-task history without leaking
-// work that is still open or running. Edges are filtered with the nodes so the
-// response cannot contain dangling ids that reveal hidden live intent topology.
-func inheritedGraphSnapshot(nodes []*db.Node, edges []db.Edge, sourceTaskID int64) ([]*db.Node, []db.Edge) {
+// inheritedGraphSnapshot shows the immutable history of a source task, and
+// does not leak work that is still open or running. It filters the edges with
+// the nodes. So the response has no loose IDs that show hidden live intents.
+func inheritedGraphSnapshot(nodes []*db.Node, edges []db.Edge, sourceTaskID int64) (filteredNodes []*db.Node, filteredEdges []db.Edge) {
 	visible := make(map[int64]struct{}, len(nodes))
-	filteredNodes := make([]*db.Node, 0, len(nodes))
+	filteredNodes = make([]*db.Node, 0, len(nodes))
 	for _, node := range nodes {
 		if node == nil || (node.Kind == db.KindIntent && !inheritedIntentResult(node.State)) {
 			continue
@@ -87,7 +90,7 @@ func inheritedGraphSnapshot(nodes []*db.Node, edges []db.Edge, sourceTaskID int6
 		visible[node.ID] = struct{}{}
 		filteredNodes = append(filteredNodes, node)
 	}
-	filteredEdges := make([]db.Edge, 0, len(edges))
+	filteredEdges = make([]db.Edge, 0, len(edges))
 	for _, edge := range edges {
 		if _, ok := visible[edge.From]; !ok {
 			continue
@@ -97,21 +100,25 @@ func inheritedGraphSnapshot(nodes []*db.Node, edges []db.Edge, sourceTaskID int6
 		}
 		filteredEdges = append(filteredEdges, edge)
 	}
+	assert.That(len(filteredNodes) <= len(nodes) && len(filteredEdges) <= len(edges), "filtered graph must not grow")
 	return filteredNodes, filteredEdges
 }
 
 // taskIntentHistoryPage returns one newest-first page for an exploration.
-// A source may have many open/running intents, so keep paging until enough
-// historical results are collected instead of leaking its frontier into the UI.
-func taskIntentHistoryPage(store *db.ExplorationStore, before int64, limit int, inherited bool, sourceTaskID int64) ([]*db.Node, bool, error) {
+// A source can have many open or running intents. So it reads more pages until
+// it has enough history results, and does not leak its frontier into the UI.
+func taskIntentHistoryPage(store *db.ExplorationStore, before int64, limit int, inherited bool, sourceTaskID int64) (nodes []*db.Node, hasMore bool, err error) {
+	assert.That(store != nil, "exploration store must not be nil")
 	if !inherited {
 		return store.ListByKindPage(db.KindIntent, before, limit)
 	}
 	batch := max(limit, 300)
 	cursor := before
 	out := make([]*db.Node, 0, limit+1)
-	for {
-		page, more, err := store.ListByKindPage(db.KindIntent, cursor, batch)
+	more := true
+	for more {
+		var page []*db.Node
+		page, more, err = store.ListByKindPage(db.KindIntent, cursor, batch)
 		if err != nil {
 			return nil, false, err
 		}
@@ -126,15 +133,17 @@ func taskIntentHistoryPage(store *db.ExplorationStore, before int64, limit int, 
 				return out[:limit], true, nil
 			}
 		}
-		if !more || len(page) == 0 {
-			return out, false, nil
+		if len(page) == 0 {
+			break
 		}
 		cursor = page[len(page)-1].ID
 	}
+	return out, false, nil
 }
 
 // explorationGraph returns the whole exploration chain (task graph) as nodes+edges.
 func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, map[string]any{"nodes": []any{}, "edges": []any{}})
@@ -173,14 +182,16 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"nodes": taskNodeDTOs(nodes), "edges": edgeDTOs(edges)})
 }
 
-// explorationNodes serves the Broadcast board: this task's own exploration nodes as a
-// paged time series (newest first unless ?order=asc), filterable by kind/state
-// and a payload substring. Inherited nodes are deliberately out of scope — the
-// board reports what this task is doing right now, and paging across the source
-// tasks' stores would make the cursor meaningless.
-// Response also carries the edges touching the page plus the neighbour nodes
-// they point at, so each row can state where it came from and what it produced.
+// explorationNodes serves the Broadcast board. It gives the exploration nodes of
+// this task as a time series in pages (newest first unless ?order=asc). The
+// client can filter by kind, state and a part of the payload text.
+// Inherited nodes are deliberately out of scope. The board shows the current
+// work of this task, and pages across the stores of the source tasks make the
+// cursor meaningless.
+// The response also has the edges that touch the page, and the neighbour nodes
+// at their ends. So each row can show its origin and its result.
 func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 1)
 	size := atoiDefault(q.Get("size"), 20)
@@ -214,19 +225,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	neighbourSet := map[int64]bool{}
-	for _, e := range edges {
-		if !onPage[e.From] {
-			neighbourSet[e.From] = true
-		}
-		if !onPage[e.To] {
-			neighbourSet[e.To] = true
-		}
-	}
-	neighbourIDs := make([]int64, 0, len(neighbourSet))
-	for id := range neighbourSet {
-		neighbourIDs = append(neighbourIDs, id)
-	}
+	neighbourIDs := edgeNeighbourIDs(edges, onPage)
 	neighbours, err := t.Store.NodesByIDs(neighbourIDs)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -247,11 +246,33 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// edgeNeighbourIDs returns the IDs at the ends of edges that are not on the
+// page, one time each.
+func edgeNeighbourIDs(edges []db.Edge, onPage map[int64]bool) []int64 {
+	assert.That(onPage != nil, "page node set must not be nil")
+	neighbourSet := map[int64]bool{}
+	for _, e := range edges {
+		if !onPage[e.From] {
+			neighbourSet[e.From] = true
+		}
+		if !onPage[e.To] {
+			neighbourSet[e.To] = true
+		}
+	}
+	neighbourIDs := make([]int64, 0, len(neighbourSet))
+	for id := range neighbourSet {
+		neighbourIDs = append(neighbourIDs, id)
+	}
+	assert.That(len(neighbourIDs) == len(neighbourSet), "neighbour IDs must match the neighbour set")
+	return neighbourIDs
+}
+
 // nodeAnchoredAssets resolves the exploration_anchors of the given nodes into
-// display-ready asset labels, keyed by node id. Anchors are provenance decoration
-// for the Broadcast board — a failure here must not cost the caller its page, so errors are
-// logged and degrade to "no assets".
+// asset labels for display, with the node ID as key. The anchors only show the
+// origin on the Broadcast board. A failure here must not cost the caller its
+// page, so the function logs errors and returns "no assets".
 func (s *Server) nodeAnchoredAssets(t *Task, nodeIDs []int64) map[string][]FindingAssetDTO {
+	assert.That(s != nil && t != nil, "server and task must not be nil")
 	out := map[string][]FindingAssetDTO{}
 	anchors, err := t.Store.NodeAssets(nodeIDs)
 	if err != nil {
@@ -271,7 +292,7 @@ func (s *Server) nodeAnchoredAssets(t *Task, nodeIDs []int64) map[string][]Findi
 	return out
 }
 
-// csvValues splits a comma-separated query parameter, dropping empty entries.
+// csvValues splits a comma-separated query parameter, and drops empty entries.
 func csvValues(s string) []string {
 	out := []string{}
 	for _, part := range strings.Split(s, ",") {

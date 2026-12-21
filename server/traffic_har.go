@@ -42,7 +42,7 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) resolveHARScopeHosts(rawTaskID string) ([]string, bool, int, string) {
+func (s *Server) resolveHARScopeHosts(rawTaskID string) (hosts []string, scoped bool, status int, msg string) {
 	assert.That(s != nil && s.m != nil, "server manager must not be nil")
 	if rawTaskID == "" {
 		return nil, false, 0, ""
@@ -54,7 +54,7 @@ func (s *Server) resolveHARScopeHosts(rawTaskID string) ([]string, bool, int, st
 	if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
 		return nil, true, http.StatusNotFound, "task not found"
 	}
-	hosts, err := s.m.Assets().HostsByTaskWithSources(taskID)
+	hosts, err = s.m.Assets().HostsByTaskWithSources(taskID)
 	if err != nil {
 		return nil, true, http.StatusInternalServerError, err.Error()
 	}

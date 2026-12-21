@@ -159,7 +159,7 @@ func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, template)
 }
 
-func buildTaskTemplatePatch(req taskTemplateRequest, present map[string]struct{}) (db.TaskTemplatePatch, string) {
+func buildTaskTemplatePatch(req taskTemplateRequest, present map[string]struct{}) (patch db.TaskTemplatePatch, problem string) {
 	assert.That(present != nil, "present key set must not be nil")
 	_, catPresent := present["category_id"]
 	_, rulesPresent := present["intercept_rules"]
@@ -168,7 +168,7 @@ func buildTaskTemplatePatch(req taskTemplateRequest, present map[string]struct{}
 	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && !remarkPresent && !workerPresent {
 		return db.TaskTemplatePatch{}, "at least one of name, description, goal, remark, category_id, intercept_rules or worker_count is required"
 	}
-	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
+	patch = db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
 	if remarkPresent {
 		if req.Remark == nil {
 			empty := ""

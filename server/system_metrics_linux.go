@@ -80,13 +80,13 @@ func readFileInDir(dir, name string) ([]byte, error) {
 	return data, readErr
 }
 
-func cgroupCPU() (uint64, float64, bool) {
+func cgroupCPU() (use uint64, limit float64, ok bool) {
 	for _, dir := range []string{"/sys/fs/cgroup", "/sys/fs/cgroup/cpu"} {
-		use, ok := parseCgroupCPUUsage(dir)
+		use, ok = parseCgroupCPUUsage(dir)
 		if !ok {
 			continue
 		}
-		limit := parseCgroupCPULimit(dir)
+		limit = parseCgroupCPULimit(dir)
 		assert.That(limit > 0, "cpu limit must be positive")
 		return use, limit, true
 	}
@@ -94,6 +94,7 @@ func cgroupCPU() (uint64, float64, bool) {
 }
 
 func parseCgroupCPUUsage(dir string) (uint64, bool) {
+	assert.That(dir != "", "cgroup directory must not be empty")
 	b, err := readFileInDir(dir, "cpu.stat")
 	if err != nil {
 		return 0, false
@@ -122,7 +123,7 @@ func parseCgroupCPULimit(dir string) float64 {
 	}
 	quota, qErr := strconv.ParseFloat(f[0], 64)
 	period, pErr := strconv.ParseFloat(f[1], 64)
-	if qErr == nil && pErr == nil && period > 0 {
+	if qErr == nil && pErr == nil && period > 0 && quota > 0 {
 		limit = quota / period
 	}
 	assert.That(limit > 0, "cpu limit must remain positive")
@@ -172,6 +173,7 @@ func cgroupMemoryUsage(d controllerDirs) (uint64, bool) {
 
 // cgroupLimit returns the smallest finite limit from leaf to mount root.
 func cgroupLimit(d controllerDirs, v2Name, v1Name string) uint64 {
+	assert.That(v2Name != "" && v1Name != "", "cgroup file names must not be empty")
 	if d.leaf == "" {
 		return 0
 	}
