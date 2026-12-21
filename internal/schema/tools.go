@@ -12,6 +12,26 @@ import (
 // ToolDefinition returns the name of the CUE contract for the input of a tool.
 // For the tool list_tasks and the prefix MCP, it is #MCPListTasksInput.
 func ToolDefinition(prefix, tool string) string {
+	return definitionName(prefix, tool, "Input")
+}
+
+// ResultDefinition returns the name of the CUE contract for the result of a tool.
+func ResultDefinition(prefix, tool string) string {
+	return definitionName(prefix, tool, "Result")
+}
+
+// VerifyResult compares the JSON result of a tool with its closed contract.
+func VerifyResult(prefix, tool, result string) error {
+	assert.That(tool != "", "tool name must not be empty")
+	v, err := Shared()
+	if err != nil {
+		return err
+	}
+	assert.That(v != nil, "validator must not be nil")
+	return v.Verify(ResultDefinition(prefix, tool), []byte(result), nil)
+}
+
+func definitionName(prefix, tool, suffix string) string {
 	assert.That(tool != "", "tool name must not be empty")
 	assert.That(!strings.HasPrefix(prefix, "#"), "prefix must not have the number sign")
 	var name strings.Builder
@@ -20,7 +40,7 @@ func ToolDefinition(prefix, tool string) string {
 			name.WriteString(strings.ToUpper(word[:1]) + word[1:])
 		}
 	}
-	return "#" + prefix + name.String() + "Input"
+	return "#" + prefix + name.String() + suffix
 }
 
 // VerifyTool compares the input of a tool with its closed contract and returns

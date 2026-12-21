@@ -38,7 +38,10 @@ type mcpTool struct {
 	Name        string
 	Scope       string
 	Description string
-	Run         func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error)
+	// NoResultContract is true for plain text, and for a report that its own
+	// package compares with a contract.
+	NoResultContract bool
+	Run              func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error)
 }
 
 func (s *Server) mcpTools() []mcpTool {
@@ -64,9 +67,7 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "get_task_graph", Scope: db.APIScopeRead,
 			Description: "Read the exploration-graph overview of the given task: asset counts, directions still to explore, findings and coverage. " + mcpUntrustedNote,
-			Run: func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
-				return s.mcpDelegate(ctx, token, in, s.toolGetTaskGraph())
-			},
+			Run:         s.mcpGetTaskGraph,
 		},
 		{
 			Name: "list_task_findings", Scope: db.APIScopeRead,
@@ -76,12 +77,12 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "export_task_sarif", Scope: db.APIScopeRead,
 			Description: "Export confirmed findings of a task as an OASIS SARIF 2.1.0 JSON log validated against schema/sarif.cue. Sensitive traffic headers are redacted. " + mcpUntrustedNote,
-			Run:         s.mcpExportTaskSARIF,
+			Run:         s.mcpExportTaskSARIF, NoResultContract: true,
 		},
 		{
 			Name: "export_task_envelope", Scope: db.APIScopeRead,
 			Description: "Export confirmed findings of a task as a versioned lantern.infrashift.io/v1 PentestReport envelope with CUE policy gate evaluation. " + mcpUntrustedNote,
-			Run:         s.mcpExportTaskReport,
+			Run:         s.mcpExportTaskReport, NoResultContract: true,
 		},
 		{
 			Name: "list_companies", Scope: db.APIScopeRead,
@@ -133,7 +134,7 @@ func (s *Server) mcpTools() []mcpTool {
 		{
 			Name: "add_task_hint", Scope: db.APIScopeTaskControl,
 			Description: "Add strategic hints to a running task (for example \"focus on the login endpoint\"); the task reads them in its next planning round. Use text for a single hint and the hints array for several.",
-			Run:         s.mcpAddTaskHint,
+			Run:         s.mcpAddTaskHint, NoResultContract: true,
 		},
 	}
 }
@@ -324,6 +325,39 @@ func (s *Server) mcpListTasks(_ context.Context, token *db.APIToken, in json.Raw
 		rows = append(rows, s.mcpTaskRow(t, metrics, false))
 	}
 	return jsonResult(map[string]any{"tasks": rows, "total": total, "truncated": total > len(rows)})
+}
+
+// mcpGetTaskGraph returns the overview of one task. The overview also has a
+// summary of each linked task: the result has only those that the token may see.
+func (s *Server) mcpGetTaskGraph(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+	result, err := s.mcpDelegate(ctx, token, in, s.toolGetTaskGraph())
+	if err != nil || result.IsError || len(token.CompanyIDs) == 0 {
+		return result, err
+	}
+	var overview map[string]json.RawMessage
+	var related []json.RawMessage
+	if err := json.Unmarshal([]byte(result.Flatten()), &overview); err != nil {
+		return actool.Errorf("failed to parse the task overview"), nil
+	}
+	if err := json.Unmarshal(overview["related_tasks"], &related); err != nil {
+		return actool.Errorf("failed to parse the linked tasks"), nil
+	}
+	visible := make([]json.RawMessage, 0, len(related))
+	for _, raw := range related {
+		var item struct {
+			TaskID int64 `json:"source_task_id"`
+		}
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return actool.Errorf("failed to parse a linked task"), nil
+		}
+		if _, ok := s.mcpLookupTask(token, strconv.FormatInt(item.TaskID, 10)); ok {
+			visible = append(visible, raw)
+		}
+	}
+	if overview["related_tasks"], err = json.Marshal(visible); err != nil {
+		return actool.Errorf("failed to encode the linked tasks"), nil
+	}
+	return jsonResult(overview)
 }
 
 // mcpListTaskFindings reuses the in-task findings tool. That tool also returns

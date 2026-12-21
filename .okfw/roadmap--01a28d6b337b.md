@@ -39,6 +39,8 @@ These items are complete:
 - Each task needs a scope. The guard reads commands, browser tools and MCP tools, and the proxies check the same scope. Refer to ADR-0011.
 - Requests identify Lantern by default. Refer to ADR-0012.
 - Each `/api` request body and each built-in tool input has a closed CUE contract. Refer to ADR-0004.
+- Each JSON result of an `/mcp` tool has a closed CUE contract, and a model can correct an incorrect JSON answer two times. Refer to ADR-0004.
+- The fingerprint of a finding uses its structured location, and a serious finding must have proof. Refer to ADR-0005.
 - All packages use one CUE validator, and `/mcp` refuses a request when it is not available.
 
 ## Links

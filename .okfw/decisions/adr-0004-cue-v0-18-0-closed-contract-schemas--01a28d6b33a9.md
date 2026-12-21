@@ -44,3 +44,6 @@ ARTEX previously decoded JSON with raw `json.Unmarshal`, ignored errors in tool 
 - **Change that is not compatible:** a client that sends a different `Content-Type` than `application/json` gets status 400. For `curl -d`, add the header.
 - The `tier` of an intent is not in the contract, because no code used it. Phase 5 adds it again with the profile selection.
 - The unused credential contract is not in the repository now. It did not agree with the stored credential types.
+- Each JSON result of an `/mcp` tool now has a closed contract. A field that is not in the contract, for example a secret, cannot go out. When a read tool gives an incorrect result, the client gets an error. A tool that already made its change gives its result, and the log shows the problem. An error could make the client do the change again.
+- A contract test compares the main `/api` responses (health, version, error, tasks, scope policy, findings, report envelope) with their contracts. The other `/api` responses have no contract yet.
+- `get_task_graph` on `/mcp` gave a summary of each linked task. A token for one company could read a linked task of a different company. Now the result has only the tasks that the token may see.

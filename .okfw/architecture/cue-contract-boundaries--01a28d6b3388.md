@@ -24,10 +24,13 @@ Lantern embeds closed CUE v0.18.0 schemas in `schema/` and validates JSON payloa
 | `schema/answers.cue` | JSON answers of a model | Checks the judge verdict and the credentials that a model finds in a text. |
 | `schema/requests.cue`, `schema/api.cue` | HTTP `/api/` routes | Checks each JSON request body. |
 | `schema/api.cue` | `/mcp` JSON-RPC | Checks the JSON-RPC envelope and the arguments of each tool. |
+| `schema/results.cue` | `/mcp` results | Checks the JSON result of each tool before it goes out. |
+| `schema/responses.cue` | HTTP `/api/` responses | Contract tests compare the main responses with it. |
 | `schema/config.cue` | `config.json` | Fails startup when configuration fields are invalid. |
 | `schema/sarif.cue` | SARIF 2.1.0 export | Verifies every exported SARIF log against OASIS SARIF 2.1.0. |
 | `schema/report.cue` | PentestReport export | Enforces the `lantern.infrashift.io/v1` envelope contract. |
 | `schema/report.cue` | CI policy gate | Defines severity thresholds, proof levels, and timed suppressions. |
+| `schema/report.cue` | Noise floor | Defines the findings that a report shows but the gate ignores. |
 | `schema/report.cue` | Guard scope enforcer | Defines allowed and denied hosts, CIDRs, and ports. |
 | `schema/report.cue` | Token run budget | Caps turns, tokens, and cost per intent and per task. |
 

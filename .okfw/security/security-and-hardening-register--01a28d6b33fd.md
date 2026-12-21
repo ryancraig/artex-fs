@@ -36,3 +36,7 @@ This register tracks security controls and residual audit items from `audit/arte
 | ACP routes with a weak permission check | Caller with read access can change data | Remove the ACP branch from `/api` and check each `/mcp` tool with keto-cue. | Open |
 | Assertions on data from the network | A bad JWKS or keto-cue answer stops the server | Return an error in `internal/authz`. | Open |
 | Random browser User-Agent by default | The target owner cannot identify the test | Identify Lantern by default, and keep the browser pool as an option (ADR-0012). | Closed |
+| Linked tasks in `get_task_graph` | A token for one company reads a task of a different company | Give only the linked tasks that the token may see (ADR-0004). | Closed |
+| `/mcp` results without a contract | A secret in a new field goes to an external agent | Check each JSON result with a closed contract (ADR-0004). | Closed |
+| Silent limit in `lantern-gate` | A critical finding after 10,000 results passes the gate | Stop with an error (ADR-0005). | Closed |
+| SARIF proof level in `lantern-gate` | A critical finding with traffic passes when `min_poe_level` is 2 | Read whole numbers from the CUE decoder (ADR-0005). | Closed |

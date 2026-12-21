@@ -69,12 +69,21 @@ func TestEachDefinitionHasAUser(t *testing.T) {
 			code.WriteString(text)
 		}
 	}
+	// Only this test compares the /api responses with their contracts.
+	responses, err := os.ReadFile("responses_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code.Write(responses)
 	var contracts strings.Builder
 	for _, text := range readSources(t, "../schema/*.cue") {
 		contracts.WriteString(text)
 	}
 	for _, tool := range (&Server{}).mcpTools() {
 		code.WriteString(`"` + cueschema.ToolDefinition("MCP", tool.Name) + `"`)
+		if !tool.NoResultContract {
+			code.WriteString(`"` + cueschema.ResultDefinition("MCP", tool.Name) + `"`)
+		}
 	}
 	for _, tool := range contractTools() {
 		code.WriteString(`"` + cueschema.ToolDefinition("", tool.Name()) + `"`)

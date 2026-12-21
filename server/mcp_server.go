@@ -353,7 +353,25 @@ func (s *Server) runMCPTool(ctx context.Context, tool *mcpTool, token *db.APITok
 	if err != nil {
 		return actool.Errorf(err.Error())
 	}
-	return result
+	return checkMCPResult(tool, result)
+}
+
+// checkMCPResult compares a result with its closed contract. An incorrect result
+// of a read tool does not go out. The other tools already made their change, and
+// an error could cause the client to do it again: then only the log shows it.
+func checkMCPResult(tool *mcpTool, result actool.Result) actool.Result {
+	if result.IsError || tool.NoResultContract {
+		return result
+	}
+	err := cueschema.VerifyResult("MCP", tool.Name, result.Flatten())
+	if err == nil {
+		return result
+	}
+	log.Printf("[mcp-server] the result of %s does not agree with its contract: %v", tool.Name, err)
+	if tool.Scope != db.APIScopeRead {
+		return result
+	}
+	return actool.Errorf("the result does not agree with its contract; the server log has the cause")
 }
 
 func compactJSON(raw []byte) string {

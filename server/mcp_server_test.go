@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/infrashift/lantern/db"
+	cueschema "github.com/infrashift/lantern/internal/schema"
 	"github.com/infrashift/lantern/mcphttp"
 )
 
@@ -691,6 +694,12 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	if _, err := mcpCallTool(t, full, "add_task_hint", map[string]any{"task_id": parent.TaskID}, nil); err == nil {
 		t.Fatal("empty hint accepted")
 	}
+	if _, err := stored.Store.RecordFinding(t.Context(), db.RecordFindingInput{TaskID: mustTaskID(t, parent.TaskID), VulnClass: "IDOR", Severity: "low", Summary: "mcp finding"}); err != nil {
+		t.Fatal(err)
+	}
+	if text, err := mcpCallTool(t, full, "list_task_findings", map[string]any{"task_id": parent.TaskID}, nil); err != nil || !strings.Contains(text, "mcp finding") {
+		t.Fatalf("list_task_findings: %s %v", text, err)
+	}
 	for _, name := range []string{"get_task_graph", "list_task_findings"} {
 		if _, err := mcpCallTool(t, full, name, map[string]any{"task_id": parent.TaskID}, nil); err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -727,6 +736,21 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	}
 	if _, err := mcpCallTool(t, scoped, "list_companies", map[string]any{}, &companies); err != nil || len(companies.Companies) != 1 {
 		t.Fatalf("restricted list_companies=%+v err=%v", companies, err)
+	}
+	// A linked task of another company must not go out with the graph.
+	linked, err := m.CreateTaskWithOptions("mcp linked "+suffix, "test https://"+inScope, db.TaskCreateOptions{CompanyIDs: []int64{allowedID}, SourceTaskIDs: []int64{mustTaskID(t, child.TaskID)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created = append(created, linked.ID)
+	for client, want := range map[*mcphttp.Client]int{full: 1, scoped: 0} {
+		var graph struct {
+			Related []any `json:"related_tasks"`
+		}
+		text, err := mcpCallTool(t, client, "get_task_graph", map[string]any{"task_id": linked.ID}, &graph)
+		if err != nil || len(graph.Related) != want || (want == 0 && strings.Contains(text, "mcp child "+suffix)) {
+			t.Errorf("linked tasks: got %d, want %d, err=%v: %.300s", len(graph.Related), want, err, text)
+		}
 	}
 	scope := map[string]any{"allowed_hosts": []string{inScope}}
 	otherScope := map[string]any{"allowed_hosts": []string{inScope, outOfScope}}
@@ -802,5 +826,30 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	}
 	if code := admin(http.MethodDelete, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10), "", nil); code != http.StatusNotFound {
 		t.Fatalf("second delete status=%d", code)
+	}
+}
+
+func TestMCPResultContracts(t *testing.T) {
+	for _, tool := range (&Server{}).mcpTools() {
+		if tool.NoResultContract {
+			continue
+		}
+		v, err := cueschema.Shared()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !v.HasDefinition(cueschema.ResultDefinition("MCP", tool.Name)) {
+			t.Errorf("%s has no contract for its result", tool.Name)
+		}
+	}
+	leak := actool.Text(`{"profiles":[{"id":1,"name":"a","model":"m","format":"f","is_active":true,"api_key":"SECRET"}]}`)
+	got := checkMCPResult(&mcpTool{Name: "list_llm_profiles", Scope: db.APIScopeRead}, leak)
+	if !got.IsError || strings.Contains(got.Flatten(), "SECRET") {
+		t.Fatalf("a secret went out: %s", got.Flatten())
+	}
+	// The task exists. An error could make the client create it again.
+	made := actool.Text(`{"task_id":"7","status":"running","more":1}`)
+	if got := checkMCPResult(&mcpTool{Name: "spawn_task", Scope: db.APIScopeTaskCreate}, made); got.IsError {
+		t.Fatal("a completed change must not give an error")
 	}
 }

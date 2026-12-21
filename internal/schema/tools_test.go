@@ -38,3 +38,13 @@ func TestVerifyTool(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkVerifyLargeTaskList(b *testing.B) {
+	row := `{"id":"1","name":"n","description":"d","goal":"g","status":"running","run_seconds":1,"created_at":"t","company_ids":[1],"findings":{"total":0,"critical":0,"high":0,"medium":0,"low":0}}`
+	body := `{"total":500,"truncated":false,"tasks":[` + strings.Repeat(row+",", 499) + row + `]}`
+	for b.Loop() {
+		if err := VerifyResult("MCP", "list_tasks", body); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
