@@ -1,14 +1,20 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
+
+	// The binary embeds the time zone data, so that LoadLocation also works
+	// on a host that has no zoneinfo files.
 	_ "time/tzdata"
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 type scheduleWindow struct {
@@ -24,71 +30,105 @@ func scheduleLocation(mode string) *time.Location {
 	if mode == "system" {
 		return time.Local
 	}
-	loc, _ := time.LoadLocation("Asia/Shanghai")
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		log.Printf("[schedule] load time zone Asia/Shanghai: %v", err)
+		return time.UTC
+	}
+	assert.That(loc != nil, "loaded time zone must not be nil")
 	return loc
 }
 
 func scheduleClock(day time.Time, clock string, loc *time.Location) time.Time {
+	assert.That(loc != nil, "schedule location must not be nil")
 	parts := strings.Split(clock, ":")
-	h, _ := strconv.Atoi(parts[0])
-	m, _ := strconv.Atoi(parts[1])
+	h, err := strconv.Atoi(parts[0])
+	if err != nil {
+		log.Printf("[schedule] hour of clock %q: %v", clock, err)
+	}
+	m, err := strconv.Atoi(parts[1])
+	if err != nil {
+		log.Printf("[schedule] minute of clock %q: %v", clock, err)
+	}
 	return time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, loc)
 }
 
-// end before start means next-day end. Equal midnight means a full day;
-// 24:00 is accepted for the end and normalised by PostgreSQL.
-func windowBounds(day time.Time, s *db.TaskSchedule, loc *time.Location) (time.Time, *time.Time) {
-	start := scheduleClock(day, s.StartTime, loc)
+// windowBounds returns the window of one day. An end before the start means
+// an end on the next day. An equal midnight means a full day. The end can be
+// 24:00, which PostgreSQL normalises.
+func windowBounds(day time.Time, s *db.TaskSchedule, loc *time.Location) (start time.Time, end *time.Time) {
+	assert.That(s != nil && loc != nil, "schedule and location must not be nil")
+	start = scheduleClock(day, s.StartTime, loc)
 	if s.EndTime == "" {
 		return start, nil
 	}
-	end := scheduleClock(day, s.EndTime, loc)
-	if !end.After(start) {
-		end = scheduleClock(day.AddDate(0, 0, 1), s.EndTime, loc)
+	endAt := scheduleClock(day, s.EndTime, loc)
+	if !endAt.After(start) {
+		endAt = scheduleClock(day.AddDate(0, 0, 1), s.EndTime, loc)
 	}
-	return start, &end
+	return start, &endAt
 }
 
 func evaluateScheduleWindow(s *db.TaskSchedule, now time.Time) scheduleWindow {
+	assert.That(s != nil, "schedule must not be nil")
 	loc := scheduleLocation(s.TimezoneMode)
 	now = now.In(loc)
 	if s.ScheduleType == "once" {
-		day, err := time.ParseInLocation("2006-01-02", s.RunDate, loc)
-		if err != nil {
-			return scheduleWindow{}
-		}
-		var start time.Time
-		var end *time.Time
-		if s.EndDate != "" {
-			endDay, parseErr := time.ParseInLocation("2006-01-02", s.EndDate, loc)
-			if parseErr != nil {
-				return scheduleWindow{}
-			}
-			start = scheduleClock(day, s.StartTime, loc)
-			endClock := s.EndTime
-			if endClock == "" {
-				endClock = "24:00"
-			}
-			endValue := scheduleClock(endDay, endClock, loc)
-			end = &endValue
-		} else {
-			start, end = windowBounds(day, s, loc)
-		}
-		active := !now.Before(start) && (end == nil || now.Before(*end))
-		complete := end != nil && !now.Before(*end)
-		// An open-ended one-shot remains active after its start until manually
-		// paused; there is no end boundary at which it could be considered missed.
-		key := "once:" + s.RunDate
-		if s.EndDate != "" {
-			key += ":" + s.EndDate
-		}
-		w := scheduleWindow{active: active, complete: complete, key: key, start: start, nextEnd: end}
-		if now.Before(start) {
-			w.key = ""
-			w.nextStart = &start
-		}
-		return w
+		return evaluateOnceScheduleWindow(s, now, loc)
 	}
+	return evaluateWeeklyScheduleWindow(s, now, loc)
+}
+
+// onceScheduleBounds returns the start and end of a one-time plan. It returns
+// false when a date of the plan does not parse.
+func onceScheduleBounds(s *db.TaskSchedule, loc *time.Location) (start time.Time, end *time.Time, ok bool) {
+	assert.That(s != nil && loc != nil, "schedule and location must not be nil")
+	day, err := time.ParseInLocation("2006-01-02", s.RunDate, loc)
+	if err != nil {
+		return time.Time{}, nil, false
+	}
+	if s.EndDate == "" {
+		start, end = windowBounds(day, s, loc)
+		return start, end, true
+	}
+	endDay, err := time.ParseInLocation("2006-01-02", s.EndDate, loc)
+	if err != nil {
+		return time.Time{}, nil, false
+	}
+	start = scheduleClock(day, s.StartTime, loc)
+	endClock := s.EndTime
+	if endClock == "" {
+		endClock = "24:00"
+	}
+	endValue := scheduleClock(endDay, endClock, loc)
+	return start, &endValue, true
+}
+
+// evaluateOnceScheduleWindow evaluates a one-time plan at now.
+func evaluateOnceScheduleWindow(s *db.TaskSchedule, now time.Time, loc *time.Location) scheduleWindow {
+	start, end, ok := onceScheduleBounds(s, loc)
+	if !ok {
+		return scheduleWindow{}
+	}
+	active := !now.Before(start) && (end == nil || now.Before(*end))
+	complete := end != nil && !now.Before(*end)
+	// An open-ended one-time plan stays active after its start until a user
+	// pauses it. It has no end, so it cannot become a missed window.
+	key := "once:" + s.RunDate
+	if s.EndDate != "" {
+		key += ":" + s.EndDate
+	}
+	w := scheduleWindow{active: active, complete: complete, key: key, start: start, nextEnd: end}
+	if now.Before(start) {
+		w.key = ""
+		w.nextStart = &start
+	}
+	return w
+}
+
+// evaluateWeeklyScheduleWindow evaluates a weekly plan at now.
+func evaluateWeeklyScheduleWindow(s *db.TaskSchedule, now time.Time, loc *time.Location) scheduleWindow {
+	assert.That(s != nil && loc != nil, "schedule and location must not be nil")
 	// Once an unbounded weekly plan has started, it remains active.
 	if s.EndTime == "" && strings.HasPrefix(s.LastWindowKey, "active:") {
 		return scheduleWindow{active: true, key: s.LastWindowKey}
@@ -126,8 +166,9 @@ func evaluateScheduleWindow(s *db.TaskSchedule, now time.Time) scheduleWindow {
 	return w
 }
 
-// evaluateRuntimeScheduleWindow applies startup/manual state to a calendar
-// window. A plan's creation date says nothing about when its next window opens.
+// evaluateRuntimeScheduleWindow applies the startup and manual state to a
+// calendar window. The date when a user made a plan does not tell when its next
+// window opens.
 func evaluateRuntimeScheduleWindow(item *db.TaskSchedule, now, startedAt time.Time) scheduleWindow {
 	w := evaluateScheduleWindow(item, now)
 	if !item.Enabled || item.Status == "completed" {
@@ -154,9 +195,9 @@ func evaluateRuntimeScheduleWindow(item *db.TaskSchedule, now, startedAt time.Ti
 	return w
 }
 
-// taskManualScheduleEnd allows only the selected task to run until the next
-// enabled calendar's end. The normal union of windows still governs overlapping
-// plans after that boundary. Open-ended or disabled plans impose no deadline.
+// taskManualScheduleEnd lets only the selected task run until the end of the
+// next enabled calendar. After that end, the normal union of windows controls
+// plans that overlap. Open-ended or disabled plans set no deadline.
 func (s *Server) taskManualScheduleEnd(taskID string, now time.Time) (*time.Time, error) {
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
@@ -188,9 +229,20 @@ func (s *Server) taskManualScheduleEnd(taskID string, now time.Time) (*time.Time
 	return until, nil
 }
 
+// scheduleQueryContext returns the context of the schedule queries. These
+// queries had no cancel before, so the context keeps the values of the server
+// context but not its cancel.
+func (s *Server) scheduleQueryContext() context.Context {
+	assert.That(s != nil, "server must not be nil")
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(s.ctx)
+}
+
 // proxyResumeInsideSchedule reports whether a task attached to any enabled
-// calendar is currently allowed to run. Tasks without a calendar remain
-// eligible. Manual schedule releases are honored through schedule_manual_until.
+// calendar can run now. Tasks without a calendar stay eligible. The column
+// schedule_manual_until keeps the manual schedule releases.
 func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, error) {
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
@@ -219,7 +271,7 @@ func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, 
 		return true, nil
 	}
 	var manualUntil time.Time
-	if err := s.m.pg.QueryRow(`SELECT COALESCE(schedule_manual_until, 'epoch'::timestamptz) FROM tasks WHERE id=$1`, id).Scan(&manualUntil); err == nil && manualUntil.After(now) {
+	if err := s.m.pg.QueryRowContext(s.scheduleQueryContext(), `SELECT COALESCE(schedule_manual_until, 'epoch'::timestamptz) FROM tasks WHERE id=$1`, id).Scan(&manualUntil); err == nil && manualUntil.After(now) {
 		open = true
 	}
 	return open, nil
@@ -230,14 +282,44 @@ func (sc *Scheduler) fireTaskSchedules() {
 }
 
 func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
+	assert.That(sc != nil && sc.s != nil && sc.pg != nil, "scheduler, server and database must not be nil")
 	sc.s.scheduleMu.Lock()
 	defer sc.s.scheduleMu.Unlock()
 	items, err := sc.pg.ListTaskSchedules()
 	if err != nil {
 		return
 	}
-	open := map[int64]bool{}
-	windows := map[int64]scheduleWindow{}
+	open, windows := sc.openScheduleWindows(items, now)
+	// Persisted task-level manual starts survive ticks, FIFO moves and
+	// restarts. Their deadline is the next calendar end, even if no scheduler
+	// tick ran inside that window.
+	if err := sc.addManualScheduleTasks(now, open); err != nil {
+		return
+	}
+	// Evaluate the union first, then control each task at most once per tick.
+	seen := map[int64]bool{}
+	for _, item := range items {
+		w := windows[item.ID]
+		runErrors := []string{}
+		for _, id := range item.TaskIDs {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if msg := sc.controlScheduledTask(item, id, open[id]); msg != "" {
+				runErrors = append(runErrors, msg)
+			}
+		}
+		sc.touchScheduleState(item, w, runErrors)
+	}
+}
+
+// openScheduleWindows evaluates the window of each plan at now. It returns the
+// IDs of the tasks in an active window, and the window of each plan.
+func (sc *Scheduler) openScheduleWindows(items []*db.TaskSchedule, now time.Time) (open map[int64]bool, windows map[int64]scheduleWindow) {
+	assert.That(sc != nil, "scheduler must not be nil")
+	open = map[int64]bool{}
+	windows = map[int64]scheduleWindow{}
 	for _, item := range items {
 		w := evaluateRuntimeScheduleWindow(item, now, sc.startedAt)
 		windows[item.ID] = w
@@ -247,102 +329,133 @@ func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
 			}
 		}
 	}
-	// Persisted task-level manual starts survive ticks, FIFO promotion and
-	// restarts. Their deadline is the next calendar end, even if no scheduler
-	// tick ran inside that window.
-	rows, err := sc.pg.Query(`SELECT id FROM tasks WHERE schedule_manual_until > $1 AND deleted_at IS NULL`, now)
+	assert.That(len(windows) <= len(items), "each plan must have at most one window")
+	return open, windows
+}
+
+// addManualScheduleTasks marks the tasks with a manual start that lasts past
+// now as open.
+func (sc *Scheduler) addManualScheduleTasks(now time.Time, open map[int64]bool) (err error) {
+	assert.That(sc != nil && sc.pg != nil && open != nil, "scheduler, database and open set must not be nil")
+	rows, err := sc.pg.QueryContext(sc.s.scheduleQueryContext(), `SELECT id FROM tasks WHERE schedule_manual_until > $1 AND deleted_at IS NULL`, now)
 	if err != nil {
-		return
+		return err
 	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return scanErr
 		}
 		open[id] = true
 	}
-	err = rows.Err()
-	rows.Close()
+	return rows.Err()
+}
+
+// controlScheduledTask pauses or resumes one task of a plan for its window. It
+// returns an error message for the plan, or an empty string.
+func (sc *Scheduler) controlScheduledTask(item *db.TaskSchedule, id int64, open bool) string {
+	assert.That(sc != nil && sc.s != nil && item != nil, "scheduler, server and plan must not be nil")
+	t, ok := sc.s.m.Task(strconv.FormatInt(id, 10))
+	if !ok {
+		return ""
+	}
+	state := t.lifecycleSnapshot()
+	if db.IsTerminal(state.Status) {
+		return ""
+	}
+	// A proxy-paused task can remain paused when a calendar window ends
+	// during reconnect. Convert it to a schedule pause so a later probe
+	// cannot resume work outside the configured window.
+	if !open && state.Paused && state.PauseReason == "paused_by_proxy" {
+		if err := sc.s.m.ConvertProxyPauseToSchedule(strconv.FormatInt(id, 10)); err != nil {
+			return fmt.Sprintf("Task #%d: %s", id, err)
+		}
+		return ""
+	}
+	action := ""
+	if open && state.Paused {
+		action = "resume"
+	}
+	if !open && !state.Paused {
+		action = "pause"
+	}
+	if action == "" {
+		return ""
+	}
+	// Explicit user pauses are never automatically lifted.
+	if action == "resume" && !sc.taskPausedBySchedule(id) {
+		return ""
+	}
+	_, err := sc.s.applyTaskControlWithCause(t, action, agent.AbortPausedBySchedule)
+	message := "Scheduled window"
+	result := ""
 	if err != nil {
+		message = err.Error()
+		result = fmt.Sprintf("Task #%d: %s", id, message)
+	}
+	sc.recordScheduleHistory(item.ID, id, action, err == nil, message)
+	return result
+}
+
+// taskPausedBySchedule tells if the schedule, and not a user, paused the task.
+// It returns false when the read fails.
+func (sc *Scheduler) taskPausedBySchedule(id int64) bool {
+	assert.That(sc != nil && sc.pg != nil, "scheduler and database must not be nil")
+	var managed bool
+	if err := sc.pg.QueryRowContext(sc.s.scheduleQueryContext(), `SELECT schedule_paused FROM tasks WHERE id=$1`, id).Scan(&managed); err != nil {
+		return false
+	}
+	return managed
+}
+
+// recordScheduleHistory adds one history row of a plan, and logs a failure.
+func (sc *Scheduler) recordScheduleHistory(scheduleID, taskID int64, action string, ok bool, msg string) {
+	assert.That(sc != nil && sc.pg != nil, "scheduler and database must not be nil")
+	assert.That(action != "", "schedule history action must not be empty")
+	if err := sc.pg.RecordScheduleHistory(scheduleID, taskID, action, ok, msg); err != nil {
+		log.Printf("[schedule %d] record history (%s): %v", scheduleID, action, err)
+	}
+}
+
+// scheduleStatus returns the status of a plan for its window and errors.
+func scheduleStatus(item *db.TaskSchedule, w scheduleWindow, runErrors []string) string {
+	assert.That(item != nil, "plan must not be nil")
+	if len(runErrors) > 0 {
+		return "error"
+	}
+	switch {
+	case !item.Enabled:
+		return "paused"
+	case w.active:
+		return "running"
+	case w.complete:
+		return "completed"
+	case item.LastWindowKey == "":
+		return "waiting"
+	default:
+		return "outside"
+	}
+}
+
+// touchScheduleState stores the new status and window key of a plan when they
+// change or when the tick has errors.
+func (sc *Scheduler) touchScheduleState(item *db.TaskSchedule, w scheduleWindow, runErrors []string) {
+	assert.That(sc != nil && sc.pg != nil && item != nil, "scheduler, database and plan must not be nil")
+	status := scheduleStatus(item, w, runErrors)
+	key := item.LastWindowKey
+	if w.active || strings.HasPrefix(w.key, "missed:") {
+		key = w.key
+	}
+	if item.Status == status && key == item.LastWindowKey && len(runErrors) == 0 {
 		return
 	}
-	// Evaluate the union first, then control each task at most once per tick.
-	seen := map[int64]bool{}
-	for _, item := range items {
-		w := windows[item.ID]
-		errors := []string{}
-		for _, id := range item.TaskIDs {
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			t, ok := sc.s.m.Task(strconv.FormatInt(id, 10))
-			if !ok {
-				continue
-			}
-			state := t.lifecycleSnapshot()
-			if db.IsTerminal(state.Status) {
-				continue
-			}
-			// A proxy-paused task can remain paused when a calendar window ends
-			// during reconnect. Convert it to a schedule pause so a later probe
-			// cannot resume work outside the configured window.
-			if !open[id] && state.Paused && state.PauseReason == "paused_by_proxy" {
-				if err := sc.s.m.ConvertProxyPauseToSchedule(strconv.FormatInt(id, 10)); err != nil {
-					errors = append(errors, fmt.Sprintf("Task #%d: %s", id, err))
-				}
-				continue
-			}
-			action := ""
-			if open[id] && state.Paused {
-				action = "resume"
-			}
-			if !open[id] && !state.Paused {
-				action = "pause"
-			}
-			if action == "" {
-				continue
-			}
-			// Explicit user pauses are never automatically lifted.
-			if action == "resume" {
-				var managed bool
-				if err := sc.pg.QueryRow(`SELECT schedule_paused FROM tasks WHERE id=$1`, id).Scan(&managed); err != nil || !managed {
-					continue
-				}
-			}
-			_, err := sc.s.applyTaskControlWithCause(t, action, agent.AbortPausedBySchedule)
-			message := "Scheduled window"
-			if err != nil {
-				message = err.Error()
-				errors = append(errors, fmt.Sprintf("Task #%d: %s", id, message))
-			}
-			_ = sc.pg.RecordScheduleHistory(item.ID, id, action, err == nil, message)
-		}
-		status := "outside"
-		if !item.Enabled {
-			status = "paused"
-		} else if w.active {
-			status = "running"
-		} else if w.complete {
-			status = "completed"
-		} else if item.LastWindowKey == "" {
-			status = "waiting"
-		}
-		if len(errors) > 0 {
-			status = "error"
-		}
-		key := item.LastWindowKey
-		if w.active {
-			key = w.key
-		} else if strings.HasPrefix(w.key, "missed:") {
-			key = w.key
-		}
-		if item.Status != status || key != item.LastWindowKey || len(errors) > 0 {
-			if err := sc.pg.TouchTaskSchedule(item.ID, status, key, strings.Join(errors, "; ")); err != nil {
-				continue
-			}
-			_ = sc.pg.RecordScheduleHistory(item.ID, 0, status, len(errors) == 0, strings.Join(errors, "; "))
-		}
+	if err := sc.pg.TouchTaskSchedule(item.ID, status, key, strings.Join(runErrors, "; ")); err != nil {
+		return
 	}
+	sc.recordScheduleHistory(item.ID, 0, status, len(runErrors) == 0, strings.Join(runErrors, "; "))
 }
