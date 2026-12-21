@@ -48,6 +48,8 @@ const (
 	AbortTaskDeleted AbortCode = "task_deleted"
 	// AbortPausedOnReload marks a run stopped during paused-state reload.
 	AbortPausedOnReload AbortCode = "paused_on_reload"
+	// AbortPausedByRefusal marks a task paused after the model declined a request.
+	AbortPausedByRefusal AbortCode = "paused_by_refusal"
 	// AbortGoalMet marks workers stopped after the planner declared the goal met.
 	AbortGoalMet AbortCode = "goal_met"
 	// AbortNoResultStop marks a run stopped after the no-result grace window ended.
@@ -133,6 +135,9 @@ func abortCodeDetails(c AbortCode) (short, text string) {
 	case AbortPausedOnReload:
 		return "backend restored the paused state",
 			"On startup the backend restored the task's paused state from the status persisted in the database. This run was cancelled; normally no agent is running during the restore phase"
+	case AbortPausedByRefusal:
+		return "model declined a request, task paused",
+			"The model stopped a request with the refusal stop reason. Lantern does not send it again, because the same conversation gets the same answer and each attempt costs money. The task activity gives the refusal category and the request ID. An operator can resume the task after a change, or apply to the program that the category names"
 	case AbortGoalMet:
 		return "Planner judged the task goal met",
 			"The Planner judged the task goal met and set the task to done, then cancelled the Workers that were still running; those intents are marked stopped rather than failed"

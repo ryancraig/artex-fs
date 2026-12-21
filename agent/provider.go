@@ -22,6 +22,7 @@ import (
 	"github.com/Autumn-27/norma/transcript"
 
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/refusal"
 	"github.com/infrashift/lantern/llmhttp"
 	"github.com/infrashift/lantern/llmrec"
 )
@@ -267,6 +268,9 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 		return nil, err
 	}
 	client.Transport = rateLimitedTransport{base: client.Transport, limiter: limiter}
+	if c.Format == llm.FormatAnthropic {
+		client.Transport = refusal.Transport{Base: client.Transport}
+	}
 	if c.Format == FormatGemini {
 		return newGeminiProvider(c, client)
 	}
@@ -293,7 +297,7 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	if err != nil || c.Format != llm.FormatAnthropic {
 		return prov, err
 	}
-	return claudeCompat{inner: prov, rules: rules}, nil
+	return claudeCompat{inner: prov, rules: rules, model: c.Model}, nil
 }
 
 const (

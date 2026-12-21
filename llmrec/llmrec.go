@@ -15,6 +15,7 @@ import (
 
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/refusal"
 )
 
 type taskIDContextKey struct{}
@@ -94,14 +95,14 @@ func callStatus(repair bool, stopReason string, err error) string {
 	if repair {
 		status = "repair"
 	}
-	if stopReason == "refusal" {
-		status = "refusal"
-	}
 	if err != nil {
 		status = "error"
 	}
+	if stopReason == refusal.StopReason || refusal.Is(err) {
+		status = "refusal"
+	}
 	assert.That(status != "", "status must not be empty")
-	assert.That(err == nil || status == "error", "a failed call must have the error status")
+	assert.That(err == nil || status == "error" || status == "refusal", "a failed call must have the error or refusal status")
 	return status
 }
 
@@ -288,7 +289,7 @@ func (r *Recorder) finishStream(req llm.CompletionRequest, meta callMeta, acc *s
 	acc.finished = true
 	status := callStatus(meta.repair, acc.stopReason, err)
 	assert.That(status != "", "status must not be empty")
-	r.recordUsage(meta.taskID, meta.expID, meta.worker, acc.usage, int(time.Since(meta.start).Milliseconds()), status)
+	r.recordUsage(meta, acc.usage, status, refusal.From(err))
 	if meta.recordBodies {
 		r.record(req, meta, acc.text.String(), acc.thinking.String(), acc.usage, acc.stopReason, err)
 	}
@@ -301,7 +302,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
 	status := callStatus(meta.repair, stopReason, err)
 	assert.That(status != "", "status must not be empty")
-	r.recordUsage(meta.taskID, meta.expID, meta.worker, usage, int(time.Since(meta.start).Milliseconds()), status)
+	r.recordUsage(meta, usage, status, refusal.From(err))
 	if meta.recordBodies {
 		r.record(req, meta, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -321,7 +322,8 @@ func thinkingText(msg llm.Message) string {
 	return out
 }
 
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
+// recordUsage stores one llm_usage row. ref is the refusal of a declined call, or nil.
+func (r *Recorder) recordUsage(meta callMeta, usage llm.Usage, status string, ref *refusal.Error) {
 	assert.That(r != nil, "recorder must not be nil")
 	if r.pg == nil {
 		return
@@ -331,21 +333,24 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		return
 	}
 	assert.That(status != "", "usage status must not be empty")
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
-		TaskID:        taskID,
-		ExplorationID: expID,
-		Worker:        worker,
+	row := &db.LLMUsage{
+		TaskID:        meta.taskID,
+		ExplorationID: meta.expID,
+		Worker:        meta.worker,
 		Model:         r.model,
 		ProfileName:   r.prof,
-		LatencyMs:     latencyMs,
+		LatencyMs:     int(time.Since(meta.start).Milliseconds()),
 		InputTokens:   usage.InputTokens,
 		OutputTokens:  usage.OutputTokens,
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
 		CostUSD:       r.costUSD(usage),
-	})
-	if err != nil {
+	}
+	if ref != nil {
+		row.RefusalCategory, row.RequestID = ref.Category, ref.RequestID
+	}
+	if err := r.pg.InsertLLMUsage(row); err != nil {
 		log.Printf("[llmusage] insert: %v", err)
 	}
 }

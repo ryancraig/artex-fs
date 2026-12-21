@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/internal/refusal"
 )
 
 func TestClaudeRules(t *testing.T) {
@@ -81,5 +83,69 @@ func TestSonnet55RequestBody(t *testing.T) {
 	}
 	if oc, ok := body["output_config"].(map[string]any); !ok || oc["effort"] != "medium" {
 		t.Errorf("output_config=%v", body["output_config"])
+	}
+}
+
+// refusingAPI answers each request with a refusal of the cyber category.
+func refusingAPI(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("request-id", "req_test")
+		details := `"stop_details":{"type":"refusal","category":"cyber","explanation":"declined"}`
+		out := `{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":"refusal",` +
+			details + `,"usage":{"input_tokens":3,"output_tokens":0}}`
+		if body.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			out = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"," + details + "},\"usage\":{\"output_tokens\":0}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		if _, err := io.WriteString(w, out); err != nil {
+			t.Error(err)
+		}
+	}))
+}
+
+func TestARefusalBecomesAnError(t *testing.T) {
+	api := refusingAPI(t)
+	defer api.Close()
+	for _, stream := range []bool{true, false} {
+		cfg := ConfigFrom("anthropic", "claude-sonnet-5-5", api.URL, "test-key", "")
+		cfg.Stream = stream
+		prov, err := cfg.NewProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hi")}, MaxTokens: 16}
+		var got error
+		if stream {
+			for _, err := range prov.Stream(t.Context(), req) {
+				if err != nil {
+					got = err
+				}
+			}
+		} else {
+			_, stop, _, err := prov.Complete(t.Context(), req)
+			if stop != refusal.StopReason {
+				t.Errorf("stop reason %q", stop)
+			}
+			got = err
+		}
+		ref := refusal.From(got)
+		if ref == nil || ref.Category != "cyber" || ref.RequestID != "req_test" || ref.Model != "claude-sonnet-5-5" {
+			t.Errorf("stream=%v: %v", stream, got)
+		}
 	}
 }

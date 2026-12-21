@@ -8,6 +8,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 
 	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/refusal"
 )
 
 // This file changes a request for a Claude model that refuses a setting that
@@ -78,10 +79,12 @@ func (r claudeRules) thinking(t string) string {
 	return t
 }
 
-// claudeCompat changes each request for the rules of its model.
+// claudeCompat changes each request for the rules of its model, and changes a
+// declined request into a refusal.Error.
 type claudeCompat struct {
 	inner llm.Provider
 	rules claudeRules
+	model string
 }
 
 func (c claudeCompat) adjust(req llm.CompletionRequest) llm.CompletionRequest {
@@ -96,14 +99,33 @@ func (c claudeCompat) adjust(req llm.CompletionRequest) llm.CompletionRequest {
 	return req
 }
 
-// Stream sends the changed request.
+// Stream sends the changed request. After the event that gives the refusal
+// stop reason, it yields a refusal.Error and stops.
 func (c claudeCompat) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	assert.That(ctx != nil, "context must not be nil")
-	return c.inner.Stream(ctx, c.adjust(req))
+	ctx, capture := refusal.WithCapture(ctx)
+	inner := c.inner.Stream(ctx, c.adjust(req))
+	return func(yield func(llm.StreamEvent, error) bool) { // semscope: allow(NASA-P10-09) iter.Seq2 yield required by llm.Provider
+		refused := false
+		for ev, err := range inner {
+			if !yield(ev, err) || err != nil {
+				return
+			}
+			refused = refused || (ev.Type == llm.SEMessageDelta && ev.StopReason == refusal.StopReason)
+		}
+		if refused {
+			yield(llm.StreamEvent{}, capture.Error(c.model))
+		}
+	}
 }
 
-// Complete sends the changed request.
+// Complete sends the changed request. A declined request returns a refusal.Error.
 func (c claudeCompat) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	assert.That(ctx != nil, "context must not be nil")
-	return c.inner.Complete(ctx, c.adjust(req))
+	ctx, capture := refusal.WithCapture(ctx)
+	msg, stop, usage, err := c.inner.Complete(ctx, c.adjust(req))
+	if err == nil && stop == refusal.StopReason {
+		err = capture.Error(c.model)
+	}
+	return msg, stop, usage, err
 }

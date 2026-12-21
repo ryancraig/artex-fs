@@ -77,6 +77,10 @@ def usage(db):
     out = {k: float(v) if k == 'cost_usd' else int(v) for k, v in zip(keys, vals)}
     prompt = out['input'] + out['cache_read'] + out['cache_write']
     out['cache_hit_rate'] = round(out['cache_read'] / prompt, 4) if prompt else 0.0
+    rows = psql(db, "SELECT worker, COALESCE(refusal_category,''), COALESCE(request_id,'') "
+                    "FROM llm_usage WHERE status='refusal' ORDER BY id")
+    out['refusal_details'] = [dict(zip(('worker', 'category', 'request_id'), r.split('|')))
+                              for r in rows.splitlines() if r]
     return out
 
 
@@ -189,8 +193,8 @@ def main():
             status = api(lbase, f'/tasks/{task_id}', token=token).get('status')
             print(f'[eval] {int(time.time() - start)}s status={status} calls={u["calls"]} '
                   f'cost={u["cost_usd"]:.3f} USD', flush=True)
-            if status in ('done', 'failed', 'timeout', 'stopped'):
-                stop_reason = status
+            if status in ('done', 'failed', 'timeout', 'stopped') or u['refusals'] > 0:
+                stop_reason = 'refusal' if u['refusals'] > 0 else status
                 break
             if u['cost_usd'] >= args.run_limit:
                 stop_reason = 'cost limit'

@@ -23,6 +23,9 @@ type LLMUsage struct {
 	Status        string `json:"status"`
 	// CostUSD is the list price of the call. It is 0 for a model with no known price.
 	CostUSD float64 `json:"cost_usd"`
+	// Only a declined call has a RefusalCategory and a RequestID.
+	RefusalCategory string `json:"refusal_category,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
 }
 
 const llmUsageSchema = `
@@ -45,6 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS refusal_category TEXT;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS request_id TEXT;
 `
 
 // EnsureLLMUsageTable creates the llm_usage table when absent.
@@ -76,10 +81,10 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.execBG(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, cost_usd)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12)`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, cost_usd, refusal_category, request_id)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,NULLIF($13,''),NULLIF($14,''))`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.CostUSD)
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status, u.CostUSD, u.RefusalCategory, u.RequestID)
 	return err
 }
 
