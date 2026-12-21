@@ -194,7 +194,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1)}
-	if v, verr := cueschema.New(); verr != nil {
+	if v, verr := cueschema.Shared(); verr != nil {
 		log.Fatalf("[schema] compile CUE contracts: %v", verr)
 	} else {
 		s.validator = v

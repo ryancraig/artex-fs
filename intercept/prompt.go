@@ -186,7 +186,7 @@ func ParseVerdict(text string) Verdict {
 	if !hasUniqueJSONObjectKeys(raw) {
 		return Verdict{}
 	}
-	v, err := cueschema.New()
+	v, err := cueschema.Shared()
 	if err != nil {
 		return Verdict{}
 	}

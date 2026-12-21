@@ -46,7 +46,7 @@ func ParseScopePolicy(raw []byte) (*ScopeEnforcer, error) {
 	if strings.TrimSpace(string(raw)) == "" {
 		raw = []byte("{}")
 	}
-	v, err := cueschema.New()
+	v, err := cueschema.Shared()
 	if err != nil {
 		return nil, err
 	}

@@ -129,7 +129,7 @@ func ParsePolicyGate(raw []byte) (*PolicyGate, error) {
 	if strings.TrimSpace(string(raw)) == "" {
 		raw = []byte("{}")
 	}
-	v, err := cueschema.New()
+	v, err := cueschema.Shared()
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +150,7 @@ func ParseSuppressions(raw []byte) (*Suppressions, error) {
 	if strings.TrimSpace(string(raw)) == "" {
 		return &Suppressions{}, nil
 	}
-	v, err := cueschema.New()
+	v, err := cueschema.Shared()
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +224,7 @@ func BuildPentestReport(fs []*db.Finding, opts EnvelopeOptions) ([]byte, error) 
 	if err != nil {
 		return nil, fmt.Errorf("marshal PentestReport: %w", err)
 	}
-	v, verr := cueschema.New()
+	v, verr := cueschema.Shared()
 	if verr != nil {
 		return nil, fmt.Errorf("init report schema validator: %w", verr)
 	}

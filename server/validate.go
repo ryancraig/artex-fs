@@ -16,12 +16,7 @@ func (s *Server) schemaValidator() (*cueschema.Validator, error) {
 	if s.validator != nil {
 		return s.validator, nil
 	}
-	v, err := cueschema.New()
-	if err != nil {
-		return nil, err
-	}
-	s.validator = v
-	return v, nil
+	return cueschema.Shared()
 }
 
 func requireJSONContentType(r *http.Request) error {

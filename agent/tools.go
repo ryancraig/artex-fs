@@ -285,7 +285,7 @@ func (t *ToolSet) verifyToolInput(def string, in json.RawMessage, out any) error
 	assert.That(t != nil, "tool set must not be nil")
 	assert.That(def != "", "schema definition must not be empty")
 	if t.validator == nil {
-		v, err := cueschema.New()
+		v, err := cueschema.Shared()
 		if err != nil {
 			return err
 		}

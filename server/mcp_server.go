@@ -44,6 +44,7 @@ var mcpProtocolVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 // JSON-RPC error codes.
 const (
 	rpcParseError     = -32700
+	rpcInternalError  = -32603
 	rpcInvalidRequest = -32600
 	rpcMethodNotFound = -32601
 	rpcInvalidParams  = -32602
@@ -179,17 +180,18 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req mcpRPCRequest
-	if v, verr := s.schemaValidator(); verr == nil {
-		if err := v.Verify("#MCPRPCRequest", body, &req); err != nil {
-			if !json.Valid(body) {
-				writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
-				return
-			}
-			writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, err.Error())
-			return
-		}
-	} else if err := json.Unmarshal(body, &req); err != nil {
+	if !json.Valid(body) {
 		writeMCPError(w, http.StatusBadRequest, nil, rpcParseError, "parse error")
+		return
+	}
+	v, err := s.schemaValidator()
+	if err != nil {
+		log.Printf("[mcp-server] schema validator: %v", err)
+		writeMCPError(w, http.StatusServiceUnavailable, nil, rpcInternalError, "the contract validator is not available")
+		return
+	}
+	if err := v.Verify("#MCPRPCRequest", body, &req); err != nil {
+		writeMCPError(w, http.StatusBadRequest, nil, rpcInvalidRequest, err.Error())
 		return
 	}
 	if req.JSONRPC != "2.0" {

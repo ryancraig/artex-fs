@@ -167,7 +167,7 @@ func evaluateJSON(raw []byte, policy *report.PolicyGate, supps *report.Suppressi
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return gateResult{}, fmt.Errorf("decode input JSON: %w", err)
 	}
-	v, err := cueschema.New()
+	v, err := cueschema.Shared()
 	if err != nil {
 		return gateResult{}, err
 	}

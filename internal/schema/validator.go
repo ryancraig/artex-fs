@@ -25,6 +25,10 @@ const (
 	maxSchemaFiles = 64
 	maxErrorItems  = 64
 	maxPayloadSize = 16 << 20
+
+	// A CUE context keeps each new string that it reads, about 40 bytes for one
+	// check. A new context after this number of checks limits the memory.
+	maxContextChecks = 100_000
 )
 
 // SentinelError is an immutable string error value.
@@ -44,23 +48,64 @@ type Validator struct {
 	mu     sync.Mutex
 	ctx    *cue.Context
 	schema cue.Value
+	checks int
+}
+
+// shared builds the validator of the process at its first use.
+//
+//nolint:gochecknoglobals // One compiled contract set for the process.
+var shared = sync.OnceValues(New) // semscope: allow(NASA-P10-06) one compiled contract set for the process
+
+// Shared returns the validator that all packages use. It is safe for concurrent
+// use.
+func Shared() (*Validator, error) {
+	v, err := shared()
+	assert.That(v != nil || err != nil, "a missing validator must have an error")
+	assert.That(v == nil || err == nil, "a validator must not have an error")
+	return v, err
 }
 
 // New compiles every embedded CUE contract file into one Validator.
 func New() (*Validator, error) {
-	inst, err := buildEmbeddedInstance()
+	ctx, val, err := compileContracts()
 	if err != nil {
 		return nil, err
+	}
+	assert.That(ctx != nil, "CUE context must not be nil")
+	assert.That(val.Err() == nil, "compiled schema must have no error")
+	return &Validator{ctx: ctx, schema: val}, nil
+}
+
+func compileContracts() (*cue.Context, cue.Value, error) {
+	inst, err := buildEmbeddedInstance()
+	if err != nil {
+		return nil, cue.Value{}, err
 	}
 	assert.That(inst != nil, "embedded CUE instance must not be nil")
 	ctx := cuecontext.New()
 	assert.That(ctx != nil, "CUE context must not be nil")
 	val := ctx.BuildInstance(inst)
 	if verr := val.Err(); verr != nil {
-		return nil, fmt.Errorf("compile embedded schemas: %w", verr)
+		return nil, cue.Value{}, fmt.Errorf("compile embedded schemas: %w", verr)
 	}
-	assert.That(val.Err() == nil, "compiled schema must have no error")
-	return &Validator{ctx: ctx, schema: val}, nil
+	return ctx, val, nil
+}
+
+// refresh replaces a context that did its maximum number of checks. The caller
+// holds the lock.
+func (v *Validator) refresh() error {
+	assert.That(v != nil && v.ctx != nil, "validator must be initialized")
+	v.checks++
+	if v.checks <= maxContextChecks {
+		return nil
+	}
+	ctx, val, err := compileContracts()
+	if err != nil {
+		return err
+	}
+	assert.That(ctx != nil, "CUE context must not be nil")
+	v.ctx, v.schema, v.checks = ctx, val, 1
+	return nil
 }
 
 func buildEmbeddedInstance() (*build.Instance, error) {
@@ -114,7 +159,6 @@ func (v *Validator) Verify(definition string, data []byte, out any) error {
 	if v == nil {
 		return fmt.Errorf("validator is nil")
 	}
-	assert.That(v.ctx != nil, "validator context must not be nil")
 	if len(data) == 0 || len(data) > maxPayloadSize {
 		return fmt.Errorf("%w: payload size out of bounds", ErrInvalid)
 	}
@@ -130,10 +174,13 @@ func (v *Validator) Verify(definition string, data []byte, out any) error {
 }
 
 func (v *Validator) unifyAndDecode(definition string, expr ast.Expr, out any) error {
-	assert.That(v != nil && v.ctx != nil, "validator must be initialized")
+	assert.That(v != nil, "validator must not be nil")
 	assert.That(expr != nil, "expression must not be nil")
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.refresh(); err != nil {
+		return err
+	}
 
 	def := v.schema.LookupPath(cue.ParsePath(definition))
 	if !def.Exists() {
@@ -158,9 +205,9 @@ func (v *Validator) HasDefinition(definition string) bool {
 	if v == nil || strings.TrimSpace(definition) == "" {
 		return false
 	}
-	assert.That(v.ctx != nil, "validator context must not be nil")
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	assert.That(v.ctx != nil, "validator context must not be nil")
 	exists := v.schema.LookupPath(cue.ParsePath(definition)).Exists()
 	assert.That(v.schema.Err() == nil, "compiled schema must stay valid")
 	return exists

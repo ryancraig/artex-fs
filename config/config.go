@@ -118,7 +118,7 @@ func LoadStrict() (Config, error) {
 		return c, nil
 	}
 	assert.That(len(raw) <= maxConfigBytes, "config file exceeds max size")
-	v, verr := cueschema.New()
+	v, verr := cueschema.Shared()
 	if verr != nil {
 		return c, fmt.Errorf("init config schema validator: %w", verr)
 	}

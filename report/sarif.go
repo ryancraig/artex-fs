@@ -185,7 +185,7 @@ func FindingsSARIF(fs []*db.Finding, opts SARIFOptions) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal SARIF 2.1.0: %w", err)
 	}
-	v, verr := cueschema.New()
+	v, verr := cueschema.Shared()
 	if verr != nil {
 		return nil, fmt.Errorf("init SARIF schema validator: %w", verr)
 	}

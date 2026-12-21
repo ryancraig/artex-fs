@@ -38,6 +38,7 @@ These items are complete:
 
 - Each task needs a scope. The guard reads commands, browser tools and MCP tools, and the proxies check the same scope. Refer to ADR-0011.
 - Requests identify Lantern by default. Refer to ADR-0012.
+- All packages use one CUE validator, and `/mcp` refuses a request when it is not available.
 
 ## Links
 
