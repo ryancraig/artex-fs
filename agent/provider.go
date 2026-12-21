@@ -270,6 +270,9 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	client.Transport = rateLimitedTransport{base: client.Transport, limiter: limiter}
 	if c.Format == llm.FormatAnthropic {
 		client.Transport = refusal.Transport{Base: client.Transport}
+		if isClaudeModel(c.Model) {
+			client.Transport = autoCacheTransport{base: client.Transport}
+		}
 	}
 	if c.Format == FormatGemini {
 		return newGeminiProvider(c, client)

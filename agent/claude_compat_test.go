@@ -149,3 +149,87 @@ func TestARefusalBecomesAnError(t *testing.T) {
 		}
 	}
 }
+
+func TestWithAutoCache(t *testing.T) {
+	cases := map[string]string{
+		`{"model":"m","messages":[]}`: `{"cache_control":{"type":"ephemeral"},"model":"m","messages":[]}`,
+		` {"model":"m"}`:              `{"cache_control":{"type":"ephemeral"},"model":"m"}`,
+		`{"cache_control":{"type":"ephemeral","ttl":"1h"},"model":"m"}`: `{"cache_control":{"type":"ephemeral","ttl":"1h"},"model":"m"}`,
+		`{}`:       `{}`,
+		`not json`: `not json`,
+		`[1,2]`:    `[1,2]`,
+	}
+	for in, want := range cases {
+		if got := string(withAutoCache([]byte(in))); got != want {
+			t.Errorf("%s: got %s, want %s", in, got, want)
+		}
+	}
+	if isClaudeModel("gpt-5") || !isClaudeModel("claude-sonnet-5-5") {
+		t.Error("isClaudeModel")
+	}
+}
+
+// TestClaudeRequestsCacheTheHistory reads the body that a provider sends.
+// For a Claude model, the top-level field caches the history. The system
+// prompt keeps its own breakpoint, and the rest of the body does not change.
+func TestClaudeRequestsCacheTheHistory(t *testing.T) {
+	bodies := make(chan map[string]any, 2)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		if r.ContentLength != int64(len(raw)) {
+			t.Errorf("content length %d for %d bytes", r.ContentLength, len(raw))
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Error(err)
+		}
+		bodies <- body
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"id":"m","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer api.Close()
+	for _, model := range []string{"claude-sonnet-5-5", "other-model"} {
+		cfg := ConfigFrom("anthropic", model, api.URL, "test-key", "")
+		cfg.Stream = false
+		prov, err := cfg.NewProvider()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := prov.Complete(t.Context(), llm.CompletionRequest{
+			System: []string{"static", "dynamic"}, DynamicBoundary: 1,
+			Messages: []llm.Message{llm.UserText("hi")}, MaxTokens: 16,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		checkCacheBody(t, model, <-bodies)
+	}
+}
+
+func checkCacheBody(t *testing.T, model string, body map[string]any) {
+	t.Helper()
+	cc, cached := body["cache_control"].(map[string]any)
+	if model == "other-model" {
+		if cached {
+			t.Errorf("a model that is not Claude got the field: %v", body)
+		}
+		return
+	}
+	if !cached || cc["type"] != "ephemeral" {
+		t.Errorf("no top-level cache_control: %v", body)
+	}
+	system, ok := body["system"].([]any)
+	if !ok || len(system) != 2 {
+		t.Fatalf("system=%v", body["system"])
+	}
+	if first, ok := system[0].(map[string]any); !ok || first["cache_control"] == nil {
+		t.Errorf("the system prompt lost its breakpoint: %v", system[0])
+	}
+	if body["model"] != model || body["max_tokens"] != float64(16) {
+		t.Errorf("the body changed: %v", body)
+	}
+}

@@ -2245,7 +2245,7 @@ func containsString(list []string, target string) bool {
 // (see agent.nowStr, rendered fresh each turn), so a prompt may always reference
 // {{.Now}} — e.g. subtract it from a fixed start stamp to reason about elapsed time.
 var globalPromptVars = []db.PromptVar{
-	{Name: "Now", Description: "Current server time (refreshed live on every run; subtract a fixed start time from it to work out the elapsed time)", Example: "2026-08-11 14:30:00 CST", Source: "runtime"},
+	{Name: "Now", Description: "Current time in UTC, rounded down to the hour. A prompt that uses it changes one time each hour, and the next call then pays the full input price for that prompt, because the prompt cache does not match", Example: "2026-08-11 14:00 UTC", Source: "runtime"},
 	{Name: "DataDir", Description: "Server data root directory (the root of all task/session artifacts; each agent actually writes to a subdirectory under it, e.g. <DataDir>/<taskID>)", Example: "/app/data", Source: "runtime"},
 }
 
