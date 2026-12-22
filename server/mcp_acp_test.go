@@ -161,6 +161,21 @@ func TestACPModeConfiguration(t *testing.T) {
 	if err := s.initHardeningFromEnv(); err != nil || s.mcpACP == nil {
 		t.Fatalf("ACP mode: %v", err)
 	}
+	if want := (taskLimits{maxActive: defaultACPAgentActive, maxPerHour: defaultACPAgentPerHour}); s.acpAgentLimits != want {
+		t.Fatalf("default Agent limits %+v", s.acpAgentLimits)
+	}
+	t.Setenv(envACPAgentMaxActive, "0")
+	t.Setenv(envACPAgentPerHour, "3")
+	if err := s.initHardeningFromEnv(); err != nil || s.acpAgentLimits != (taskLimits{maxPerHour: 3}) {
+		t.Fatalf("Agent limits %+v %v", s.acpAgentLimits, err)
+	}
+	for _, bad := range []string{"-1", "many", "10001"} {
+		t.Setenv(envACPAgentPerHour, bad)
+		if err := s.initHardeningFromEnv(); err == nil {
+			t.Fatalf("accepted the Agent limit %q", bad)
+		}
+	}
+	t.Setenv(envACPAgentPerHour, "")
 	t.Setenv(envACPAPIName, "lantern/x")
 	if err := s.initHardeningFromEnv(); err == nil {
 		t.Fatal("accepted an API name with a separator")
@@ -231,6 +246,13 @@ func TestMCPACPRecordsTheAgentOnATask(t *testing.T) {
 	if !strings.Contains(stored.Remark, "ACP Agent scanner-1") {
 		t.Fatalf("remark=%q", stored.Remark)
 	}
+	// The Agent has one unfinished task, so a limit of one refuses the next.
+	s.acpAgentLimits = taskLimits{maxActive: 1}
+	args["description"] = "acp second " + suffix
+	if _, err := mcpCallTool(t, c, "spawn_task", args, nil); err == nil || !strings.Contains(err.Error(), "this ACP Agent already has 1 unfinished tasks") {
+		t.Fatalf("second task: %v", err)
+	}
+	s.acpAgentLimits = taskLimits{}
 	var envelope struct {
 		Attribution *report.ActorAttribution `json:"attribution"`
 	}

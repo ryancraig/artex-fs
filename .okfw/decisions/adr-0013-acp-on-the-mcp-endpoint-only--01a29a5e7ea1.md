@@ -48,11 +48,13 @@ ADR-0010 added ACP mode for `/api` and `/mcp`. A review found that this mode did
 | `ACP_AUDIENCE` | The `audience` of the catalog entry, `lantern` |
 | `ACP_KETO_READ_URL` | The read API of keto-cue |
 | `ACP_API_NAME` | The API name in the catalog. The default is `lantern`. |
+| `LANTERN_ACP_AGENT_MAX_ACTIVE_TASKS` | The unfinished tasks that one Agent can have. The default is 5, and 0 is no limit. |
+| `LANTERN_ACP_AGENT_MAX_TASKS_PER_HOUR` | The tasks that one Agent can start in one hour. The default is 20, and 0 is no limit. |
 
 ## Consequences
 
 - An operator gives an Agent access to Lantern in the ACP catalog, not with a Lantern token.
-- An Agent has no Lantern quota for each hour or for active tasks. ACP limits the session time of the Agent.
+- An Agent has no Lantern token, so the token limits do not apply. Lantern applies its own task limits to each Agent, by the `act.sub` that each task records. A deleted task still counts for its hour. Lantern has these limits since 2026-12-22.
 - The isolation rule of ADR-0010 stays: never use the ACP of a stack that Lantern tests.
 
 ## Verification

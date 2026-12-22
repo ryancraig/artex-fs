@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/authz"
 )
@@ -39,6 +40,10 @@ const (
 	envACPIssuer            = "ACP_ISSUER"
 	envACPAudience          = "ACP_AUDIENCE"
 	envACPKetoReadURL       = "ACP_KETO_READ_URL"
+	envACPAgentMaxActive    = "LANTERN_ACP_AGENT_MAX_ACTIVE_TASKS"
+	envACPAgentPerHour      = "LANTERN_ACP_AGENT_MAX_TASKS_PER_HOUR"
+	defaultACPAgentActive   = 5
+	defaultACPAgentPerHour  = 20
 	defaultHardenedJWTTTL   = 12 * time.Hour
 	maxHardenedJWTTTL       = 24 * time.Hour
 )
@@ -235,8 +240,48 @@ func (s *Server) initHardeningFromEnv() error {
 	if err != nil {
 		return err
 	}
-	s.mcpACP = acp
+	limits, err := acpAgentLimitsFromEnv()
+	if err != nil {
+		return err
+	}
+	s.mcpACP, s.acpAgentLimits = acp, limits
 	return nil
+}
+
+// taskLimits are the task limits of one caller. A zero limit is no limit.
+type taskLimits struct {
+	maxActive  int
+	maxPerHour int
+}
+
+// acpAgentLimitsFromEnv reads the task limits of each ACP Agent.
+func acpAgentLimitsFromEnv() (taskLimits, error) {
+	active, err := envLimit(envACPAgentMaxActive, defaultACPAgentActive)
+	if err != nil {
+		return taskLimits{}, err
+	}
+	perHour, err := envLimit(envACPAgentPerHour, defaultACPAgentPerHour)
+	if err != nil {
+		return taskLimits{}, err
+	}
+	out := taskLimits{maxActive: active, maxPerHour: perHour}
+	assert.That(out.maxActive >= 0 && out.maxPerHour >= 0, "task limits are not negative")
+	return out, nil
+}
+
+// envLimit reads a whole number from 0 to db.MaxAPITokenLimit, or def when the
+// variable is empty.
+func envLimit(name string, def int) (int, error) {
+	assert.That(name != "" && def >= 0, "a limit has a name and a default")
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > db.MaxAPITokenLimit {
+		return 0, fmt.Errorf("%s=%q: give a whole number from 0 to %d (0 is no limit)", name, raw, db.MaxAPITokenLimit)
+	}
+	return n, nil
 }
 
 // readFileInRoot reads the file at path through an os.Root of its directory,

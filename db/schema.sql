@@ -1108,6 +1108,8 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_policy TEXT NOT NULL DEFAULT ''
 -- With ACP on /mcp: the person (sub) and the Agent (act.sub) that started the task.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS delegator TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';
+-- The task limits of an ACP Agent count its tasks (ADR-0013).
+CREATE INDEX IF NOT EXISTS idx_tasks_agent ON tasks(agent, created_at DESC) WHERE agent <> '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_manual_until TIMESTAMPTZ;
 UPDATE tasks SET pause_reason='paused_by_schedule' WHERE paused AND schedule_paused AND pause_reason='';
 CREATE INDEX IF NOT EXISTS idx_task_schedule_tasks_task ON task_schedule_tasks(task_id);

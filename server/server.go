@@ -58,7 +58,9 @@ type Server struct {
 	authLimiter *ipRateLimiter
 	// mcpACP checks the Oathkeeper JWT and keto-cue on /mcp when
 	// LANTERN_AUTH_MODE=acp. It is nil in standalone mode. /api never uses it.
-	mcpACP           mcpACPAuth
+	mcpACP mcpACPAuth
+	// acpAgentLimits are the task limits of each ACP Agent on /mcp.
+	acpAgentLimits   taskLimits
 	allowUnsafeAdmin bool
 
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.

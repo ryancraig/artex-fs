@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -434,4 +435,47 @@ FROM mcp_audit_log WHERE ($1 = 0 OR token_id = $1) ORDER BY id DESC LIMIT $2`, t
 	assert.That(rows != nil, "SQL rows must not be nil")
 	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
+}
+
+// maxAgentTaskRows limits the rows that AgentTaskUsage reads.
+const maxAgentTaskRows = 2 * MaxAPITokenLimit
+
+// AgentTaskUsage counts the tasks that an ACP Agent started in the last hour,
+// and returns the IDs of its tasks that can still run. Deleted tasks count for
+// the hour, so a delete does not give quota back.
+func (d *DB) AgentTaskUsage(ctx context.Context, agent string) (lastHour int, openIDs []int64, err error) {
+	assert.That(d != nil && ctx != nil, "DB and context must not be nil")
+	assert.That(agent != "", "an ACP Agent has an ID")
+	rows, err := d.QueryContext(ctx, `
+SELECT id, created_at > now() - interval '1 hour',
+       deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
+FROM tasks
+WHERE agent=$1 AND (created_at > now() - interval '1 hour'
+      OR (deleted_at IS NULL AND status NOT IN ('done','failed','timeout')))
+LIMIT $2`, agent, maxAgentTaskRows)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		var (
+			id           int64
+			recent, open bool
+		)
+		if scanErr := rows.Scan(&id, &recent, &open); scanErr != nil {
+			return 0, nil, scanErr
+		}
+		if recent {
+			lastHour++
+		}
+		if open {
+			openIDs = append(openIDs, id)
+		}
+	}
+	assert.That(lastHour <= maxAgentTaskRows && len(openIDs) <= maxAgentTaskRows, "the counts stay in the row limit")
+	return lastHour, openIDs, rows.Err()
 }

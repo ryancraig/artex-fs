@@ -15,6 +15,7 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/report"
 )
 
@@ -528,7 +529,7 @@ func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.R
 	// the same count.
 	s.mcpCreateMu.Lock()
 	defer s.mcpCreateMu.Unlock()
-	if msg, err := s.mcpCheckQuota(token); err != nil {
+	if msg, err := s.mcpCheckQuota(ctx, token, req.Agent); err != nil {
 		return actool.Errorf("quota check failed: " + err.Error()), nil
 	} else if msg != "" {
 		return actool.Errorf(msg), nil
@@ -624,31 +625,53 @@ func (s *Server) mcpCheckCompanyScope(token *db.APIToken, companyIDs []int64, te
 	return ""
 }
 
-// mcpCheckQuota applies the task limits of the token. It returns "" when the
-// token can create a new task. Callers hold mcpCreateMu.
-func (s *Server) mcpCheckQuota(token *db.APIToken) (string, error) {
-	if token.MaxActiveTasks <= 0 && token.MaxTasksPerHour <= 0 {
+// mcpCheckQuota applies the task limits of the caller: the limits of the
+// Lantern token, or with ACP the limits of each Agent. It returns "" when the
+// caller can create a new task. Callers hold mcpCreateMu.
+func (s *Server) mcpCheckQuota(ctx context.Context, token *db.APIToken, agentID string) (string, error) {
+	assert.That(token != nil, "token must not be nil")
+	if agentID != "" {
+		lim := s.acpAgentLimits
+		if lim.maxActive <= 0 && lim.maxPerHour <= 0 {
+			return "", nil
+		}
+		lastHour, taskIDs, err := s.m.pg.AgentTaskUsage(ctx, agentID)
+		if err != nil {
+			return "", err
+		}
+		return s.taskLimitProblem("this ACP Agent", lim, lastHour, taskIDs), nil
+	}
+	lim := taskLimits{maxActive: token.MaxActiveTasks, maxPerHour: token.MaxTasksPerHour}
+	if token.ID == 0 || (lim.maxActive <= 0 && lim.maxPerHour <= 0) {
 		return "", nil
 	}
 	lastHour, taskIDs, err := s.m.pg.APITokenTaskUsage(token.ID)
 	if err != nil {
 		return "", err
 	}
-	if token.MaxTasksPerHour > 0 && lastHour >= token.MaxTasksPerHour {
-		return fmt.Sprintf("this access token has reached its limit of %d tasks per hour; please retry later", token.MaxTasksPerHour), nil
+	return s.taskLimitProblem("this access token", lim, lastHour, taskIDs), nil
+}
+
+// taskLimitProblem tells why who cannot create a new task, or returns "". A
+// task counts as active while the manager has it and it is not terminal.
+func (s *Server) taskLimitProblem(who string, lim taskLimits, lastHour int, taskIDs []int64) string {
+	assert.That(who != "" && lastHour >= 0, "a limit check names its caller")
+	if lim.maxPerHour > 0 && lastHour >= lim.maxPerHour {
+		return fmt.Sprintf("%s has reached its limit of %d tasks per hour; please retry later", who, lim.maxPerHour)
 	}
-	if token.MaxActiveTasks > 0 {
-		active := 0
-		for _, id := range taskIDs {
-			if t, ok := s.m.Task(strconv.FormatInt(id, 10)); ok && !isTerminalStatus(t.lifecycleSnapshot().Status) {
-				active++
-			}
-		}
-		if active >= token.MaxActiveTasks {
-			return fmt.Sprintf("this access token already has %d unfinished tasks, reaching its limit of %d", active, token.MaxActiveTasks), nil
+	if lim.maxActive <= 0 {
+		return ""
+	}
+	active := 0
+	for _, id := range taskIDs {
+		if t, ok := s.m.Task(strconv.FormatInt(id, 10)); ok && !isTerminalStatus(t.lifecycleSnapshot().Status) {
+			active++
 		}
 	}
-	return "", nil
+	if active >= lim.maxActive {
+		return fmt.Sprintf("%s already has %d unfinished tasks, reaching its limit of %d", who, active, lim.maxActive)
+	}
+	return ""
 }
 
 func (s *Server) mcpControlTask(ctx context.Context, token *db.APIToken, in json.RawMessage, action string) (actool.Result, error) {
