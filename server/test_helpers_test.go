@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,10 +30,11 @@ func closeManagerForTest(t testing.TB, m *Manager) {
 	}
 }
 
-// deleteTaskForTest deletes a task of m and reports an error.
+// deleteTaskForTest deletes a task of m and reports an error. The test context
+// is canceled before t.Cleanup runs, so the delete does not use its cancel.
 func deleteTaskForTest(t testing.TB, m *Manager, id string) {
 	t.Helper()
-	_, err := m.DeleteTask(t.Context(), id, DeleteTaskOptions{})
+	_, err := m.DeleteTask(context.WithoutCancel(t.Context()), id, DeleteTaskOptions{})
 	checkCleanup(t, "delete task "+id, err)
 }
 

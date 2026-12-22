@@ -63,6 +63,9 @@ func (f *scopeFixture) create(scope string) *Task {
 	if !isString {
 		f.t.Fatalf("create: id is %T, want string: %v", out["id"], out)
 	}
+	// The fixture closes the manager in an earlier cleanup, so this delete runs
+	// first. A task that stays would add its scope to the next run.
+	f.t.Cleanup(func() { deleteTaskForTest(f.t, f.m, id) })
 	task, ok := f.m.Task(id)
 	if !ok {
 		f.t.Fatalf("task %q not found", id)
@@ -227,6 +230,9 @@ func TestMCPScopeOwner(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The fixture closes the manager in an earlier cleanup, so this delete
+		// runs first. The fixed names need an empty table on the next run.
+		t.Cleanup(func() { checkCleanup(t, "delete company "+name, f.m.pg.Companies().DeleteCompany(created.ID)) })
 		if added, _, invalid, errs := f.m.pg.Companies().AddScope(created.ID, scope, "test"); added != len(scope) || invalid != 0 {
 			t.Fatalf("added=%d errors=%v", added, errs)
 		}
