@@ -136,3 +136,32 @@ After a round that stalls the task, the engine now plans again at once. A second
 The planner marked the goal met after 6 intents, so no round stalled and the new rule did not start. This run does not test the fix. The tests of `server` test it. The two other findings are the login with no lockout and a session token that never expires. Both are true of the test app.
 
 Against the baseline on the fixed app (0.559 USD), the routing cost 5% less. On the app with issues, it cost 50% less, because the reports went to Haiku.
+
+## Quality of the reports on Haiku 5.5
+
+On 2026-12-22, four runs on the app with issues compared the finding reports of `claude-sonnet-5-5` and `claude-haiku-5-5`. Each model wrote the reports of two runs. The workers and the planner stayed on Sonnet. `eval/run.py` now waits until each finding has its report, and it saves the reports in the result file. Before this change, Lantern stopped while some reports were in progress.
+
+| Reports on | Runs | Planted issues found | Report cost per run (USD) | Report length (characters) |
+| --- | ---: | --- | --- | --- |
+| Sonnet 5.5 | 2 | 4 of 4, two times | 0.397 and 0.305 | 2,245 to 4,024 |
+| Haiku 5.5 | 2 | 4 of 4, two times | 0.021 and 0.027 | 5,667 to 8,496 |
+
+An agent with no other context graded the 18 reports blind against the source of the test app. It did not know which model wrote a report. Each report has a score of 0 to 18.
+
+| Measure | Sonnet 5.5 (9 reports) | Haiku 5.5 (9 reports) |
+| --- | ---: | ---: |
+| Mean score (of 18) | 17.2 | 15.1 |
+| Accuracy (of 3) | 2.89 | 2.44 |
+| Reproduction (of 3) | 2.89 | 2.89 |
+| Evidence integrity (of 3) | 3.00 | 2.56 |
+| Severity (of 2) | 2.00 | 1.89 |
+| Remediation (of 3) | 2.44 | 2.33 |
+| Structure (of 2) | 2.00 | 2.00 |
+| Concision (of 2) | 2.00 | 1.00 |
+| Factual errors | 5 | 18 |
+
+In each group of reports for the same issue, a Haiku report never had the highest score. The steps of both models reproduce the issues. The Haiku reports are about twice as long, with repeated sections and steps that add nothing.
+
+The most serious error is in a Haiku report on the SQL injection. It says that the attacker can read only the data of the products query. But a UNION query can read each table, also the `secrets` table. Other Haiku reports claim that other routes have the same defect, and that the app lets users register. They also contradict themselves about the session cookie. One Sonnet report and two Haiku reports on the path traversal invent a filter that the app does not have.
+
+So Haiku 5.5 cuts the cost of the reports by more than 90%, but its reports have more errors. A report that understates the impact can make the owner of a system delay a fix.
