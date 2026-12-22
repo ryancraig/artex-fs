@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -135,7 +136,7 @@ func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.StartImmediately && item.Enabled {
-		s.runScheduleTasks(item)
+		s.runScheduleTasks(context.WithoutCancel(r.Context()), item)
 	}
 	assert.That(item != nil, "created schedule must not be nil")
 	writeJSON(w, 201, item)
@@ -195,7 +196,7 @@ func (s *Server) setScheduleEnabled(w http.ResponseWriter, r *http.Request, enab
 	}
 	if enabled {
 		if item, getErr := s.m.pg.GetTaskSchedule(id); getErr == nil && item.StartImmediately {
-			s.runScheduleTasks(item)
+			s.runScheduleTasks(context.WithoutCancel(r.Context()), item)
 		}
 	}
 	assert.That(id > 0, "schedule id must be positive")
@@ -236,22 +237,22 @@ func (s *Server) runScheduleNow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordScheduleHistoryBestEffort(id, 0, "running", true, "Manually started immediately")
-	started, runErrors := s.runScheduleTasksNow(item)
+	started, runErrors := s.runScheduleTasksNow(context.WithoutCancel(r.Context()), item)
 	assert.That(started >= 0, "started task count must be non-negative")
 	writeJSON(w, 200, map[string]any{"ok": true, "started": started, "errors": runErrors})
 }
 
-func (s *Server) runScheduleTasks(item *db.TaskSchedule) (started int, runErrors []string) {
+func (s *Server) runScheduleTasks(ctx context.Context, item *db.TaskSchedule) (started int, runErrors []string) {
 	assert.That(s != nil && item != nil, "server and schedule must not be nil")
-	return s.startScheduleTasks(item, false)
+	return s.startScheduleTasks(ctx, item, false)
 }
 
-func (s *Server) runScheduleTasksNow(item *db.TaskSchedule) (started int, runErrors []string) {
+func (s *Server) runScheduleTasksNow(ctx context.Context, item *db.TaskSchedule) (started int, runErrors []string) {
 	assert.That(s != nil && item != nil, "server and schedule must not be nil")
-	return s.startScheduleTasks(item, true)
+	return s.startScheduleTasks(ctx, item, true)
 }
 
-func (s *Server) startScheduleTasks(item *db.TaskSchedule, forceManualPause bool) (started int, runErrors []string) {
+func (s *Server) startScheduleTasks(ctx context.Context, item *db.TaskSchedule, forceManualPause bool) (started int, runErrors []string) {
 	assert.That(s != nil && item != nil, "server and schedule must not be nil")
 	runErrors = []string{}
 	for _, taskID := range item.TaskIDs {
@@ -280,7 +281,7 @@ func (s *Server) startScheduleTasks(item *db.TaskSchedule, forceManualPause bool
 			s.recordScheduleHistoryBestEffort(item.ID, taskID, "resume", false, "Manual pause takes priority")
 			continue
 		}
-		if _, ctrlErr := s.applyTaskControlWithCause(t, "resume", agent.AbortPausedByOrchestrator); ctrlErr != nil {
+		if _, ctrlErr := s.applyTaskControlWithCause(ctx, t, "resume", agent.AbortPausedByOrchestrator); ctrlErr != nil {
 			runErrors = append(runErrors, fmt.Sprintf("Task #%d: %s", taskID, ctrlErr.Error()))
 			s.recordScheduleHistoryBestEffort(item.ID, taskID, "resume", false, ctrlErr.Error())
 			continue

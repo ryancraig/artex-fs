@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"testing"
@@ -44,7 +45,7 @@ func runSharingCommittedBeforeLockTest(t *testing.T, d *DB, dsn string) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(writerTx)
-	if _, err = txExecBG(writerTx, `
+	if _, err = execTx(context.Background(), writerTx, `
 INSERT INTO assets(type, url, service_type, domain, task_ids)
 VALUES ('service', $1, 'http', $2, ARRAY[$3]::bigint[])`, serviceURL, host, second.ID); err != nil {
 		t.Fatal(err)

@@ -26,10 +26,10 @@ type findingReviewConclusion struct {
 	Decisions []findingReviewDecision `json:"decisions"`
 }
 
-func (s *Server) isHistoricalFindingReview(conv int64) (bool, error) {
+func (s *Server) isHistoricalFindingReview(ctx context.Context, conv int64) (bool, error) {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	var exists bool
-	err := s.m.pg.QueryRowContext(context.WithoutCancel(s.ctx), `SELECT EXISTS(SELECT 1 FROM finding_case_review_runs WHERE conversation_id=$1)`, conv).Scan(&exists)
+	err := s.m.pg.QueryRowContext(context.WithoutCancel(ctx), `SELECT EXISTS(SELECT 1 FROM finding_case_review_runs WHERE conversation_id=$1)`, conv).Scan(&exists)
 	return exists, err
 }
 
@@ -153,10 +153,10 @@ func (s *Server) saveFindingReviewConclusion(ctx context.Context, conv int64, a 
 	return tx.Commit()
 }
 
-func (s *Server) validateFindingReviewCompletion(conv int64) error {
+func (s *Server) validateFindingReviewCompletion(ctx context.Context, conv int64) error {
 	assert.That(s != nil && conv > 0, "server and conversation id must be valid")
 	var raw json.RawMessage
-	if err := s.m.pg.QueryRowContext(context.WithoutCancel(s.ctx), `SELECT conclusion FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw); err != nil {
+	if err := s.m.pg.QueryRowContext(context.WithoutCancel(ctx), `SELECT conclusion FROM finding_case_review_runs WHERE conversation_id=$1`, conv).Scan(&raw); err != nil {
 		return err
 	}
 	var a findingReviewConclusion
@@ -167,7 +167,7 @@ func (s *Server) validateFindingReviewCompletion(conv int64) error {
 		return errors.New("the review did not pass acceptance: no per-record root-cause verdicts were submitted through complete_finding_case_review; check the execution records")
 	}
 	assert.That(len(a.Decisions) > 0, "review decisions must not be empty")
-	return s.saveFindingReviewConclusion(context.WithoutCancel(s.ctx), conv, a)
+	return s.saveFindingReviewConclusion(context.WithoutCancel(ctx), conv, a)
 }
 
 func matchUnifiedReportSection(t string, aliases [][]string) int {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,7 +16,7 @@ func TestModelRoutingPicksProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	t.Cleanup(func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) })
 	s := newAdmissionTestServer(m, nil)
 	s.taskAgents = map[string]*taskAgentBundle{}
 	low, err := m.pg.SaveProfile(&db.LLMProfile{Name: "routing low cost", Format: "anthropic", Model: "claude-haiku-5-5", APIKey: "sk-test"})

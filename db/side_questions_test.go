@@ -249,7 +249,7 @@ func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
 	rows := map[string]json.RawMessage{}
 	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
 		var raw []byte
-		if err = txQueryRowBG(tx, `SELECT json_agg(t) FROM `+table+` t WHERE session_key=$1`, s.Parent.Key()).Scan(&raw); err != nil {
+		if err = queryRowTx(context.Background(), tx, `SELECT json_agg(t) FROM `+table+` t WHERE session_key=$1`, s.Parent.Key()).Scan(&raw); err != nil {
 			t.Fatal(err)
 		}
 		var items []map[string]json.RawMessage
@@ -265,16 +265,16 @@ func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err = txExecBG(tx, `DELETE FROM side_question_sessions WHERE session_key=$1`, s.Parent.Key()); err != nil {
+	if _, err = execTx(context.Background(), tx, `DELETE FROM side_question_sessions WHERE session_key=$1`, s.Parent.Key()); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
-		if err = insertArchiveRows(tx, table, rows[table]); err != nil {
+		if err = insertArchiveRows(context.Background(), tx, table, rows[table]); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var info, memory []byte
-	if err = txQueryRowBG(tx, `SELECT context_info,memory FROM side_question_requests r JOIN side_question_sessions s USING(session_key) WHERE r.id=$1`, e.ID).Scan(&info, &memory); err != nil || string(info) != "{}" || string(memory) != "{}" {
+	if err = queryRowTx(context.Background(), tx, `SELECT context_info,memory FROM side_question_requests r JOIN side_question_sessions s USING(session_key) WHERE r.id=$1`, e.ID).Scan(&info, &memory); err != nil || string(info) != "{}" || string(memory) != "{}" {
 		t.Fatalf("legacy defaults: %s %s %v", info, memory, err)
 	}
 }

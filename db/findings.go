@@ -431,15 +431,15 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	liveNodeID, anchors, err := loadLiveFindingAnchorsTx(tx, findingID, findingNodeID, s.expID)
+	liveNodeID, anchors, err := loadLiveFindingAnchorsTx(s.db.reqCtx, tx, findingID, findingNodeID, s.expID)
 	if err != nil {
 		return 0, Activity{}, err
 	}
-	intentID, err := insertFollowUpIntentNodeTx(tx, s.expID, findingID, liveNodeID, description, anchors)
+	intentID, err := insertFollowUpIntentNodeTx(s.db.reqCtx, tx, s.expID, findingID, liveNodeID, description, anchors)
 	if err != nil {
 		return 0, Activity{}, err
 	}
-	audit, err = insertFollowUpIntentAuditTx(tx, s.expID, intentID, audit)
+	audit, err = insertFollowUpIntentAuditTx(s.db.reqCtx, tx, s.expID, intentID, audit)
 	if err != nil {
 		return 0, Activity{}, err
 	}
@@ -450,9 +450,9 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	return intentID, audit, nil
 }
 
-func loadLiveFindingAnchorsTx(tx *sql.Tx, findingID, findingNodeID, expID int64) (liveNodeID int64, anchors []int64, err error) {
+func loadLiveFindingAnchorsTx(ctx context.Context, tx *sql.Tx, findingID, findingNodeID, expID int64) (liveNodeID int64, anchors []int64, err error) {
 	assert.That(tx != nil, "transaction must not be nil")
-	err = txQueryRowBG(tx, `SELECT n.id
+	err = queryRowTx(ctx, tx, `SELECT n.id
 		FROM findings f
 		JOIN tasks t ON t.id=f.task_id
 		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
@@ -464,7 +464,7 @@ func loadLiveFindingAnchorsTx(tx *sql.Tx, findingID, findingNodeID, expID int64)
 	if err != nil {
 		return 0, nil, err
 	}
-	rows, err := txQueryBG(tx, `SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, liveNodeID)
+	rows, err := queryTx(ctx, tx, `SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, liveNodeID)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -473,7 +473,7 @@ func loadLiveFindingAnchorsTx(tx *sql.Tx, findingID, findingNodeID, expID int64)
 	return liveNodeID, anchors, err
 }
 
-func insertFollowUpIntentNodeTx(tx *sql.Tx, expID, findingID, liveNodeID int64, description string, anchors []int64) (int64, error) {
+func insertFollowUpIntentNodeTx(ctx context.Context, tx *sql.Tx, expID, findingID, liveNodeID int64, description string, anchors []int64) (int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	payload := map[string]any{
 		"summary":                description,
@@ -489,23 +489,23 @@ func insertFollowUpIntentNodeTx(tx *sql.Tx, expID, findingID, liveNodeID int64, 
 	}
 	assert.That(len(raw) > 0, "marshaled JSON must not be empty")
 	var intentID int64
-	if err := txQueryRowBG(tx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
+	if err := queryRowTx(ctx, tx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, expID, raw).Scan(&intentID); err != nil {
 		return 0, err
 	}
-	if _, err := txExecBG(tx, `INSERT INTO exploration_anchors(node_id,asset_id)
+	if _, err := execTx(ctx, tx, `INSERT INTO exploration_anchors(node_id,asset_id)
 		SELECT $1, asset_id FROM exploration_anchors WHERE node_id=$2
 		ON CONFLICT DO NOTHING`, intentID, liveNodeID); err != nil {
 		return 0, err
 	}
-	if _, err := txExecBG(tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+	if _, err := execTx(ctx, tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
 		VALUES ($1,$2,$3,$4)`, expID, liveNodeID, RelDerivedFrom, intentID); err != nil {
 		return 0, err
 	}
 	return intentID, nil
 }
 
-func insertFollowUpIntentAuditTx(tx *sql.Tx, expID, intentID int64, audit Activity) (Activity, error) {
+func insertFollowUpIntentAuditTx(ctx context.Context, tx *sql.Tx, expID, intentID int64, audit Activity) (Activity, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	audit.NodeID = &intentID
 	if summary := strings.TrimSpace(audit.Summary); summary != "" {
@@ -517,7 +517,7 @@ func insertFollowUpIntentAuditTx(tx *sql.Tx, expID, intentID int64, audit Activi
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
 	}
-	if err := txQueryRowBG(tx, `
+	if err := queryRowTx(ctx, tx, `
 INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14)
 RETURNING id, created_at`, expID, audit.NodeID, utf8Clean(audit.Worker), utf8Clean(audit.Kind), utf8Clean(audit.Tool), utf8Clean(audit.ToolUseID), audit.IsError,
@@ -850,11 +850,11 @@ func (d *DB) DeleteFinding(id int64) (int64, error) {
 		return 0, lockErr
 	}
 	var nodeID sql.NullInt64
-	if scanErr := txQueryRowBG(tx, `DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); scanErr != nil {
 		return 0, scanErr
 	}
 	if nodeID.Valid {
-		if _, delErr := txExecBG(tx, `DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); delErr != nil {
+		if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); delErr != nil {
 			return 0, delErr
 		}
 	}

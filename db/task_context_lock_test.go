@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"testing"
@@ -49,7 +50,7 @@ func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(replaceBlocker)
-	if _, err = txExecBG(replaceBlocker, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, task.ID); err != nil {
+	if _, err = execTx(context.Background(), replaceBlocker, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, task.ID); err != nil {
 		rollbackTx(replaceBlocker)
 		t.Fatal(err)
 	}
@@ -75,7 +76,7 @@ func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(deleteBlocker)
-	if _, err = txExecBG(deleteBlocker, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, task.ID); err != nil {
+	if _, err = execTx(context.Background(), deleteBlocker, `SELECT id FROM tasks WHERE id=$1 FOR UPDATE`, task.ID); err != nil {
 		rollbackTx(deleteBlocker)
 		t.Fatal(err)
 	}
@@ -138,7 +139,7 @@ func runDeleteProfileLocksAgentTest(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(blocker)
-	if _, err = txExecBG(blocker, `SELECT id FROM agents WHERE id=$1 FOR UPDATE`, agent.ID); err != nil {
+	if _, err = execTx(context.Background(), blocker, `SELECT id FROM agents WHERE id=$1 FOR UPDATE`, agent.ID); err != nil {
 		t.Fatal(err)
 	}
 	deleteDB, deletePID := openSingleConnectionTestDB(t, dsn)
@@ -190,7 +191,7 @@ func runDeleteProfileLocksConversationTest(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(blocker)
-	if _, err = txExecBG(blocker, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, conversation.ID); err != nil {
+	if _, err = execTx(context.Background(), blocker, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, conversation.ID); err != nil {
 		t.Fatal(err)
 	}
 	deleteDB, deletePID := openSingleConnectionTestDB(t, dsn)
@@ -248,7 +249,7 @@ func runNonTaskProfileMutationLocksAgentTest(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(blocker)
-	if _, err = txExecBG(blocker, `SELECT id FROM agents WHERE id=$1 FOR UPDATE`, agent.ID); err != nil {
+	if _, err = execTx(context.Background(), blocker, `SELECT id FROM agents WHERE id=$1 FOR UPDATE`, agent.ID); err != nil {
 		t.Fatal(err)
 	}
 	mutationDB, mutationPID := openSingleConnectionTestDB(t, dsn)
@@ -296,7 +297,7 @@ func runNonTaskProfileMutationLocksConversationTest(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(blocker)
-	if _, err = txExecBG(blocker, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, conversation.ID); err != nil {
+	if _, err = execTx(context.Background(), blocker, `SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, conversation.ID); err != nil {
 		t.Fatal(err)
 	}
 	mutationDB, mutationPID := openSingleConnectionTestDB(t, dsn)
@@ -347,7 +348,7 @@ func TestCreateConversationAndDeleteProfileDoNotDeadlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(profileBlocker)
-	if _, err := txExecBG(profileBlocker, `SELECT id FROM llm_profiles WHERE id=$1 FOR UPDATE`, profileID); err != nil {
+	if _, err := execTx(context.Background(), profileBlocker, `SELECT id FROM llm_profiles WHERE id=$1 FOR UPDATE`, profileID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -516,7 +517,7 @@ func assertProfilesUnlocked(t *testing.T, d *DB, profileIDs ...int64) {
 	defer rollbackTx(probe)
 	for _, profileID := range profileIDs {
 		var lockedID int64
-		if err := txQueryRowBG(probe, `SELECT id FROM llm_profiles WHERE id=$1 FOR UPDATE NOWAIT`, profileID).Scan(&lockedID); err != nil {
+		if err := queryRowTx(context.Background(), probe, `SELECT id FROM llm_profiles WHERE id=$1 FOR UPDATE NOWAIT`, profileID).Scan(&lockedID); err != nil {
 			t.Fatalf("profile %d was locked before the task row: %v", profileID, err)
 		}
 	}

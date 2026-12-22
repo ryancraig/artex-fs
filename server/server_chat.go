@@ -88,7 +88,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx, cancel, msg := s.beginTaskChat(t.ID, req.Message)
+	ctx, cancel, msg := s.beginTaskChat(r.Context(), t.ID, req.Message)
 	if msg != "" {
 		writeErr(w, 409, msg)
 		return
@@ -128,7 +128,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 // The admit step is in series with the chat cancel of a delete. Each chat turn,
 // also a rule-mode turn, becomes busy before its first activity or file write.
 // If the delete wins the race, the second barrier check rejects this request.
-func (s *Server) beginTaskChat(taskID, message string) (ctx context.Context, cancel context.CancelCauseFunc, msg string) {
+func (s *Server) beginTaskChat(parent context.Context, taskID, message string) (ctx context.Context, cancel context.CancelCauseFunc, msg string) {
 	assert.That(s != nil && s.ctx != nil, "server and server context must not be nil")
 	assert.That(taskID != "", "task id must not be empty")
 	s.chatMu.Lock()
@@ -139,7 +139,8 @@ func (s *Server) beginTaskChat(taskID, message string) (ctx context.Context, can
 	if s.chatBusy[taskID] {
 		return nil, nil, "the main agent is still processing the previous message, please wait"
 	}
-	ctx, cancel = context.WithCancelCause(s.ctx)
+	// A turn outlives the request: it runs on the server context.
+	ctx, cancel = context.WithCancelCause(s.runParentContext(parent))
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: message})
 	s.chatBusy[taskID] = true
 	s.chatCancel[taskID] = cancel

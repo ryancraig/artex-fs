@@ -86,7 +86,7 @@ func TestNoResultCheckpointAndRevival(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+			defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 			id, _ := strconv.ParseInt(task.ID, 10, 64)
 			if err := m.SetTaskStatus(task.ID, "running"); err != nil {
 				t.Fatal(err)
@@ -169,7 +169,7 @@ func TestNoResultCoordinatorStopsAndReleasesMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 	id, _ := strconv.ParseInt(task.ID, 10, 64)
 	if _, err := m.pg.Exec(`UPDATE tasks SET active_run_seconds=60 WHERE id=$1`, id); err != nil {
 		t.Fatal(err)

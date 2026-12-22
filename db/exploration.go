@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -403,7 +404,7 @@ type cancelGraph struct {
 	downOf    map[int64][]int64
 }
 
-func loadCancelGraph(tx *sql.Tx, expID int64) (g cancelGraph, err error) {
+func loadCancelGraph(ctx context.Context, tx *sql.Tx, expID int64) (g cancelGraph, err error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	g = cancelGraph{
 		kind:      map[int64]string{},
@@ -411,19 +412,19 @@ func loadCancelGraph(tx *sql.Tx, expID int64) (g cancelGraph, err error) {
 		parentsOf: map[int64][]int64{},
 		downOf:    map[int64][]int64{},
 	}
-	if err := loadCancelGraphNodes(tx, expID, &g); err != nil {
+	if err := loadCancelGraphNodes(ctx, tx, expID, &g); err != nil {
 		return g, err
 	}
-	if err := loadCancelGraphEdges(tx, expID, &g); err != nil {
+	if err := loadCancelGraphEdges(ctx, tx, expID, &g); err != nil {
 		return g, err
 	}
 	return g, nil
 }
 
-func loadCancelGraphNodes(tx *sql.Tx, expID int64, g *cancelGraph) (err error) {
+func loadCancelGraphNodes(ctx context.Context, tx *sql.Tx, expID int64, g *cancelGraph) (err error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(g != nil, "cancel graph must not be nil")
-	rows, err := txQueryBG(tx, `SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, expID)
+	rows, err := queryTx(ctx, tx, `SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, expID)
 	if err != nil {
 		return err
 	}
@@ -447,10 +448,10 @@ func loadCancelGraphNodes(tx *sql.Tx, expID int64, g *cancelGraph) (err error) {
 	return rows.Err()
 }
 
-func loadCancelGraphEdges(tx *sql.Tx, expID int64, g *cancelGraph) (err error) {
+func loadCancelGraphEdges(ctx context.Context, tx *sql.Tx, expID int64, g *cancelGraph) (err error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(g != nil, "cancel graph must not be nil")
-	rows, err := txQueryBG(tx, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, expID)
+	rows, err := queryTx(ctx, tx, `SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, expID)
 	if err != nil {
 		return err
 	}
@@ -509,13 +510,13 @@ func allParentsDeleted(parents []int64, del map[int64]bool) bool {
 	return true
 }
 
-func rollupAndCleanCancelledIntent(tx *sql.Tx, expID, iid int64) (int64, error) {
+func rollupAndCleanCancelledIntent(ctx context.Context, tx *sql.Tx, expID, iid int64) (int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
-	tokenBuckets, err := intentTokenRollup(tx, expID, iid)
+	tokenBuckets, err := intentTokenRollup(ctx, tx, expID, iid)
 	if err != nil {
 		return 0, err
 	}
-	res, err := txExecBG(tx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, expID, iid)
+	res, err := execTx(ctx, tx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, expID, iid)
 	if err != nil {
 		return 0, err
 	}
@@ -525,17 +526,17 @@ func rollupAndCleanCancelledIntent(tx *sql.Tx, expID, iid int64) (int64, error) 
 		return 0, err
 	}
 	for _, bucket := range tokenBuckets {
-		if err := insertTokenRollupRow(tx, expID, iid, bucket); err != nil {
+		if err := insertTokenRollupRow(ctx, tx, expID, iid, bucket); err != nil {
 			return 0, err
 		}
 	}
-	if _, err := txExecBG(tx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
+	if _, err := execTx(ctx, tx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, iid); err != nil {
 		return 0, err
 	}
 	return activities, nil
 }
 
-func insertTokenRollupRow(tx *sql.Tx, expID, iid int64, bucket tokenUsageBucket) error {
+func insertTokenRollupRow(ctx context.Context, tx *sql.Tx, expID, iid int64, bucket tokenUsageBucket) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	metadata, err := json.Marshal(map[string]any{
 		"cancelled_intent_id": iid,
@@ -545,7 +546,7 @@ func insertTokenRollupRow(tx *sql.Tx, expID, iid int64, bucket tokenUsageBucket)
 	if err != nil {
 		return err
 	}
-	_, err = txExecBG(tx, `INSERT INTO activity(
+	_, err = execTx(ctx, tx, `INSERT INTO activity(
 		exploration_id, worker, kind, summary, metadata,
 		input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
 		VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
@@ -568,31 +569,31 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 
-	if lockErr := lockIntentRow(tx, id, s.expID); lockErr != nil {
+	if lockErr := lockIntentRow(s.db.reqCtx, tx, id, s.expID); lockErr != nil {
 		return out, lockErr
 	}
-	graph, err := loadCancelGraph(tx, s.expID)
+	graph, err := loadCancelGraph(s.db.reqCtx, tx, s.expID)
 	if err != nil {
 		return out, err
 	}
 	ids, intentIDs, findingIDs := classifyDeleteSet(computeExclusiveDeleteSet(id, graph), graph.kind, &out)
 	for _, iid := range intentIDs {
-		removedActs, cleanErr := rollupAndCleanCancelledIntent(tx, s.expID, iid)
+		removedActs, cleanErr := rollupAndCleanCancelledIntent(s.db.reqCtx, tx, s.expID, iid)
 		if cleanErr != nil {
 			return out, cleanErr
 		}
 		out.Activities += removedActs
 	}
-	if delErr := deleteCancelledNodes(tx, s.expID, findingIDs, ids); delErr != nil {
+	if delErr := deleteCancelledNodes(s.db.reqCtx, tx, s.expID, findingIDs, ids); delErr != nil {
 		return out, delErr
 	}
 	return out, tx.Commit()
 }
 
-func lockIntentRow(tx *sql.Tx, id, expID int64) error {
+func lockIntentRow(ctx context.Context, tx *sql.Tx, id, expID int64) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	var exists int
-	err := txQueryRowBG(tx, `SELECT 1 FROM exploration_nodes
+	err := queryRowTx(ctx, tx, `SELECT 1 FROM exploration_nodes
 		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, expID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("intent not found")
@@ -618,16 +619,16 @@ func classifyDeleteSet(del map[int64]bool, kind map[int64]string, out *IntentCle
 	return ids, intentIDs, findingIDs
 }
 
-func deleteCancelledNodes(tx *sql.Tx, expID int64, findingIDs, ids []int64) error {
+func deleteCancelledNodes(ctx context.Context, tx *sql.Tx, expID int64, findingIDs, ids []int64) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	for _, fid := range findingIDs {
-		if _, err := txExecBG(tx, `DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
+		if _, err := execTx(ctx, tx, `DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
 			return err
 		}
 	}
 	var removed int64
 	for _, nid := range ids {
-		res, err := txExecBG(tx, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, expID)
+		res, err := execTx(ctx, tx, `DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, expID)
 		if err != nil {
 			return err
 		}
@@ -709,9 +710,9 @@ func (st *tokenRollupState) fillMissingFromPending(current *TokenUsage, hasIn, h
 	}
 }
 
-func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) (buckets []tokenUsageBucket, err error) {
+func intentTokenRollup(ctx context.Context, tx *sql.Tx, explorationID, intentID int64) (buckets []tokenUsageBucket, err error) {
 	assert.That(tx != nil, "transaction must not be nil")
-	rows, err := txQueryBG(tx, `SELECT kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+	rows, err := queryTx(ctx, tx, `SELECT kind, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
 		FROM activity
 		WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('usage','result')
 		ORDER BY id`, explorationID, intentID)

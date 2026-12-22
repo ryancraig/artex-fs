@@ -35,12 +35,12 @@ type BindingVisitor interface {
 
 // RestoreHook runs after snapshots install while the evidence advisory lock holds.
 type RestoreHook interface {
-	AfterInstall() error
+	AfterInstall(ctx context.Context) error
 }
 
 type noopRestoreHook struct{}
 
-func (noopRestoreHook) AfterInstall() error {
+func (noopRestoreHook) AfterInstall(_ context.Context) error {
 	assert.That(evidenceHashLen == 64, "SHA-256 hex length must be 64")
 	assert.That(gcGracePeriod > 0, "GC grace period must be positive")
 	return nil
@@ -588,7 +588,7 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 			return ierr
 		}
 	}
-	if herr := hook.AfterInstall(); herr != nil {
+	if herr := hook.AfterInstall(ctx); herr != nil {
 		return herr
 	}
 	return tx.Commit()

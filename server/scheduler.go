@@ -56,8 +56,8 @@ func (sc *Scheduler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			sc.s.reconcileConcurrency() // concurrency limit: start queued tasks as soon as a slot frees up
-			sc.step()
+			sc.s.reconcileConcurrency(ctx) // concurrency limit: start queued tasks as soon as a slot frees up
+			sc.step(ctx)
 		}
 	}
 }
@@ -114,8 +114,8 @@ func maxEventID(last int64, evs []db.TaskEvent) int64 {
 	return maxID
 }
 
-func (sc *Scheduler) step() {
-	sc.fireTaskSchedules()
+func (sc *Scheduler) step(ctx context.Context) {
+	sc.fireTaskSchedules(ctx)
 	triggers, err := sc.pg.ListEnabledTriggers()
 	if err != nil {
 		return

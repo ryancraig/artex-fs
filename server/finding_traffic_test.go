@@ -106,7 +106,7 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 	if err := pg.SetSetting("finding_traffic_tools_v1", "false"); err != nil {
 		t.Fatal(err)
 	}
-	s.seedFindingTrafficTools()
+	s.seedFindingTrafficTools(context.Background())
 	for key, property := range map[string]string{"report_finding": "traffic_refs", "update_finding_report": "evidence_version"} {
 		tool, err := pg.GetTool(key)
 		if err != nil || tool == nil {
@@ -130,7 +130,7 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 	if err := pg.RemoveAgentFromTool("reporter", "get_finding_traffic"); err != nil {
 		t.Fatal(err)
 	}
-	s.seedFindingTrafficTools()
+	s.seedFindingTrafficTools(context.Background())
 	reader, _ = pg.GetTool("get_finding_traffic")
 	if contains(reader.Agents, "reporter") {
 		t.Fatal("restart overwrote user's unbinding")
@@ -174,7 +174,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	if w = req("GET", fmt.Sprintf("%s/%d/body?side=response&offset=20001", base, first), ""); w.Code != 422 {
 		t.Fatal(w.Code, w.Body)
 	}
-	if _, err := s.m.traffic.DeleteHost("evidence.local"); err != nil {
+	if _, err := s.m.traffic.DeleteHost(context.Background(), "evidence.local"); err != nil {
 		t.Fatal(err)
 	}
 	if w = req("GET", fmt.Sprintf("%s/%d/body?side=response&download=1", base, first), ""); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), body) {
@@ -271,7 +271,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.m.traffic.DeleteHost("evidence.local"); err != nil {
+	if _, err = s.m.traffic.DeleteHost(context.Background(), "evidence.local"); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.m.SetTaskPaused(strconv.FormatInt(tid, 10), true); err != nil {
@@ -284,7 +284,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err = s.m.pg.EditFindingTraffic(ctx, f.FindingID, list.Bindings[0].ID, 1, nil, nil, true, nil); err == nil {
 		t.Fatal("write allowed after archive queued")
 	}
-	if err = s.runOneTaskArchiveJob(); err != nil {
+	if err = s.runOneTaskArchiveJob(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
@@ -311,7 +311,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.m.pg.Exec(`DROP FUNCTION IF EXISTS fail_evidence_restore_test() CASCADE`)
-	if err = s.runOneTaskArchiveJob(); err == nil {
+	if err = s.runOneTaskArchiveJob(ctx); err == nil {
 		t.Fatal("expected restore failure")
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
@@ -323,7 +323,7 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.runOneTaskArchiveJob(); err != nil {
+	if err = s.runOneTaskArchiveJob(ctx); err != nil {
 		t.Fatal(err)
 	}
 	restored, err := s.m.pg.GetFindingTraffic(ctx, f.FindingID)
@@ -449,7 +449,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 			t.Fatal(method, w.Code, w.Body)
 		}
 	}
-	if _, err = s.m.traffic.DeleteHost("evidence.local"); err != nil {
+	if _, err = s.m.traffic.DeleteHost(context.Background(), "evidence.local"); err != nil {
 		t.Fatal(err)
 	}
 	result, err := s.toolUpdateFindingReport().Call(ctx, json.RawMessage(fmt.Sprintf(`{"finding_id":%d,"evidence_version":1,"report":"## Evidence report\n\nEvidence #%d: full request and response verified"}`, f.NodeID, list.Bindings[0].ID)), nil)

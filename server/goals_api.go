@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strconv"
@@ -72,7 +73,7 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	t.NotifyGoal([]string{text})
-	s.reviveTask(t)
+	s.reviveTask(context.WithoutCancel(r.Context()), t)
 	node, readErr := t.Store.GetNode(id)
 	if readErr != nil || node == nil {
 		writeErr(w, 500, "failed to read the goal back after writing it")
@@ -129,7 +130,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.NotifyGoalEdited(oldText, text)
-	s.reviveTask(t)
+	s.reviveTask(context.WithoutCancel(r.Context()), t)
 	updated, readErr := t.Store.GetNode(gid)
 	if readErr != nil || updated == nil {
 		writeErr(w, 500, "failed to read the goal back after updating it")

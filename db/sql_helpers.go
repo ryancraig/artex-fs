@@ -91,31 +91,34 @@ func (d *DB) txQueryRow(tx *sql.Tx, query string, args ...any) *sql.Row {
 	return tx.QueryRowContext(d.reqCtx, query, args...)
 }
 
-func txExecBG(tx *sql.Tx, query string, args ...any) (sql.Result, error) {
-	assert.That(tx != nil, "transaction must not be nil")
+// The helpers below run one statement on a transaction or a prepared
+// statement with the context of the caller.
+
+func execTx(ctx context.Context, tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	assert.That(query != "", "SQL query must not be empty")
-	return tx.ExecContext(context.Background(), query, args...)
+	return tx.ExecContext(ctx, query, args...)
 }
 
-func txQueryBG(tx *sql.Tx, query string, args ...any) (*sql.Rows, error) {
-	assert.That(tx != nil, "transaction must not be nil")
+func queryTx(ctx context.Context, tx *sql.Tx, query string, args ...any) (*sql.Rows, error) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	assert.That(query != "", "SQL query must not be empty")
-	return tx.QueryContext(context.Background(), query, args...)
+	return tx.QueryContext(ctx, query, args...)
 }
 
-func txQueryRowBG(tx *sql.Tx, query string, args ...any) *sql.Row {
-	assert.That(tx != nil, "transaction must not be nil")
+func queryRowTx(ctx context.Context, tx *sql.Tx, query string, args ...any) *sql.Row {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	assert.That(query != "", "SQL query must not be empty")
-	return tx.QueryRowContext(context.Background(), query, args...)
+	return tx.QueryRowContext(ctx, query, args...)
 }
 
-func txPrepareBG(tx *sql.Tx, query string) (*sql.Stmt, error) {
-	assert.That(tx != nil, "transaction must not be nil")
+func prepareTx(ctx context.Context, tx *sql.Tx, query string) (*sql.Stmt, error) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	assert.That(query != "", "SQL query must not be empty")
-	return tx.PrepareContext(context.Background(), query)
+	return tx.PrepareContext(ctx, query)
 }
 
-func stmtExecBG(stmt *sql.Stmt, args ...any) (sql.Result, error) {
-	assert.That(stmt != nil, "prepared statement must not be nil")
-	return stmt.ExecContext(context.Background(), args...)
+func execStmt(ctx context.Context, stmt *sql.Stmt, args ...any) (sql.Result, error) {
+	assert.That(ctx != nil && stmt != nil, "context and prepared statement must not be nil")
+	return stmt.ExecContext(ctx, args...)
 }

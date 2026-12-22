@@ -66,10 +66,10 @@ func (d *DB) EnsureLLMUsageTable() error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if err := coordinateWithSchemaMigration(tx); err != nil {
+	if err := coordinateWithSchemaMigration(d.reqCtx, tx); err != nil {
 		return err
 	}
-	if _, err := txExecBG(tx, llmUsageSchema); err != nil {
+	if _, err := execTx(d.reqCtx, tx, llmUsageSchema); err != nil {
 		return err
 	}
 	return tx.Commit()

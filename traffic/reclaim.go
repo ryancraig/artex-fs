@@ -27,12 +27,12 @@ const (
 )
 
 // DeleteHost removes every exchange whose host contains host and runs blob GC.
-func (t *Traffic) DeleteHost(host string) (deleted int64, err error) {
+func (t *Traffic) DeleteHost(ctx context.Context, host string) (deleted int64, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	ctx := context.Background()
+	assert.That(ctx != nil, "context must not be nil")
 	legacy, err := t.hostTreesLike(ctx, like)
 	if err != nil {
 		return 0, err
@@ -60,7 +60,7 @@ func (t *Traffic) DeleteHost(host string) (deleted int64, err error) {
 	t.reapStage(stageDir)
 	if deleted > 0 {
 		t.reclaim()
-		if gcErr := t.gcBlobs(); gcErr != nil {
+		if gcErr := t.gcBlobs(ctx); gcErr != nil {
 			return deleted, gcErr
 		}
 	}
@@ -69,7 +69,7 @@ func (t *Traffic) DeleteHost(host string) (deleted int64, err error) {
 }
 
 // DeleteAll removes all recorded exchanges, sweeps host directories, and compacts SQLite.
-func (t *Traffic) DeleteAll() (deleted, reclaimed int64, err error) {
+func (t *Traffic) DeleteAll(ctx context.Context) (deleted, reclaimed int64, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -78,7 +78,7 @@ func (t *Traffic) DeleteAll() (deleted, reclaimed int64, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	ctx := context.Background()
+	assert.That(ctx != nil, "context must not be nil")
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
@@ -99,10 +99,10 @@ func (t *Traffic) DeleteAll() (deleted, reclaimed int64, err error) {
 		return 0, 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", commitErr), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
-	if gcErr := t.gcBlobs(); gcErr != nil {
+	if gcErr := t.gcBlobs(ctx); gcErr != nil {
 		return deleted, 0, gcErr
 	}
-	if compactErr := t.compactIndex(); compactErr != nil {
+	if compactErr := t.compactIndex(ctx); compactErr != nil {
 		log.Printf("[traffic] failed to compact index: %v", compactErr)
 		return deleted, 0, nil
 	}
@@ -126,9 +126,9 @@ func (t *Traffic) allHostTrees() ([]string, error) {
 	return dirs, nil
 }
 
-func (t *Traffic) compactIndex() (err error) {
+func (t *Traffic) compactIndex(ctx context.Context) (err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
-	ctx := context.Background()
+	assert.That(ctx != nil, "context must not be nil")
 	conn, err := t.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -408,14 +408,14 @@ func (t *Traffic) reapStage(stageDir string) {
 }
 
 // DeleteHostsExact removes exchanges and host trees for an exact host list.
-func (t *Traffic) DeleteHostsExact(hosts []string) (int64, error) {
+func (t *Traffic) DeleteHostsExact(ctx context.Context, hosts []string) (int64, error) {
 	assert.That(t != nil, "traffic store must not be nil")
-	stage, err := t.StageDeleteHostsExact(hosts)
+	stage, err := t.StageDeleteHostsExact(ctx, hosts)
 	if err != nil {
 		return 0, err
 	}
 	deleted := stage.Deleted()
-	if err := stage.Commit(); err != nil {
+	if err := stage.Commit(ctx); err != nil {
 		return deleted, err
 	}
 	assert.That(deleted >= 0, "deleted exchange count must be non-negative")
@@ -443,30 +443,30 @@ func (s *HostDeleteStage) Deleted() int64 {
 }
 
 // StageDeleteHostsExact prepares a reversible exact-host delete stage.
-func (t *Traffic) StageDeleteHostsExact(hosts []string) (*HostDeleteStage, error) {
+func (t *Traffic) StageDeleteHostsExact(ctx context.Context, hosts []string) (*HostDeleteStage, error) {
 	assert.That(t != nil, "traffic store must not be nil")
-	stage, err := t.stageDeleteHostsExact(hosts, 0, 0)
+	stage, err := t.stageDeleteHostsExact(ctx, hosts, 0, 0)
 	assert.That(err != nil || stage != nil, "successful stage must not be nil")
 	return stage, err
 }
 
 // StageDeleteHostsExactForArchive ties a traffic delete stage to a task archive.
-func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+func (t *Traffic) StageDeleteHostsExactForArchive(ctx context.Context, hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
 	assert.That(t != nil, "traffic store must not be nil")
 	if archiveID <= 0 || taskID <= 0 {
 		return nil, errors.New("archive and task ids must be positive")
 	}
-	stage, err := t.stageDeleteHostsExact(hosts, archiveID, taskID)
+	stage, err := t.stageDeleteHostsExact(ctx, hosts, archiveID, taskID)
 	assert.That(err != nil || stage != nil, "successful archive stage must not be nil")
 	return stage, err
 }
 
-func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+func (t *Traffic) stageDeleteHostsExact(ctx context.Context, hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	unique, legacy := t.dedupExactHostDirs(hosts)
-	ctx := context.Background()
+	assert.That(ctx != nil, "context must not be nil")
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.wmu.Unlock()
@@ -523,7 +523,7 @@ type ArchiveCommitChecker interface {
 }
 
 // RecoverHostDeleteStages finishes or restores staged moves left after a crash.
-func (t *Traffic) RecoverHostDeleteStages(checker ArchiveCommitChecker) error {
+func (t *Traffic) RecoverHostDeleteStages(ctx context.Context, checker ArchiveCommitChecker) error {
 	if t == nil {
 		return nil
 	}
@@ -543,7 +543,7 @@ func (t *Traffic) RecoverHostDeleteStages(checker ArchiveCommitChecker) error {
 		if !entry.IsDir() {
 			continue
 		}
-		gcNow, recErr := t.recoverOneDeleteStage(filepath.Join(parent, entry.Name()), checker)
+		gcNow, recErr := t.recoverOneDeleteStage(ctx, filepath.Join(parent, entry.Name()), checker)
 		if recErr != nil {
 			errs = append(errs, recErr)
 		}
@@ -551,7 +551,7 @@ func (t *Traffic) RecoverHostDeleteStages(checker ArchiveCommitChecker) error {
 	}
 	if needsGC {
 		t.reclaim()
-		if gcErr := t.gcBlobs(); gcErr != nil {
+		if gcErr := t.gcBlobs(ctx); gcErr != nil {
 			errs = append(errs, gcErr)
 		}
 	}
@@ -559,7 +559,7 @@ func (t *Traffic) RecoverHostDeleteStages(checker ArchiveCommitChecker) error {
 	return errors.Join(errs...)
 }
 
-func (t *Traffic) recoverOneDeleteStage(stageDir string, checker ArchiveCommitChecker) (needsGC bool, err error) {
+func (t *Traffic) recoverOneDeleteStage(ctx context.Context, stageDir string, checker ArchiveCommitChecker) (needsGC bool, err error) {
 	assert.That(t != nil && stageDir != "", "traffic store and stage dir required")
 	raw, err := readFileSafe(filepath.Join(stageDir, hostDeleteStageJournalName))
 	if os.IsNotExist(err) {
@@ -579,14 +579,14 @@ func (t *Traffic) recoverOneDeleteStage(stageDir string, checker ArchiveCommitCh
 	if err != nil {
 		return false, err
 	}
-	committed, err := t.stageJournalCommitted(journal, checker)
+	committed, err := t.stageJournalCommitted(ctx, journal, checker)
 	if err != nil {
 		return false, err
 	}
 	if !committed {
 		return false, restoreTrees(stageDir, moves)
 	}
-	if delErr := t.deleteArchivedHosts(context.Background(), journal.Hosts); delErr != nil {
+	if delErr := t.deleteArchivedHosts(ctx, journal.Hosts); delErr != nil {
 		return false, delErr
 	}
 	if rmErr := os.RemoveAll(stageDir); rmErr != nil {
@@ -613,7 +613,7 @@ func (t *Traffic) verifyStageMoves(stageDir string, rawMoves []hostDeleteStageMo
 	return moves, nil
 }
 
-func (t *Traffic) stageJournalCommitted(journal hostDeleteStageJournal, checker ArchiveCommitChecker) (bool, error) {
+func (t *Traffic) stageJournalCommitted(ctx context.Context, journal hostDeleteStageJournal, checker ArchiveCommitChecker) (bool, error) {
 	assert.That(t != nil, "traffic store must not be nil")
 	if journal.ArchiveID > 0 {
 		if checker == nil {
@@ -622,7 +622,7 @@ func (t *Traffic) stageJournalCommitted(journal hostDeleteStageJournal, checker 
 		return checker.IsCommitted(journal.ArchiveID, journal.TaskID)
 	}
 	if len(journal.Hosts) > 0 {
-		return t.hostsHaveNoExchanges(context.Background(), journal.Hosts)
+		return t.hostsHaveNoExchanges(ctx, journal.Hosts)
 	}
 	assert.That(journal.ArchiveID <= 0 && len(journal.Hosts) == 0, "unscoped stage defaults to uncommitted")
 	return false, nil
@@ -712,7 +712,7 @@ func (s *HostDeleteStage) rollbackLocked() error {
 }
 
 // Commit finishes the staged SQLite delete, reaps staged dirs, and runs blob GC.
-func (s *HostDeleteStage) Commit() error {
+func (s *HostDeleteStage) Commit(ctx context.Context) error {
 	if s == nil || s.done {
 		return nil
 	}
@@ -725,7 +725,7 @@ func (s *HostDeleteStage) Commit() error {
 	s.traffic.reapStage(s.stageDir)
 	s.traffic.reclaim()
 	var errs []error
-	if err := s.traffic.gcBlobs(); err != nil {
+	if err := s.traffic.gcBlobs(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("reclaim traffic blobs: %w", err))
 	}
 	s.done = true
@@ -872,9 +872,9 @@ func (t *Traffic) loadLiveBlobRefs(ctx context.Context) (refs map[string]struct{
 	return refs, nil
 }
 
-func (t *Traffic) gcBlobs() (err error) {
+func (t *Traffic) gcBlobs(ctx context.Context) (err error) {
 	assert.That(t != nil, "traffic store must not be nil")
-	refs, err := t.loadLiveBlobRefs(context.Background())
+	refs, err := t.loadLiveBlobRefs(ctx)
 	if err != nil {
 		return err
 	}

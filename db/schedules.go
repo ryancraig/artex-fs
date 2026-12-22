@@ -248,17 +248,17 @@ func (d *DB) UpdateTaskSchedule(id int64, in TaskScheduleInput) (*TaskSchedule, 
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	row := txQueryRowBG(tx, `UPDATE task_schedules SET name=$2,enabled=$3,timezone_mode=$4,schedule_type=$5,run_date=NULLIF($6,'')::date,end_date=NULLIF($7,'')::date,weekdays=$8,start_time=$9::time,end_time=NULLIF($10,'')::time,start_immediately=$11,status=CASE WHEN $3 THEN CASE WHEN status='completed' THEN 'waiting' ELSE status END ELSE 'paused' END,last_error='',last_window_key='' WHERE id=$1 RETURNING `+scheduleCols,
+	row := queryRowTx(d.reqCtx, tx, `UPDATE task_schedules SET name=$2,enabled=$3,timezone_mode=$4,schedule_type=$5,run_date=NULLIF($6,'')::date,end_date=NULLIF($7,'')::date,weekdays=$8,start_time=$9::time,end_time=NULLIF($10,'')::time,start_immediately=$11,status=CASE WHEN $3 THEN CASE WHEN status='completed' THEN 'waiting' ELSE status END ELSE 'paused' END,last_error='',last_window_key='' WHERE id=$1 RETURNING `+scheduleCols,
 		id, in.Name, in.Enabled, in.TimezoneMode, in.ScheduleType, in.RunDate, in.EndDate, marshalWeekdays(in.Weekdays), in.StartTime, in.EndTime, in.StartImmediately)
 	s, err := scanSchedule(row)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := txExecBG(tx, `DELETE FROM task_schedule_tasks WHERE schedule_id=$1`, id); err != nil {
+	if _, err := execTx(d.reqCtx, tx, `DELETE FROM task_schedule_tasks WHERE schedule_id=$1`, id); err != nil {
 		return nil, err
 	}
 	for _, taskID := range in.TaskIDs {
-		if _, err := txExecBG(tx, `INSERT INTO task_schedule_tasks(schedule_id,task_id) VALUES($1,$2)`, id, taskID); err != nil {
+		if _, err := execTx(d.reqCtx, tx, `INSERT INTO task_schedule_tasks(schedule_id,task_id) VALUES($1,$2)`, id, taskID); err != nil {
 			return nil, err
 		}
 	}

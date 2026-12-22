@@ -17,10 +17,10 @@ func (s *ExplorationStore) DiscardOpenIntent(id int64) error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if _, delErr := txExecBG(tx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, id); delErr != nil {
+	if _, delErr := execTx(s.db.reqCtx, tx, `DELETE FROM activity WHERE exploration_id=$1 AND node_id=$2`, s.expID, id); delErr != nil {
 		return delErr
 	}
-	res, err := txExecBG(tx, `DELETE FROM exploration_nodes
+	res, err := execTx(s.db.reqCtx, tx, `DELETE FROM exploration_nodes
 		WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='open'`, id, s.expID)
 	if err != nil {
 		return err

@@ -356,9 +356,9 @@ func (t *Traffic) CACertPath() string {
 }
 
 // SnapshotIndex writes a consistent copy of the live SQLite index to dest.
-func (t *Traffic) SnapshotIndex(dest string) error {
+func (t *Traffic) SnapshotIndex(ctx context.Context, dest string) error {
 	assert.That(t != nil && dest != "", "traffic store and destination required")
-	_, err := t.db.ExecContext(context.Background(), `VACUUM INTO ?`, dest)
+	_, err := t.db.ExecContext(ctx, `VACUUM INTO ?`, dest)
 	assert.That(dest != "", "destination path stayed non-empty")
 	return err
 }

@@ -247,7 +247,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
-	if f := s.putEarlySettings(&req); f != nil {
+	if f := s.putEarlySettings(context.WithoutCancel(r.Context()), &req); f != nil {
 		writeErr(w, f.status, f.msg)
 		return
 	}
@@ -306,7 +306,7 @@ func (s *Server) setBoolSetting(key string, v *bool) *settingsFailure {
 
 // putEarlySettings applies the probe URL check, the constraint, noa, notice,
 // worker, concurrency, python and LLM record settings, in this order.
-func (s *Server) putEarlySettings(req *settingsReq) *settingsFailure {
+func (s *Server) putEarlySettings(ctx context.Context, req *settingsReq) *settingsFailure {
 	if req.EgressProbeURL != nil {
 		value := strings.TrimSpace(*req.EgressProbeURL)
 		if value != "" {
@@ -334,7 +334,7 @@ func (s *Server) putEarlySettings(req *settingsReq) *settingsFailure {
 	if f := s.putNotifySettings(req); f != nil {
 		return f
 	}
-	if f := s.putWorkerSettings(req); f != nil {
+	if f := s.putWorkerSettings(ctx, req); f != nil {
 		return f
 	}
 	if req.PythonInterp != nil {
@@ -385,8 +385,8 @@ func (s *Server) putNotifySettings(req *settingsReq) *settingsFailure {
 
 // putWorkerSettings saves the worker pools, the worker count and the task
 // concurrency cap.
-func (s *Server) putWorkerSettings(req *settingsReq) *settingsFailure {
-	if f := s.putWorkerPools(req); f != nil {
+func (s *Server) putWorkerSettings(ctx context.Context, req *settingsReq) *settingsFailure {
+	if f := s.putWorkerPools(ctx, req); f != nil {
 		return f
 	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
@@ -403,7 +403,7 @@ func (s *Server) putWorkerSettings(req *settingsReq) *settingsFailure {
 		}
 		// Do one pass at once. When off, start all queued tasks. When the cap
 		// goes up, fill the new slots. Do not wait for the next tick.
-		go s.reconcileConcurrency()
+		go s.reconcileConcurrency(context.WithoutCancel(ctx))
 	}
 	return nil
 }
@@ -414,13 +414,13 @@ func (s *Server) putWorkerSettings(req *settingsReq) *settingsFailure {
 // worker count to its total. An empty list clears the pools. When workers is
 // also in the body, it sets the legacy count for the legacy mode that comes
 // back.
-func (s *Server) putWorkerPools(req *settingsReq) *settingsFailure {
+func (s *Server) putWorkerPools(ctx context.Context, req *settingsReq) *settingsFailure {
 	if req.WorkerPools != nil {
 		legacyWorkers := []int(nil)
 		if req.Workers != nil {
 			legacyWorkers = []int{*req.Workers}
 		}
-		if err := s.m.SetWorkerPools(*req.WorkerPools, legacyWorkers...); err != nil {
+		if err := s.m.setWorkerPoolsContext(ctx, *req.WorkerPools, legacyWorkers...); err != nil {
 			return settingsFail(400, err)
 		}
 		return nil
@@ -505,7 +505,7 @@ func (s *Server) putAgentSettings(req *settingsReq) (bool, *settingsFailure) {
 // settings, and the egress probe settings.
 func (s *Server) putProxySettings(ctx context.Context, req *settingsReq) *settingsFailure {
 	if req.GlobalProxy != nil {
-		if f := s.putGlobalProxy(*req.GlobalProxy); f != nil {
+		if f := s.putGlobalProxy(ctx, *req.GlobalProxy); f != nil {
 			return f
 		}
 	}
@@ -526,7 +526,7 @@ func (s *Server) putProxySettings(ctx context.Context, req *settingsReq) *settin
 }
 
 // putGlobalProxy saves the global proxy. A masked value keeps the saved proxy.
-func (s *Server) putGlobalProxy(raw string) *settingsFailure {
+func (s *Server) putGlobalProxy(ctx context.Context, raw string) *settingsFailure {
 	globalProxyValue := strings.TrimSpace(raw)
 	if strings.Contains(globalProxyValue, "***") || strings.Contains(globalProxyValue, "******") {
 		globalProxyValue = s.m.GlobalProxy()
@@ -540,7 +540,7 @@ func (s *Server) putGlobalProxy(raw string) *settingsFailure {
 		return settingsFail(400, err)
 	}
 	if globalProxyValue == "" && (s.m.proxyPool == nil || len(s.m.proxyPoolEntries()) == 0) {
-		s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
+		s.proxyReconnectSuccessWithGuards(ctx, proxyGuards, nil)
 	}
 	return nil
 }

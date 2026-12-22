@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -188,7 +189,7 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 	}
 	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
 	for _, rule := range parsed {
-		if applyErr := applyTaskAssetScopeRule(tx, scoped, taskID, rule, &mutation); applyErr != nil {
+		if applyErr := applyTaskAssetScopeRule(s.db.reqCtx, tx, scoped, taskID, rule, &mutation); applyErr != nil {
 			return mutation, applyErr
 		}
 	}
@@ -198,12 +199,12 @@ func (s *AssetStore) RegisterTaskAssetScopes(taskID int64, inputs []ScopeInput) 
 	return mutation, nil
 }
 
-func applyTaskAssetScopeRule(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, mutation *TaskAssetScopeMutation) error {
+func applyTaskAssetScopeRule(ctx context.Context, tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, mutation *TaskAssetScopeMutation) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(scoped != nil, "scoped must not be nil")
 	assert.That(mutation != nil, "mutation summary must not be nil")
 	taskScope := TaskScope{TaskID: taskID, Source: "manual", Reason: manualTaskScopeSummary}
-	assetID, err := upsertScopeRuleAsset(tx, scoped, taskID, rule, &taskScope, mutation)
+	assetID, err := upsertScopeRuleAsset(ctx, tx, scoped, taskID, rule, &taskScope, mutation)
 	if err != nil {
 		return err
 	}
@@ -224,7 +225,7 @@ func applyTaskAssetScopeRule(tx *sql.Tx, scoped *AssetStore, taskID int64, rule 
 	return nil
 }
 
-func upsertScopeRuleAsset(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, taskScope *TaskScope, mutation *TaskAssetScopeMutation) (int64, error) {
+func upsertScopeRuleAsset(ctx context.Context, tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, taskScope *TaskScope, mutation *TaskAssetScopeMutation) (int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(scoped != nil, "scoped must not be nil")
 	assert.That(taskScope != nil, "taskScope must not be nil")
@@ -233,11 +234,11 @@ func upsertScopeRuleAsset(tx *sql.Tx, scoped *AssetStore, taskID int64, rule Par
 	case "domain":
 		taskScope.Kind = "root_domain"
 		taskScope.Domain = rule.Domain
-		return upsertScopedRootDomain(tx, scoped, taskID, rule.Domain, mutation)
+		return upsertScopedRootDomain(ctx, tx, scoped, taskID, rule.Domain, mutation)
 	case "ip":
 		taskScope.Kind = "ip"
 		taskScope.Net = rule.Net
-		return upsertScopedIP(tx, scoped, taskID, rule, mutation)
+		return upsertScopedIP(ctx, tx, scoped, taskID, rule, mutation)
 	case "cidr":
 		taskScope.Kind = "cidr"
 		taskScope.Net = rule.Net
@@ -251,13 +252,13 @@ func upsertScopeRuleAsset(tx *sql.Tx, scoped *AssetStore, taskID int64, rule Par
 	}
 }
 
-func upsertScopedRootDomain(tx *sql.Tx, scoped *AssetStore, taskID int64, domain string, mutation *TaskAssetScopeMutation) (int64, error) {
+func upsertScopedRootDomain(ctx context.Context, tx *sql.Tx, scoped *AssetStore, taskID int64, domain string, mutation *TaskAssetScopeMutation) (int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(scoped != nil, "scoped must not be nil")
 	assert.That(mutation != nil, "mutation must not be nil")
 	var assetID int64
 	var alreadyLinked bool
-	err := txQueryRowBG(tx, `SELECT id, $2=ANY(task_ids) FROM assets WHERE type='root_domain' AND domain=$1`, domain, taskID).
+	err := queryRowTx(ctx, tx, `SELECT id, $2=ANY(task_ids) FROM assets WHERE type='root_domain' AND domain=$1`, domain, taskID).
 		Scan(&assetID, &alreadyLinked)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
@@ -275,7 +276,7 @@ func upsertScopedRootDomain(tx *sql.Tx, scoped *AssetStore, taskID int64, domain
 	return assetID, nil
 }
 
-func upsertScopedIP(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, mutation *TaskAssetScopeMutation) (int64, error) {
+func upsertScopedIP(ctx context.Context, tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedScope, mutation *TaskAssetScopeMutation) (int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(scoped != nil, "scoped must not be nil")
 	assert.That(mutation != nil, "mutation must not be nil")
@@ -286,7 +287,7 @@ func upsertScopedIP(tx *sql.Tx, scoped *AssetStore, taskID int64, rule ParsedSco
 	ipValue := ip.String()
 	var assetID int64
 	var alreadyLinked bool
-	err := txQueryRowBG(tx, `SELECT id, $2=ANY(task_ids) FROM assets WHERE type='ip' AND ip=$1`, ipValue, taskID).
+	err := queryRowTx(ctx, tx, `SELECT id, $2=ANY(task_ids) FROM assets WHERE type='ip' AND ip=$1`, ipValue, taskID).
 		Scan(&assetID, &alreadyLinked)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
@@ -328,11 +329,11 @@ func (s *AssetStore) AttachAssetsToTask(taskID int64, assetIDs []int64, sourceSu
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	existing, err := verifyAttachTargets(tx, taskID, assetIDs)
+	existing, err := verifyAttachTargets(s.db.reqCtx, tx, taskID, assetIDs)
 	if err != nil {
 		return mutation, err
 	}
-	if err := linkAssetsInTx(tx, taskID, assetIDs, sourceSummary); err != nil {
+	if err := linkAssetsInTx(s.db.reqCtx, tx, taskID, assetIDs, sourceSummary); err != nil {
 		return mutation, err
 	}
 	mutation.Existing = existing
@@ -340,18 +341,18 @@ func (s *AssetStore) AttachAssetsToTask(taskID int64, assetIDs []int64, sourceSu
 	return mutation, tx.Commit()
 }
 
-func verifyAttachTargets(tx *sql.Tx, taskID int64, assetIDs []int64) (int, error) {
+func verifyAttachTargets(ctx context.Context, tx *sql.Tx, taskID int64, assetIDs []int64) (int, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(len(assetIDs) > 0, "asset IDs must not be empty")
 	var taskExists bool
-	if err := txQueryRowBG(tx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
+	if err := queryRowTx(ctx, tx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
 		return 0, err
 	}
 	if !taskExists {
 		return 0, ErrTaskAssetTaskNotFound
 	}
 	var found, existing int
-	if err := txQueryRowBG(tx, `
+	if err := queryRowTx(ctx, tx, `
 SELECT count(*), count(*) FILTER (WHERE $1=ANY(task_ids))
 FROM assets WHERE id=ANY($2::bigint[])`, taskID, assetIDs).Scan(&found, &existing); err != nil {
 		return 0, err
@@ -362,16 +363,16 @@ FROM assets WHERE id=ANY($2::bigint[])`, taskID, assetIDs).Scan(&found, &existin
 	return existing, nil
 }
 
-func linkAssetsInTx(tx *sql.Tx, taskID int64, assetIDs []int64, sourceSummary string) error {
+func linkAssetsInTx(ctx context.Context, tx *sql.Tx, taskID int64, assetIDs []int64, sourceSummary string) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(sourceSummary != "", "source summary must not be empty")
-	if _, err := txExecBG(tx, `
+	if _, err := execTx(ctx, tx, `
 UPDATE assets
 SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END
 WHERE id=ANY($2::bigint[])`, taskID, assetIDs); err != nil {
 		return err
 	}
-	_, err := txExecBG(tx, `
+	_, err := execTx(ctx, tx, `
 INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
 SELECT $1, id, 'manual', $3 FROM assets WHERE id=ANY($2::bigint[])
 ON CONFLICT (task_id, asset_id) DO UPDATE

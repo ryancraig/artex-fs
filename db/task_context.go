@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -422,13 +423,13 @@ func (d *DB) ReplaceTaskLLMProfiles(taskID int64, profileIDs []int64, activeProf
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 	var lockedID int64
-	if scanErr := txQueryRowBG(tx, `SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&lockedID); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&lockedID); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return fmt.Errorf("task %d not found", taskID)
 		}
 		return scanErr
 	}
-	if _, delErr := txExecBG(tx, `DELETE FROM task_llm_profiles WHERE task_id=$1`, taskID); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM task_llm_profiles WHERE task_id=$1`, taskID); delErr != nil {
 		return delErr
 	}
 	if insErr := insertTaskLLMProfiles(d.reqCtx, tx, taskID, profileIDs); insErr != nil {
@@ -438,7 +439,7 @@ func (d *DB) ReplaceTaskLLMProfiles(taskID int64, profileIDs []int64, activeProf
 	if err != nil {
 		return err
 	}
-	if _, updErr := txExecBG(tx, `UPDATE tasks
+	if _, updErr := execTx(d.reqCtx, tx, `UPDATE tasks
 SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
 WHERE id=$1`, taskID, active); updErr != nil {
 		return updErr
@@ -486,7 +487,7 @@ func (d *DB) markTaskLLMProfileQuotaExhausted(taskID, profileID, revision int64,
 	defer rollbackTx(tx)
 	var active sql.NullInt64
 	var currentRevision int64
-	if scanErr := txQueryRowBG(tx, `SELECT active_llm_profile_id, llm_chain_revision FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&active, &currentRevision); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT active_llm_profile_id, llm_chain_revision FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&active, &currentRevision); scanErr != nil {
 		return out, scanErr
 	}
 	out.PreviousProfileID = profileID
@@ -496,7 +497,7 @@ func (d *DB) markTaskLLMProfileQuotaExhausted(taskID, profileID, revision int64,
 	}
 	var position int
 	var entryStatus string
-	if scanErr := txQueryRowBG(tx, `SELECT position, status FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`, taskID, profileID).Scan(&position, &entryStatus); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT position, status FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`, taskID, profileID).Scan(&position, &entryStatus); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return out, tx.Commit()
 		}
@@ -506,7 +507,7 @@ func (d *DB) markTaskLLMProfileQuotaExhausted(taskID, profileID, revision int64,
 		out.ChainExhausted = true
 		return out, tx.Commit()
 	}
-	if updErr := markChainEntryExhaustedTx(tx, taskID, profileID, entryStatus, reason); updErr != nil {
+	if updErr := markChainEntryExhaustedTx(d.reqCtx, tx, taskID, profileID, entryStatus, reason); updErr != nil {
 		return out, updErr
 	}
 	if active.Int64 != profileID {
@@ -514,35 +515,35 @@ func (d *DB) markTaskLLMProfileQuotaExhausted(taskID, profileID, revision int64,
 		out.NextProfileID = &next
 		return out, tx.Commit()
 	}
-	if advErr := advanceTaskLLMChainCursorTx(tx, taskID, position, &out); advErr != nil {
+	if advErr := advanceTaskLLMChainCursorTx(d.reqCtx, tx, taskID, position, &out); advErr != nil {
 		return out, advErr
 	}
 	return out, tx.Commit()
 }
 
-func markChainEntryExhaustedTx(tx *sql.Tx, taskID, profileID int64, entryStatus, reason string) error {
+func markChainEntryExhaustedTx(ctx context.Context, tx *sql.Tx, taskID, profileID int64, entryStatus, reason string) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	if entryStatus == "quota_exhausted" {
 		return nil
 	}
 	cleanReason := truncateUTF8(strings.TrimSpace(reason), 1000)
-	_, err := txExecBG(tx, `UPDATE task_llm_profiles
+	_, err := execTx(ctx, tx, `UPDATE task_llm_profiles
 SET status='quota_exhausted', last_error=$3, exhausted_at=now()
 WHERE task_id=$1 AND profile_id=$2`, taskID, profileID, cleanReason)
 	return err
 }
 
-func advanceTaskLLMChainCursorTx(tx *sql.Tx, taskID int64, position int, out *TaskLLMTransition) error {
+func advanceTaskLLMChainCursorTx(ctx context.Context, tx *sql.Tx, taskID int64, position int, out *TaskLLMTransition) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(out != nil, "out must not be nil")
 	var next int64
-	err := txQueryRowBG(tx, `SELECT profile_id FROM task_llm_profiles
+	err := queryRowTx(ctx, tx, `SELECT profile_id FROM task_llm_profiles
 WHERE task_id=$1 AND position>$2 AND status='ready'
 ORDER BY position LIMIT 1`, taskID, position).Scan(&next)
 	if err == nil {
 		out.Advanced = true
 		out.NextProfileID = &next
-		_, updErr := txExecBG(tx, `UPDATE tasks
+		_, updErr := execTx(ctx, tx, `UPDATE tasks
 SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
 WHERE id=$1`, taskID, next)
 		return updErr
@@ -550,7 +551,7 @@ WHERE id=$1`, taskID, next)
 	if errors.Is(err, sql.ErrNoRows) {
 		out.Advanced = true
 		out.ChainExhausted = true
-		_, updErr := txExecBG(tx, `UPDATE tasks
+		_, updErr := execTx(ctx, tx, `UPDATE tasks
 SET active_llm_profile_id=NULL, llm_profile_id=NULL, llm_chain_revision=llm_chain_revision+1
 WHERE id=$1`, taskID)
 		return updErr

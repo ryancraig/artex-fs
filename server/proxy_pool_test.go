@@ -134,7 +134,7 @@ func TestProxyPoolUncheckedMemberDoesNotPauseBeforeFailureThreshold(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 	m.globalProxy = "http://a"
 	m.proxyPool = &proxyPoolState{active: "a", entries: []proxyPoolEntry{{
 		ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "unknown"}, RawURL: "http://a",
@@ -215,8 +215,8 @@ func TestProxyPoolFailureSwitchRecoversOnlyEligibleTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(eligible.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(exhausted.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), eligible.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), exhausted.ID, DeleteTaskOptions{})
 	}()
 	for _, task := range []*Task{eligible, exhausted} {
 		if err := m.ApplyProxyPause(task.ID); err != nil {
@@ -234,7 +234,7 @@ func TestProxyPoolFailureSwitchRecoversOnlyEligibleTasks(t *testing.T) {
 	}
 	s.engine.Pause(eligible.ID, agent.AbortPausedByProxy)
 	s.engine.Pause(exhausted.ID, agent.AbortPausedByProxy)
-	if !s.handleProxyPoolFailure(errors.New("proxyconnect tcp: connection refused")) {
+	if !s.handleProxyPoolFailure(context.Background(), errors.New("proxyconnect tcp: connection refused")) {
 		t.Fatal("confirmed failure did not switch to the available member")
 	}
 	if got := m.GlobalProxy(); got != "http://b" {
@@ -264,7 +264,7 @@ func TestProxyPoolReconnectKeepsAttemptsAndDoesNotAutoResumeExhausted(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 	if err := m.ApplyProxyPause(task.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -273,24 +273,24 @@ func TestProxyPoolReconnectKeepsAttemptsAndDoesNotAutoResumeExhausted(t *testing
 	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
 		return egressProbeResult{Error: "proxy down"}
 	}
-	s.proxyReconnectTick()
+	s.proxyReconnectTick(context.Background())
 	first := task.lifecycleSnapshot()
 	if first.ReconnectAttempt != 1 || first.ReconnectExhausted {
 		t.Fatalf("first pool reconnect attempt=%+v", first)
 	}
 	task.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectNextAt = 0 })
-	s.proxyReconnectTick()
+	s.proxyReconnectTick(context.Background())
 	second := task.lifecycleSnapshot()
 	if second.ReconnectAttempt != 2 || !second.ReconnectExhausted || second.PauseReason != "paused_by_proxy" {
 		t.Fatalf("second pool reconnect did not exhaust: %+v", second)
 	}
-	s.proxyReconnectTick()
+	s.proxyReconnectTick(context.Background())
 	third := task.lifecycleSnapshot()
 	if third.ReconnectAttempt != second.ReconnectAttempt || !third.ReconnectExhausted || third.PauseReason != "paused_by_proxy" {
 		t.Fatalf("automatic tick revived exhausted task: %+v", third)
 	}
 	guards := s.snapshotProxyReconnectGuardsWithExhausted(false, true)
-	s.proxyReconnectSuccessWithGuards(guards, nil)
+	s.proxyReconnectSuccessWithGuards(context.Background(), guards, nil)
 	if got := task.lifecycleSnapshot(); got.PauseReason != "" {
 		t.Fatalf("manual guarded resume did not release exhausted task: %+v", got)
 	}
@@ -348,9 +348,9 @@ func TestProxyPoolClearOrDeleteLastMemberRecoversOnlyEligibleProxyPauses(t *test
 			t.Fatal(err)
 		}
 		defer func() {
-			_, _ = m.DeleteTask(eligible.ID, DeleteTaskOptions{})
-			_, _ = m.DeleteTask(exhausted.ID, DeleteTaskOptions{})
-			_, _ = m.DeleteTask(userPaused.ID, DeleteTaskOptions{})
+			_, _ = m.DeleteTask(context.Background(), eligible.ID, DeleteTaskOptions{})
+			_, _ = m.DeleteTask(context.Background(), exhausted.ID, DeleteTaskOptions{})
+			_, _ = m.DeleteTask(context.Background(), userPaused.ID, DeleteTaskOptions{})
 		}()
 		for _, task := range []*Task{eligible, exhausted} {
 			if err := m.ApplyProxyPause(task.ID); err != nil {
@@ -506,7 +506,7 @@ func TestProxyPoolFailureMarksOriginalMemberAfterConcurrentSwitch(t *testing.T) 
 		m.mu.Unlock()
 		return egressProbeResult{Error: "proxy connection refused"}
 	}
-	if !s.handleProxyPoolFailure(fmt.Errorf("proxyconnect tcp: connection refused")) {
+	if !s.handleProxyPoolFailure(context.Background(), fmt.Errorf("proxyconnect tcp: connection refused")) {
 		t.Fatal("failure after concurrent switch was not consumed")
 	}
 	if got := m.proxyPool.entries[0].ConsecutiveFailures; got != 1 {

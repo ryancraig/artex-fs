@@ -473,7 +473,7 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 		// The navbar polls the same probe endpoint only to show the state, and
 		// it omits resume. Only an explicit test on the settings page can
 		// release the guarded paused_by_proxy tasks.
-		s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
+		s.proxyReconnectSuccessWithGuards(ctx, proxyGuards, nil)
 	}
 	writeJSON(w, 200, rep)
 }

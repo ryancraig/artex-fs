@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -98,7 +99,7 @@ func TestUpgradeFromOldInstall(t *testing.T) {
 func verifyUpgradedTraffic(t *testing.T, tr *Traffic) {
 	t.Helper()
 	// 2. All legacy data is visible.
-	n, err := tr.Count()
+	n, err := tr.Count(context.Background())
 	if err != nil || n != 3 {
 		t.Fatalf("Count=(%d,%v), want (3,nil) -- legacy traffic was lost", n, err)
 	}
@@ -113,7 +114,7 @@ func verifyUpgradedTraffic(t *testing.T, tr *Traffic) {
 		}
 	}
 	// 4. Legacy bodies stay readable.
-	if _, resp, getErr := tr.Get("1700000000-0001"); getErr != nil {
+	if _, resp, getErr := tr.Get(context.Background(), "1700000000-0001"); getErr != nil {
 		t.Fatalf("failed to read a legacy body: %v", getErr)
 	} else if resp == "" {
 		t.Fatal("legacy response is empty")
@@ -123,12 +124,12 @@ func verifyUpgradedTraffic(t *testing.T, tr *Traffic) {
 		t.Fatal("the legacy database was misjudged as having incremental reclamation enabled")
 	}
 	// 6. Host remove works and reclaim converges on the legacy database.
-	deleted, err := tr.DeleteHostsExact([]string{"old.example.com"})
+	deleted, err := tr.DeleteHostsExact(context.Background(), []string{"old.example.com"})
 	if err != nil || deleted != 2 {
 		t.Fatalf("DeleteHostsExact=(%d,%v), want (2,nil)", deleted, err)
 	}
 	tr.reaping.Wait()
-	if n, countErr := tr.Count(); countErr != nil || n != 1 {
+	if n, countErr := tr.Count(context.Background()); countErr != nil || n != 1 {
 		t.Fatalf("Count after deletion=(%d,%v), want (1,nil)", n, countErr)
 	}
 	// 7. The row with a legacy path stays intact.

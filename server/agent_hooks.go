@@ -258,7 +258,7 @@ type mainTaskResumer struct {
 
 func (r mainTaskResumer) ResumeTask() {
 	assert.That(r.s != nil && r.t != nil, "resumer server and task must not be nil")
-	r.s.reviveTask(r.t)
+	r.s.reviveTask(serverContext(r.s), r.t)
 }
 
 type orchestratorTaskResumer struct {
@@ -272,7 +272,7 @@ func (r orchestratorTaskResumer) ResumeTask() {
 		log.Printf("[revive] task %s stays paused: %v", r.t.ID, err)
 		return
 	}
-	r.s.reviveTask(r.t)
+	r.s.reviveTask(serverContext(r.s), r.t)
 }
 
 type engineActivityEmitter struct {

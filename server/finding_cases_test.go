@@ -135,7 +135,7 @@ func TestFindingCaseToolMigrationPreservesBindings(t *testing.T) {
 				}
 			}
 			ensureReporterAgent(t, pg)
-			s.seedFindingCaseTools()
+			s.seedFindingCaseTools(context.Background())
 			for _, tool := range s.findingCaseTools() {
 				row, err := pg.GetTool(tool.Name())
 				if err != nil || row == nil {
@@ -164,7 +164,7 @@ func TestFindingCaseToolMigrationPreservesBindings(t *testing.T) {
 				t.Fatal(err)
 			}
 			ensureReporterAgent(t, pg)
-			s.seedFindingCaseTools()
+			s.seedFindingCaseTools(context.Background())
 			for _, tool := range s.findingCaseTools() {
 				row, err := pg.GetTool(tool.Name())
 				if err != nil || row == nil || contains(row.Agents, "reporter") {
@@ -555,7 +555,7 @@ func TestSeedFindingCaseToolsRetiresSuggestToolAndPendingSuggestions(t *testing.
 		t.Fatal(err)
 	}
 	ensureReporterAgent(t, pg)
-	s.seedFindingCaseTools()
+	s.seedFindingCaseTools(context.Background())
 	row, err := pg.GetTool("suggest_finding_merge")
 	if err != nil || row == nil || row.Enabled {
 		t.Fatalf("suggest_finding_merge should be disabled after v4 migration: %+v %v", row, err)

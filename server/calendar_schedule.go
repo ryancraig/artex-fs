@@ -248,21 +248,10 @@ func earlierScheduleEnd(item *db.TaskSchedule, now time.Time, until *time.Time) 
 	return until
 }
 
-// scheduleQueryContext returns the context of the schedule queries. These
-// queries had no cancel before, so the context keeps the values of the server
-// context but not its cancel.
-func (s *Server) scheduleQueryContext() context.Context {
-	assert.That(s != nil, "server must not be nil")
-	if s.ctx == nil {
-		return context.Background()
-	}
-	return context.WithoutCancel(s.ctx)
-}
-
 // proxyResumeInsideSchedule reports whether a task attached to any enabled
 // calendar can run now. Tasks without a calendar stay eligible. The column
 // schedule_manual_until keeps the manual schedule releases.
-func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, error) {
+func (s *Server) proxyResumeInsideSchedule(ctx context.Context, taskID string, now time.Time) (bool, error) {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
@@ -291,18 +280,18 @@ func (s *Server) proxyResumeInsideSchedule(taskID string, now time.Time) (bool, 
 		return true, nil
 	}
 	var manualUntil time.Time
-	if err := s.m.pg.QueryRowContext(s.scheduleQueryContext(), `SELECT COALESCE(schedule_manual_until, 'epoch'::timestamptz) FROM tasks WHERE id=$1`, id).Scan(&manualUntil); err == nil && manualUntil.After(now) {
+	if err := s.m.pg.QueryRowContext(context.WithoutCancel(ctx), `SELECT COALESCE(schedule_manual_until, 'epoch'::timestamptz) FROM tasks WHERE id=$1`, id).Scan(&manualUntil); err == nil && manualUntil.After(now) {
 		open = true
 	}
 	return open, nil
 }
 
-func (sc *Scheduler) fireTaskSchedules() {
+func (sc *Scheduler) fireTaskSchedules(ctx context.Context) {
 	assert.That(sc != nil, "scheduler must not be nil")
-	sc.fireTaskSchedulesAt(time.Now())
+	sc.fireTaskSchedulesAt(ctx, time.Now())
 }
 
-func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
+func (sc *Scheduler) fireTaskSchedulesAt(ctx context.Context, now time.Time) {
 	assert.That(sc != nil && sc.s != nil && sc.pg != nil, "scheduler, server and database must not be nil")
 	sc.s.scheduleMu.Lock()
 	defer sc.s.scheduleMu.Unlock()
@@ -314,7 +303,7 @@ func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
 	// Persisted task-level manual starts survive ticks, FIFO moves and
 	// restarts. Their deadline is the next calendar end, even if no scheduler
 	// tick ran inside that window.
-	if err := sc.addManualScheduleTasks(now, open); err != nil {
+	if err := sc.addManualScheduleTasks(ctx, now, open); err != nil {
 		return
 	}
 	// Evaluate the union first, then control each task at most once per tick.
@@ -327,7 +316,7 @@ func (sc *Scheduler) fireTaskSchedulesAt(now time.Time) {
 				continue
 			}
 			seen[id] = true
-			if msg := sc.controlScheduledTask(item, id, open[id]); msg != "" {
+			if msg := sc.controlScheduledTask(ctx, item, id, open[id]); msg != "" {
 				runErrors = append(runErrors, msg)
 			}
 		}
@@ -356,9 +345,9 @@ func (sc *Scheduler) openScheduleWindows(items []*db.TaskSchedule, now time.Time
 
 // addManualScheduleTasks marks the tasks with a manual start that lasts past
 // now as open.
-func (sc *Scheduler) addManualScheduleTasks(now time.Time, open map[int64]bool) (err error) {
+func (sc *Scheduler) addManualScheduleTasks(ctx context.Context, now time.Time, open map[int64]bool) (err error) {
 	assert.That(sc != nil && sc.pg != nil && open != nil, "scheduler, database and open set must not be nil")
-	rows, err := sc.pg.QueryContext(sc.s.scheduleQueryContext(), `SELECT id FROM tasks WHERE schedule_manual_until > $1 AND deleted_at IS NULL`, now)
+	rows, err := sc.pg.QueryContext(context.WithoutCancel(ctx), `SELECT id FROM tasks WHERE schedule_manual_until > $1 AND deleted_at IS NULL`, now)
 	if err != nil {
 		return err
 	}
@@ -379,7 +368,7 @@ func (sc *Scheduler) addManualScheduleTasks(now time.Time, open map[int64]bool) 
 
 // controlScheduledTask pauses or resumes one task of a plan for its window. It
 // returns an error message for the plan, or an empty string.
-func (sc *Scheduler) controlScheduledTask(item *db.TaskSchedule, id int64, open bool) string {
+func (sc *Scheduler) controlScheduledTask(ctx context.Context, item *db.TaskSchedule, id int64, open bool) string {
 	assert.That(sc != nil && sc.s != nil && item != nil, "scheduler, server and plan must not be nil")
 	t, ok := sc.s.m.Task(strconv.FormatInt(id, 10))
 	if !ok {
@@ -409,10 +398,10 @@ func (sc *Scheduler) controlScheduledTask(item *db.TaskSchedule, id int64, open 
 		return ""
 	}
 	// Explicit user pauses are never automatically lifted.
-	if action == "resume" && !sc.taskPausedBySchedule(id) {
+	if action == "resume" && !sc.taskPausedBySchedule(ctx, id) {
 		return ""
 	}
-	_, err := sc.s.applyTaskControlWithCause(t, action, agent.AbortPausedBySchedule)
+	_, err := sc.s.applyTaskControlWithCause(ctx, t, action, agent.AbortPausedBySchedule)
 	message := "Scheduled window"
 	result := ""
 	if err != nil {
@@ -425,10 +414,10 @@ func (sc *Scheduler) controlScheduledTask(item *db.TaskSchedule, id int64, open 
 
 // taskPausedBySchedule tells if the schedule, and not a user, paused the task.
 // It returns false when the read fails.
-func (sc *Scheduler) taskPausedBySchedule(id int64) bool {
+func (sc *Scheduler) taskPausedBySchedule(ctx context.Context, id int64) bool {
 	assert.That(sc != nil && sc.pg != nil, "scheduler and database must not be nil")
 	var managed bool
-	if err := sc.pg.QueryRowContext(sc.s.scheduleQueryContext(), `SELECT schedule_paused FROM tasks WHERE id=$1`, id).Scan(&managed); err != nil {
+	if err := sc.pg.QueryRowContext(context.WithoutCancel(ctx), `SELECT schedule_paused FROM tasks WHERE id=$1`, id).Scan(&managed); err != nil {
 		return false
 	}
 	return managed

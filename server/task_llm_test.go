@@ -752,7 +752,7 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 		_ = m.pg.DeleteProfile(profileID)
 	})
 

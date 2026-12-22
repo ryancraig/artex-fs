@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,7 +51,7 @@ func TestATaskPausesAtItsBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	t.Cleanup(func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) })
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	s.engine.SetBudgetPauseHandler(s.pauseTaskForBudget)

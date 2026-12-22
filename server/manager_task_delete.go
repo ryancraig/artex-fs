@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,7 +19,7 @@ import (
 // asset rows of the task. The delete moves the files to a stage before the database operation.
 // It moves the traffic to a stage while PostgreSQL keeps out the asset and anchor writers.
 // A database failure puts both back; only the commit removes them for good.
-func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
+func (m *Manager) DeleteTask(ctx context.Context, id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
 	assert.That(m != nil && m.pg != nil, "manager and database must not be nil")
 	result := DeleteTaskResult{Deleted: id}
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -70,7 +71,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	// forget the live task, also when a last purge gives an error. Such errors have
 	// their own type, so the HTTP layer can still stop the task runtime. It must not
 	// revive a task when the database row of the task is gone.
-	finalizeErr := commitTaskDeleteStages(trafficStage, fileStage)
+	finalizeErr := commitTaskDeleteStages(ctx, trafficStage, fileStage)
 	m.forgetTask(id, n)
 	if finalizeErr != nil {
 		return result, &taskDeleteCommittedError{err: finalizeErr}
@@ -81,10 +82,10 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 // commitTaskDeleteStages removes the staged traffic and task files for good.
 // It tries both stages and joins their errors.
-func commitTaskDeleteStages(trafficStage *traffic.HostDeleteStage, fileStage *taskFileDeleteStage) error {
+func commitTaskDeleteStages(ctx context.Context, trafficStage *traffic.HostDeleteStage, fileStage *taskFileDeleteStage) error {
 	var finalizeErrs []error
 	if trafficStage != nil {
-		if err := trafficStage.Commit(); err != nil {
+		if err := trafficStage.Commit(ctx); err != nil {
 			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize traffic deletion: %w", err))
 		}
 	}
@@ -107,7 +108,7 @@ func (p *trafficDeletePreparer) PrepareTaskDelete(plan pgdb.TaskDeletePreparatio
 	if len(plan.TrafficHosts) == 0 {
 		return nil
 	}
-	stage, err := p.traffic.StageDeleteHostsExact(plan.TrafficHosts)
+	stage, err := p.traffic.StageDeleteHostsExact(context.Background(), plan.TrafficHosts)
 	if err != nil {
 		return err
 	}

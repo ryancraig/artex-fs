@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -35,8 +36,8 @@ func TestARefusalPausesTheTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(other.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), other.ID, DeleteTaskOptions{})
 	})
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)

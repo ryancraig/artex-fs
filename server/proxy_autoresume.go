@@ -152,7 +152,7 @@ func (s *Server) handleProxyFailure(taskID string, cause error) {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
-	if s.handleProxyPoolFailure(cause) {
+	if s.handleProxyPoolFailure(serverContext(s), cause) {
 		return
 	}
 	if probe := s.runProxyProbe(s.ctx, s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
@@ -203,7 +203,7 @@ func (s *Server) pauseProxyTask(taskID string, cause error) {
 }
 
 func (s *Server) handleProxyTrafficFailure(cause error) {
-	if s.handleProxyPoolFailure(cause) {
+	if s.handleProxyPoolFailure(serverContext(s), cause) {
 		return
 	}
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
@@ -225,7 +225,7 @@ func (s *Server) handleProxyTrafficFailure(cause error) {
 }
 
 func (s *Server) handleProxyToolFailure(ctx context.Context, cause error) {
-	if s.handleProxyPoolFailure(cause) {
+	if s.handleProxyPoolFailure(ctx, cause) {
 		return
 	}
 	if !isGlobalProxyDialFailure(cause) || strings.TrimSpace(s.m.GlobalProxy()) == "" {
@@ -260,19 +260,19 @@ func (s *Server) runProxyReconnect(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.proxyReconnectTick()
+			s.proxyReconnectTick(ctx)
 		case <-s.proxyReconnect.wake:
-			s.proxyReconnectTick()
+			s.proxyReconnectTick(ctx)
 		}
 	}
 }
 
-func (s *Server) proxyReconnectTick() {
+func (s *Server) proxyReconnectTick(ctx context.Context) {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		// A clear of the runtime route is a good change to a direct route.
 		// Use the ReconnectGeneration gate again, so only valid proxy pauses
 		// that are not exhausted resume.
-		s.proxyReconnectSuccess()
+		s.proxyReconnectSuccess(ctx)
 		return
 	}
 	if s.m.proxyPool != nil && len(s.m.proxyPoolEntries()) > 0 {
@@ -280,7 +280,7 @@ func (s *Server) proxyReconnectTick() {
 		// available member. If it can do neither, keep the original #106 loop
 		// for each task: tries, backoff, and a stop after the last try. This
 		// is mainly for an old pool with one member.
-		outcome := s.proxyPoolTick()
+		outcome := s.proxyPoolTickCtx(ctx)
 		if outcome.confirmed || outcome.switched {
 			return
 		}
@@ -288,7 +288,7 @@ func (s *Server) proxyReconnectTick() {
 	now := time.Now().Unix()
 	maxAttempts, interval := s.proxyReconnectConfig()
 	for _, t := range s.m.List() {
-		if s.proxyReconnectTaskTick(t, now, maxAttempts, interval) {
+		if s.proxyReconnectTaskTick(ctx, t, now, maxAttempts, interval) {
 			return
 		}
 	}
@@ -296,7 +296,7 @@ func (s *Server) proxyReconnectTick() {
 
 // proxyReconnectTaskTick does one reconnect try for a task that waits for the
 // proxy. It returns true when the probe worked, so the tick must stop.
-func (s *Server) proxyReconnectTaskTick(t *Task, now int64, maxAttempts int, interval time.Duration) bool {
+func (s *Server) proxyReconnectTaskTick(ctx context.Context, t *Task, now int64, maxAttempts int, interval time.Duration) bool {
 	st := t.lifecycleSnapshot()
 	if isTerminalStatus(st.Status) {
 		clearProxyReconnectState(t)
@@ -310,9 +310,9 @@ func (s *Server) proxyReconnectTaskTick(t *Task, now int64, maxAttempts int, int
 	if !claimProxyReconnectAttempt(t, st, attempt, maxAttempts) {
 		return false
 	}
-	res := s.runProxyProbe(context.Background(), s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
+	res := s.runProxyProbe(ctx, s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second)
 	if res.OK {
-		s.proxyReconnectSuccessWithGuards(map[string]proxyReconnectGuard{
+		s.proxyReconnectSuccessWithGuards(ctx, map[string]proxyReconnectGuard{
 			t.ID: {generation: round, attempt: attempt, checkAttempt: true},
 		}, nil)
 		return true
@@ -361,18 +361,18 @@ func claimProxyReconnectAttempt(t *Task, st taskLifecycleState, attempt, maxAtte
 	return claimed
 }
 
-func (s *Server) proxyReconnectSuccess() {
-	s.proxyReconnectSuccessWithGuards(s.snapshotProxyReconnectGuards(false), nil)
+func (s *Server) proxyReconnectSuccess(ctx context.Context) {
+	s.proxyReconnectSuccessWithGuards(ctx, s.snapshotProxyReconnectGuards(false), nil)
 }
 
 // proxyReconnectSuccessWithHook is small and private, so tests can put a
 // second pause at a known point: right after the admit step releases concMu.
 // The product code uses proxyReconnectSuccess without a hook.
-func (s *Server) proxyReconnectSuccessWithHook(afterAdmission func()) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
-	s.proxyReconnectSuccessWithGuards(s.snapshotProxyReconnectGuards(false), afterAdmission)
+func (s *Server) proxyReconnectSuccessWithHook(ctx context.Context, afterAdmission func()) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
+	s.proxyReconnectSuccessWithGuards(ctx, s.snapshotProxyReconnectGuards(false), afterAdmission)
 }
 
-func (s *Server) proxyReconnectSuccessWithGuards(guards map[string]proxyReconnectGuard, afterAdmission func()) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
+func (s *Server) proxyReconnectSuccessWithGuards(ctx context.Context, guards map[string]proxyReconnectGuard, afterAdmission func()) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
 	maxAttempts, interval := s.proxyReconnectConfig()
 	s.scheduleMu.Lock()
 	defer s.scheduleMu.Unlock()
@@ -384,21 +384,21 @@ func (s *Server) proxyReconnectSuccessWithGuards(guards map[string]proxyReconnec
 		if !proxyReconnectGuardMatches(t.lifecycleSnapshot(), guard) {
 			continue
 		}
-		if !s.proxyResumeAllowedBySchedule(t) {
+		if !s.proxyResumeAllowedBySchedule(ctx, t) {
 			continue
 		}
-		s.resumeProxyTask(t, guard, afterAdmission, maxAttempts, interval)
+		s.resumeProxyTask(ctx, t, guard, afterAdmission, maxAttempts, interval)
 	}
 }
 
 // proxyResumeAllowedBySchedule tells if the schedule of a task permits a
 // resume now. Outside the schedule, it turns the proxy pause into a schedule
 // pause. The caller holds scheduleMu.
-func (s *Server) proxyResumeAllowedBySchedule(t *Task) bool {
+func (s *Server) proxyResumeAllowedBySchedule(ctx context.Context, t *Task) bool {
 	if s.m.pg == nil {
 		return true
 	}
-	inside, scheduleErr := s.proxyResumeInsideSchedule(t.ID, time.Now())
+	inside, scheduleErr := s.proxyResumeInsideSchedule(ctx, t.ID, time.Now())
 	if scheduleErr != nil {
 		log.Printf("[proxy] schedule gate for task %s: %v", t.ID, scheduleErr)
 		return false
@@ -414,10 +414,10 @@ func (s *Server) proxyResumeAllowedBySchedule(t *Task) bool {
 
 // resumeProxyTask admits a task that waited for the proxy and clears its
 // reconnect state. The caller holds scheduleMu.
-func (s *Server) resumeProxyTask(t *Task, guard proxyReconnectGuard, afterAdmission func(), maxAttempts int, interval time.Duration) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
+func (s *Server) resumeProxyTask(ctx context.Context, t *Task, guard proxyReconnectGuard, afterAdmission func(), maxAttempts int, interval time.Duration) { // semscope: allow(NASA-P10-09) the test hook must run right after the admit step releases concMu
 	var err error
 	if s.engine != nil {
-		_, err = s.admitTaskWhenScheduledWithGenerationChecked(t, "resume", true, false, "paused_by_proxy", true, guard.generation, true)
+		_, err = s.admitTaskWhenScheduledWithGenerationChecked(ctx, t, "resume", true, false, "paused_by_proxy", true, guard.generation, true)
 		if afterAdmission != nil {
 			afterAdmission()
 		}
@@ -465,12 +465,12 @@ func (s *Server) testTaskProxy(w http.ResponseWriter, r *http.Request) {
 	guards := s.snapshotProxyReconnectGuardsWithExhausted(false, true)
 	if proxy == "" {
 		writeJSON(w, 200, map[string]any{"ok": true, "direct": true})
-		s.proxyReconnectSuccessWithGuards(guards, nil)
+		s.proxyReconnectSuccessWithGuards(context.WithoutCancel(r.Context()), guards, nil)
 		return
 	}
 	res := s.runProxyProbe(r.Context(), proxy, "", s.m.egressProbes(), 10*time.Second)
 	if res.OK {
-		s.proxyReconnectSuccessWithGuards(guards, nil)
+		s.proxyReconnectSuccessWithGuards(context.WithoutCancel(r.Context()), guards, nil)
 	}
 	if !res.OK && res.Error == "" {
 		res.Error = "proxy probe failed"

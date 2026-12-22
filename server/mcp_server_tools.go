@@ -117,15 +117,15 @@ func (s *Server) mcpWriteTools() []mcpTool {
 		{
 			Name: "pause_task", Scope: db.APIScopeTaskControl,
 			Description: "Pause the given task (stops its planning and execution); it can be resumed later with resume_task.",
-			Run: func(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
-				return s.mcpControlTask(token, in, "pause")
+			Run: func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+				return s.mcpControlTask(context.WithoutCancel(ctx), token, in, "pause")
 			},
 		},
 		{
 			Name: "resume_task", Scope: db.APIScopeTaskControl,
 			Description: "Resume a paused task, or reopen in place a finished task (done/failed/timeout) that still has unfinished goals or open intents. When concurrency is full the task is queued (status=queued).",
-			Run: func(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
-				return s.mcpControlTask(token, in, "resume")
+			Run: func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+				return s.mcpControlTask(context.WithoutCancel(ctx), token, in, "resume")
 			},
 		},
 		{
@@ -522,7 +522,7 @@ func (s *Server) mcpSpawnTask(ctx context.Context, token *db.APIToken, in json.R
 	} else if msg != "" {
 		return actool.Errorf(msg), nil
 	}
-	t, cerr := s.createTaskFromRequest(req)
+	t, cerr := s.createTaskFromRequest(context.WithoutCancel(ctx), req)
 	if cerr != nil {
 		return actool.Errorf(cerr.Msg), nil
 	}
@@ -640,7 +640,7 @@ func (s *Server) mcpCheckQuota(token *db.APIToken) (string, error) {
 	return "", nil
 }
 
-func (s *Server) mcpControlTask(token *db.APIToken, in json.RawMessage, action string) (actool.Result, error) {
+func (s *Server) mcpControlTask(ctx context.Context, token *db.APIToken, in json.RawMessage, action string) (actool.Result, error) {
 	t, failure := s.mcpTask(token, in)
 	if t == nil {
 		return failure, nil
@@ -650,9 +650,9 @@ func (s *Server) mcpControlTask(token *db.APIToken, in json.RawMessage, action s
 		err error
 	)
 	if action == "resume" {
-		out, err = s.resumeOrReopenTask(t, agent.AbortPausedByOrchestrator)
+		out, err = s.resumeOrReopenTask(ctx, t, agent.AbortPausedByOrchestrator)
 	} else {
-		out, err = s.applyTaskControlWithCause(t, action, agent.AbortPausedByOrchestrator)
+		out, err = s.applyTaskControlWithCause(ctx, t, action, agent.AbortPausedByOrchestrator)
 	}
 	if err != nil {
 		return actool.Errorf(err.Error()), nil

@@ -241,7 +241,7 @@ func TestFindingWorkflowMigrationPreservesUserConfiguration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.seedFindingWorkflowTools()
+	s.seedFindingWorkflowTools(context.Background())
 	for _, key := range []string{"report_finding", "add_hint", "add_task_hint"} {
 		row, _ := pg.GetTool(key)
 		if row.Enabled || row.Description != "USER DESCRIPTION" || len(row.Agents) != 1 || row.Agents[0] != "custom-agent" {
@@ -272,7 +272,7 @@ func TestFindingWorkflowMigrationPreservesUserConfiguration(t *testing.T) {
 	if err := pg.RemoveAgentFromTool("reporter", "traffic_search"); err != nil {
 		t.Fatal(err)
 	}
-	s.seedFindingWorkflowTools()
+	s.seedFindingWorkflowTools(context.Background())
 	search, _ = pg.GetTool("traffic_search")
 	if contains(search.Agents, "reporter") {
 		t.Fatal("one-time migration undid later unbinding")

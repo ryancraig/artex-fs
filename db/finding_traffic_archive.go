@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -23,10 +24,10 @@ func ArchiveEvidenceSnapshots(snapshot *TaskArchiveSnapshot) ([]TrafficEvidenceS
 	return out, err
 }
 
-func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
+func restoreFindingTrafficTx(ctx context.Context, tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(snapshot != nil, "task archive snapshot must not be nil")
-	allowed, err := restoreEvidenceSnapshotsTx(tx, snapshot)
+	allowed, err := restoreEvidenceSnapshotsTx(ctx, tx, snapshot)
 	if err != nil {
 		return err
 	}
@@ -38,7 +39,7 @@ func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 		return ErrTaskArchiveFormatMismatch
 	}
 	for _, row := range rows {
-		if rowErr := validateArchivedTrafficBindingTx(tx, snapshot.TaskID, allowed, row); rowErr != nil {
+		if rowErr := validateArchivedTrafficBindingTx(ctx, tx, snapshot.TaskID, allowed, row); rowErr != nil {
 			return rowErr
 		}
 	}
@@ -51,14 +52,14 @@ func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 		return err
 	}
 	assert.That(len(raw) > 0, "marshaled JSON must not be empty")
-	if _, execErr := txExecBG(tx, `INSERT INTO finding_traffic_bindings SELECT * FROM json_populate_recordset(NULL::finding_traffic_bindings,$1::json)`, string(raw)); execErr != nil {
+	if _, execErr := execTx(ctx, tx, `INSERT INTO finding_traffic_bindings SELECT * FROM json_populate_recordset(NULL::finding_traffic_bindings,$1::json)`, string(raw)); execErr != nil {
 		return execErr
 	}
-	_, err = txExecBG(tx, `UPDATE traffic_evidence_snapshots s SET unreferenced_at=NULL WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`)
+	_, err = execTx(ctx, tx, `UPDATE traffic_evidence_snapshots s SET unreferenced_at=NULL WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`)
 	return err
 }
 
-func restoreEvidenceSnapshotsTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) (map[string]bool, error) {
+func restoreEvidenceSnapshotsTx(ctx context.Context, tx *sql.Tx, snapshot *TaskArchiveSnapshot) (map[string]bool, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(snapshot != nil, "snapshot must not be nil")
 	snapshots, err := ArchiveEvidenceSnapshots(snapshot)
@@ -71,7 +72,7 @@ func restoreEvidenceSnapshotsTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) (map[
 			return nil, errors.New("duplicate archived evidence snapshot")
 		}
 		allowed[v.ID] = true
-		if insErr := InsertEvidenceSnapshotTx(tx, v); insErr != nil {
+		if insErr := insertEvidenceSnapshotTxCtx(ctx, tx, v); insErr != nil {
 			return nil, insErr
 		}
 	}
@@ -79,7 +80,7 @@ func restoreEvidenceSnapshotsTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) (map[
 	return allowed, nil
 }
 
-func validateArchivedTrafficBindingTx(tx *sql.Tx, taskID int64, allowed map[string]bool, row map[string]any) error {
+func validateArchivedTrafficBindingTx(ctx context.Context, tx *sql.Tx, taskID int64, allowed map[string]bool, row map[string]any) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(allowed != nil, "allowed must not be nil")
 	fid, ok := jsonInt64(row["finding_id"])
@@ -92,7 +93,7 @@ func validateArchivedTrafficBindingTx(tx *sql.Tx, taskID int64, allowed map[stri
 		return errors.New("invalid archived evidence binding")
 	}
 	var owned bool
-	if err := txQueryRowBG(tx, `SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1 AND task_id=$2)`, fid, taskID).Scan(&owned); err != nil {
+	if err := queryRowTx(ctx, tx, `SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1 AND task_id=$2)`, fid, taskID).Scan(&owned); err != nil {
 		return err
 	}
 	if !owned {

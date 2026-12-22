@@ -23,7 +23,7 @@ type blockingRestoreHook struct {
 	release chan struct{}
 }
 
-func (h blockingRestoreHook) AfterInstall() error {
+func (h blockingRestoreHook) AfterInstall(_ context.Context) error {
 	close(h.entered)
 	<-h.release
 	return nil
@@ -149,7 +149,7 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 	if other.Traffic.Bindings[0].SnapshotID != r.Traffic.Bindings[2].SnapshotID {
 		t.Fatal("snapshot was not shared")
 	}
-	if _, err = s.Traffic.DeleteHost("fixture.local"); err != nil {
+	if _, err = s.Traffic.DeleteHost(context.Background(), "fixture.local"); err != nil {
 		t.Fatal(err)
 	}
 	for _, binding := range r.Traffic.Bindings {
@@ -312,7 +312,7 @@ func TestEvidenceConcurrentBindAndDelete(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		if _, derr := s.Traffic.DeleteHost("fixture.local"); derr != nil {
+		if _, derr := s.Traffic.DeleteHost(context.Background(), "fixture.local"); derr != nil {
 			_ = derr
 		}
 	}()

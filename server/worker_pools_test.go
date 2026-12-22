@@ -200,7 +200,7 @@ func TestPinnedRuntimeMissingProfileDoesNotFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 	fallback, err := m.pg.SaveProfile(&db.LLMProfile{Name: "pinned-fallback", Format: "openai", Model: "fallback", APIKey: "fallback-key"})
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestPinnedRuntimeQuotaDoesNotAdvanceTaskFailover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{Name: "pinned-quota", Format: "openai", Model: "pinned", APIKey: "key"})
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +275,7 @@ func TestPinnedWorkerLoopDoesNotConsultTaskRouterAndReportsFailureOnce(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 
 	e := NewEngine(m)
 	var routerCalls atomic.Int32
@@ -327,7 +327,7 @@ func TestPinnedWorkerAvailabilityRecoveryUsesSystemSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 	e := NewEngine(m)
 	slot := WorkerSlot{Name: "work#4", ProfileID: 12}
 	e.reportSlotAvailability(task, slot, errors.New("profile unavailable"))
@@ -363,7 +363,7 @@ func TestDetachedIntentPinnedOwnerUsesPinnedResolver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 	intentID, err := task.Store.AddIntent(map[string]any{"text": "continue"}, 0, nil, "test")
 	if err != nil {
 		t.Fatal(err)

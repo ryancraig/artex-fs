@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -40,7 +41,7 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 	if err = lockCompanyScopeMutation(t.Context(), mutation); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = txExecBG(mutation, `DELETE FROM company_scope WHERE company_id=$1 AND kind='domain' AND domain=$2`, oldCompany, domain); err != nil {
+	if _, err = execTx(context.Background(), mutation, `DELETE FROM company_scope WHERE company_id=$1 AND kind='domain' AND domain=$2`, oldCompany, domain); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = insertScopeRuleTx(t.Context(), mutation, newCompany, ParsedScope{

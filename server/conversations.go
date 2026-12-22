@@ -674,7 +674,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// sealed result. The result tool does not overwrite it.
 	result := &conversationTurnResult{status: "failed", reason: "agent could not be started"}
 	if c.AgentKey == "reporter" {
-		manualReview, err := s.isHistoricalFindingReview(c.ID)
+		manualReview, err := s.isHistoricalFindingReview(ctx, c.ID)
 		if err != nil {
 			s.failFindingReviewRun(ctx, c.ID, err.Error())
 			return
@@ -731,7 +731,7 @@ func (s *Server) closeFindingReviewRun(ctx context.Context, convID int64, manual
 		}
 	}
 	if state == "done" && manualReview {
-		if err := s.validateFindingReviewCompletion(convID); err != nil {
+		if err := s.validateFindingReviewCompletion(ctx, convID); err != nil {
 			state, reason = "failed", err.Error()
 		}
 	}

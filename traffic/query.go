@@ -38,7 +38,7 @@ type ExchangeMeta struct {
 }
 
 // Search returns one page of exchange metadata ordered newest first.
-func (t *Traffic) Search(host string, page, size int) (out []ExchangeMeta, err error) {
+func (t *Traffic) Search(ctx context.Context, host string, page, size int) (out []ExchangeMeta, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	if size <= 0 || size > 500 {
 		size = 100
@@ -51,7 +51,7 @@ func (t *Traffic) Search(host string, page, size int) (out []ExchangeMeta, err e
 	}
 	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
 	args = append(args, size, page*size)
-	rows, err := t.db.QueryContext(context.Background(), q, args...)
+	rows, err := t.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func (t *Traffic) addPageTextFilters(wb *whereBuilder, f PageQuery) {
 }
 
 // Page returns one filtered, sorted page of exchange metadata plus total count.
-func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
+func (t *Traffic) Page(ctx context.Context, f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	if size <= 0 || size > 500 {
 		size = 100
@@ -252,7 +252,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		page = 0
 	}
 	where, args := t.buildPageWhere(f)
-	ctx := context.Background()
+	assert.That(ctx != nil, "context must not be nil")
 	var countQ strings.Builder
 	countQ.WriteString("SELECT COUNT(*) FROM exchanges")
 	countQ.WriteString(where)
@@ -290,9 +290,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 }
 
 // Get returns the raw request and response text for one exchange ID.
-func (t *Traffic) Get(id string) (req, resp string, err error) {
+func (t *Traffic) Get(ctx context.Context, id string) (req, resp string, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
-	req, resp, err = t.getCtx(context.Background(), id)
+	req, resp, err = t.getCtx(ctx, id)
 	assert.That(err != nil || req != "" || resp != "" || id != "", "exchange fetch completed")
 	return req, resp, err
 }
@@ -375,9 +375,9 @@ func scanHostCountRows(rows *sql.Rows) ([]HostCount, error) {
 }
 
 // Hosts returns recorded hosts with exchange counts, most recent first.
-func (t *Traffic) Hosts() (out []HostCount, err error) {
+func (t *Traffic) Hosts(ctx context.Context) (out []HostCount, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
-	rows, err := t.db.QueryContext(context.Background(), `SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
+	rows, err := t.db.QueryContext(ctx, `SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +392,7 @@ func (t *Traffic) Hosts() (out []HostCount, err error) {
 }
 
 // HostsForScope returns recorded hosts that fall inside the task host scope.
-func (t *Traffic) HostsForScope(scope []string) (out []HostCount, err error) {
+func (t *Traffic) HostsForScope(ctx context.Context, scope []string) (out []HostCount, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	cond, args := hostScopeClause(scope)
 	if cond == "" {
@@ -402,7 +402,7 @@ func (t *Traffic) HostsForScope(scope []string) (out []HostCount, err error) {
 	qb.WriteString("SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges WHERE ")
 	qb.WriteString(cond)
 	qb.WriteString(" GROUP BY host ORDER BY last DESC")
-	rows, err := t.db.QueryContext(context.Background(), qb.String(), args...)
+	rows, err := t.db.QueryContext(ctx, qb.String(), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -417,10 +417,10 @@ func (t *Traffic) HostsForScope(scope []string) (out []HostCount, err error) {
 }
 
 // Count returns total recorded exchanges.
-func (t *Traffic) Count() (int, error) {
+func (t *Traffic) Count(ctx context.Context) (int, error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")
 	var n int
-	err := t.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM exchanges`).Scan(&n)
+	err := t.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	assert.That(err != nil || n >= 0, "exchange count must be non-negative")
 	return n, err
 }

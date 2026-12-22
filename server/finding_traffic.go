@@ -30,7 +30,7 @@ func (s *Server) evidenceStore() *evidence.Store {
 // descriptions, the properties that are there, agent bindings and disabled
 // flags. The one-time flag also keeps a later user unbind of the evidence
 // reader.
-func (s *Server) seedFindingTrafficTools() {
+func (s *Server) seedFindingTrafficTools(ctx context.Context) {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	const flag = "finding_traffic_tools_v1"
 	v, _, err := s.m.pg.GetSetting(flag)
@@ -41,7 +41,7 @@ func (s *Server) seedFindingTrafficTools() {
 		return
 	}
 	for _, key := range []string{"report_finding", "update_finding_report"} {
-		if !s.upgradeFindingTrafficToolSchema(key) {
+		if !s.upgradeFindingTrafficToolSchema(ctx, key) {
 			return
 		}
 	}
@@ -78,9 +78,9 @@ func (s *Server) findingTrafficToolSchema(key string) any {
 // upgradeFindingTrafficToolSchema adds the evidence property of the tool key
 // to the stored tool schema when that property is not there. It returns false
 // when the seed must stop.
-func (s *Server) upgradeFindingTrafficToolSchema(key string) bool {
+func (s *Server) upgradeFindingTrafficToolSchema(ctx context.Context, key string) bool {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
-	assert.That(s.ctx != nil, "server context must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
 	raw, err := json.Marshal(s.findingTrafficToolSchema(key))
 	if err != nil {
 		log.Printf("[evidence] tool schema: %v", err)
@@ -102,7 +102,7 @@ func (s *Server) upgradeFindingTrafficToolSchema(key string) bool {
 	if len(properties[name]) == 0 {
 		return false
 	}
-	_, err = s.m.pg.ExecContext(context.WithoutCancel(s.ctx), `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+	_, err = s.m.pg.ExecContext(context.WithoutCancel(ctx), `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
 WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, name, string(properties[name]))
 	if err != nil {
 		log.Printf("[evidence] upgrade tool %s: %v", key, err)

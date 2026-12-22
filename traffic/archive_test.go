@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,42 +49,42 @@ VALUES(?,?,?,?,?)`, id, requestHead, []byte("payload"), responseHead, []byte(`{"
 	}
 
 	archiveDir := filepath.Join(t.TempDir(), "traffic")
-	count, err := tr.ExportHosts([]string{host, host}, archiveDir)
+	count, err := tr.ExportHosts(context.Background(), []string{host, host}, archiveDir)
 	if err != nil || count != 1 {
 		t.Fatalf("ExportHosts count=%d err=%v", count, err)
 	}
 	if _, statErr := os.Stat(filepath.Join(archiveDir, "traffic.json")); statErr != nil {
 		t.Fatal(statErr)
 	}
-	stage, err := tr.StageDeleteHostsExact([]string{host})
+	stage, err := tr.StageDeleteHostsExact(context.Background(), []string{host})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stage.Deleted() != 1 {
 		t.Fatalf("staged deleted=%d, want 1", stage.Deleted())
 	}
-	if commitErr := stage.Commit(); commitErr != nil {
+	if commitErr := stage.Commit(context.Background()); commitErr != nil {
 		t.Fatal(commitErr)
 	}
-	if _, _, getErr := tr.Get(id); getErr == nil {
+	if _, _, getErr := tr.Get(context.Background(), id); getErr == nil {
 		t.Fatal("deleted exchange remained readable")
 	}
-	imported, err := tr.ImportArchive(archiveDir)
+	imported, err := tr.ImportArchive(context.Background(), archiveDir)
 	if err != nil || imported != 1 {
 		t.Fatalf("ImportArchive imported=%d err=%v", imported, err)
 	}
-	req, resp, err := tr.Get(id)
+	req, resp, err := tr.Get(context.Background(), id)
 	if err != nil || !strings.Contains(req, "payload") || !strings.Contains(resp, `{"ok":true}`) {
 		t.Fatalf("restored exchange req=%q resp=%q err=%v", req, resp, err)
 	}
 	if _, updateErr := tr.DB().ExecContext(t.Context(), `UPDATE exchange_bodies SET resp_body=? WHERE id=?`, []byte(`{"current":true}`), id); updateErr != nil {
 		t.Fatal(updateErr)
 	}
-	imported, err = tr.ImportArchive(archiveDir)
+	imported, err = tr.ImportArchive(context.Background(), archiveDir)
 	if err != nil || imported != 0 {
 		t.Fatalf("idempotent import imported=%d err=%v", imported, err)
 	}
-	_, resp, err = tr.Get(id)
+	_, resp, err = tr.Get(context.Background(), id)
 	if err != nil || !strings.Contains(resp, `{"current":true}`) || strings.Contains(resp, `{"ok":true}`) {
 		t.Fatalf("archive overwrote current exchange resp=%q err=%v", resp, err)
 	}
@@ -105,7 +106,7 @@ func TestRecoverArchiveHostDeleteStageRollsBackBeforePostgresCommit(t *testing.T
 	if writeErr := os.WriteFile(filepath.Join(legacyDir, "request.http"), []byte("request"), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, 17, 42)
+	stage, err := tr.StageDeleteHostsExactForArchive(context.Background(), []string{host}, 17, 42)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestRecoverArchiveHostDeleteStageRollsBackBeforePostgresCommit(t *testing.T
 		}
 		return false, nil
 	}}
-	if recErr := tr.RecoverHostDeleteStages(checker); recErr != nil {
+	if recErr := tr.RecoverHostDeleteStages(context.Background(), checker); recErr != nil {
 		t.Fatal(recErr)
 	}
 	if _, statErr := os.Stat(filepath.Join(legacyDir, "request.http")); statErr != nil {
@@ -141,7 +142,7 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 	if mkErr := os.MkdirAll(legacyDir, 0o750); mkErr != nil {
 		t.Fatal(mkErr)
 	}
-	stage, err := tr.StageDeleteHostsExactForArchive([]string{host}, 18, 43)
+	stage, err := tr.StageDeleteHostsExactForArchive(context.Background(), []string{host}, 18, 43)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 	checker := testArchiveCommitChecker{fn: func(id, taskID int64) (bool, error) {
 		return id == 18 && taskID == 43, nil
 	}}
-	if recErr := tr.RecoverHostDeleteStages(checker); recErr != nil {
+	if recErr := tr.RecoverHostDeleteStages(context.Background(), checker); recErr != nil {
 		t.Fatal(recErr)
 	}
 	if _, statErr := os.Stat(legacyDir); !os.IsNotExist(statErr) {

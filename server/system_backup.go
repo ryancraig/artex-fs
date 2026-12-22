@@ -188,7 +188,7 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 	if dumpErr := s.m.pg.DumpTables(ctx, emitter); dumpErr != nil {
 		return dumpErr
 	}
-	snapshotTaken, err := s.writeTrafficSnapshot(tw, encoder, flusher)
+	snapshotTaken, err := s.writeTrafficSnapshot(ctx, tw, encoder, flusher)
 	if err != nil {
 		return err
 	}
@@ -203,7 +203,7 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 
 // writeTrafficSnapshot adds a copy of the live traffic index to the package. It
 // returns false when the server has no traffic store.
-func (s *Server) writeTrafficSnapshot(tw *tar.Writer, encoder *zstd.Encoder, flusher http.Flusher) (bool, error) {
+func (s *Server) writeTrafficSnapshot(ctx context.Context, tw *tar.Writer, encoder *zstd.Encoder, flusher http.Flusher) (bool, error) {
 	tr := s.m.Traffic()
 	if tr == nil {
 		return false, nil
@@ -214,7 +214,7 @@ func (s *Server) writeTrafficSnapshot(tw *tar.Writer, encoder *zstd.Encoder, flu
 	}
 	defer removeBackupTemp(spool)
 	snapshot := filepath.Join(spool, "index.sqlite")
-	if err := tr.SnapshotIndex(snapshot); err != nil {
+	if err := tr.SnapshotIndex(ctx, snapshot); err != nil {
 		return false, fmt.Errorf("snapshot traffic index: %w", err)
 	}
 	if err := addBackupFile(tw, snapshot, "files/"+backupTrafficIndex+"/index.sqlite"); err != nil {

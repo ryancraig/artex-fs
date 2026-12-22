@@ -139,7 +139,7 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 		drain, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
 		_ = s.waitTaskQuiescent(drain, task.ID)
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 	}()
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "Read referenced records only"}, 1, "paused", "human", nil)
 	if err != nil {

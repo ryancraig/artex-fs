@@ -144,7 +144,7 @@ type preparedHAREntry struct {
 }
 
 // ImportHAR parses a HAR 1.2 JSON capture and records its HTTP exchanges.
-func (t *Traffic) ImportHAR(raw []byte) (HARImportResult, error) {
+func (t *Traffic) ImportHAR(ctx context.Context, raw []byte) (HARImportResult, error) {
 	assert.That(t != nil, "traffic store must not be nil")
 	var out HARImportResult
 	if len(raw) == 0 {
@@ -163,7 +163,7 @@ func (t *Traffic) ImportHAR(raw []byte) (HARImportResult, error) {
 	assert.That(len(doc.Log.Entries) <= MaxHARImportEntries, "HAR entries must stay within import limit")
 	var totalDecoded int64
 	for idx, entry := range doc.Log.Entries {
-		if err := t.importOneHAREntry(entry, &totalDecoded); err != nil {
+		if err := t.importOneHAREntry(ctx, entry, &totalDecoded); err != nil {
 			if errors.Is(err, errHAREntryDuplicate) {
 				out.Skipped++
 				continue
@@ -181,14 +181,14 @@ func (t *Traffic) ImportHAR(raw []byte) (HARImportResult, error) {
 	return out, nil
 }
 
-func (t *Traffic) importOneHAREntry(entry harEntry, totalDecoded *int64) error {
+func (t *Traffic) importOneHAREntry(ctx context.Context, entry harEntry, totalDecoded *int64) error {
 	assert.That(t != nil && totalDecoded != nil, "traffic store and decoded counter required")
 	prep, err := prepareHAREntry(entry, totalDecoded)
 	if err != nil {
 		return err
 	}
 	assert.That(prep.id != "", "prepared HAR entry must have non-empty ID")
-	return t.storeHAREntry(context.Background(), prep)
+	return t.storeHAREntry(ctx, prep)
 }
 
 func prepareHAREntry(entry harEntry, totalDecoded *int64) (preparedHAREntry, error) {
@@ -362,9 +362,9 @@ VALUES(?,?,?,?,?,?,?)`,
 
 // ExportHAR writes exchanges that match q into a bounded HAR 1.2 document.
 // Set q.RespMin and q.RespMax to -1 to disable response-size bounds.
-func (t *Traffic) ExportHAR(q PageQuery) (HARExportResult, error) {
+func (t *Traffic) ExportHAR(ctx context.Context, q PageQuery) (HARExportResult, error) {
 	assert.That(t != nil, "traffic store must not be nil")
-	metas, total, err := t.collectHARExportMetas(q)
+	metas, total, err := t.collectHARExportMetas(ctx, q)
 	if err != nil {
 		return HARExportResult{}, err
 	}
@@ -381,7 +381,7 @@ func (t *Traffic) ExportHAR(q PageQuery) (HARExportResult, error) {
 		out.Truncated = true
 		out.TruncatedReason = fmt.Sprintf("matched %d exchanges; capped at %d entries", total, MaxHARExportEntries)
 	}
-	t.populateHARExportEntries(metas, &doc, &out)
+	t.populateHARExportEntries(ctx, metas, &doc, &out)
 	doc.Log.Truncated = out.Truncated
 	doc.Log.TruncatedReason = out.TruncatedReason
 	data, err := json.MarshalIndent(doc, "", "  ")
@@ -394,13 +394,13 @@ func (t *Traffic) ExportHAR(q PageQuery) (HARExportResult, error) {
 	return out, nil
 }
 
-func (t *Traffic) collectHARExportMetas(q PageQuery) (metas []ExchangeMeta, total int, err error) {
+func (t *Traffic) collectHARExportMetas(ctx context.Context, q PageQuery) (metas []ExchangeMeta, total int, err error) {
 	assert.That(t != nil, "traffic store must not be nil")
 	q.Sort = "ts"
 	q.Order = "asc"
 	const pageChunk = 500
 	for page := 0; len(metas) < MaxHARExportEntries; page++ {
-		chunk, matched, pageErr := t.Page(q, page, pageChunk)
+		chunk, matched, pageErr := t.Page(ctx, q, page, pageChunk)
 		if pageErr != nil {
 			return nil, 0, pageErr
 		}
@@ -423,11 +423,11 @@ func (t *Traffic) collectHARExportMetas(q PageQuery) (metas []ExchangeMeta, tota
 	return metas, total, nil
 }
 
-func (t *Traffic) populateHARExportEntries(metas []ExchangeMeta, doc *harDocument, out *HARExportResult) {
+func (t *Traffic) populateHARExportEntries(ctx context.Context, metas []ExchangeMeta, doc *harDocument, out *HARExportResult) {
 	assert.That(t != nil && doc != nil && out != nil, "traffic store, document, and result required")
 	var rawBodyTotal int64
 	for _, m := range metas {
-		reqHead, reqBody, respHead, respBody, err := t.loadFullExchange(context.Background(), m.ID)
+		reqHead, reqBody, respHead, respBody, err := t.loadFullExchange(ctx, m.ID)
 		if err != nil {
 			continue
 		}

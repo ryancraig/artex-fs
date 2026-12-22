@@ -73,7 +73,7 @@ func readFileSafe(path string) (data []byte, err error) {
 }
 
 // ExportHosts writes an exact-host snapshot to dir under the traffic write lock.
-func (t *Traffic) ExportHosts(hosts []string, dir string) (count int64, err error) {
+func (t *Traffic) ExportHosts(ctx context.Context, hosts []string, dir string) (count int64, err error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
 	}
@@ -86,7 +86,7 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (count int64, err erro
 	if len(unique) == 0 {
 		return 0, nil
 	}
-	snapshot, blobs, err := t.collectArchiveExchanges(context.Background(), unique)
+	snapshot, blobs, err := t.collectArchiveExchanges(ctx, unique)
 	if err != nil {
 		return 0, err
 	}
@@ -207,7 +207,7 @@ func (t *Traffic) copyArchiveBlobs(dir string, blobs map[string]struct{}, snapsh
 }
 
 // ImportArchive imports only absent exchange IDs so live rows always win.
-func (t *Traffic) ImportArchive(dir string) (imported int64, err error) {
+func (t *Traffic) ImportArchive(ctx context.Context, dir string) (imported int64, err error) {
 	if t == nil {
 		return 0, nil
 	}
@@ -230,7 +230,7 @@ func (t *Traffic) ImportArchive(dir string) (imported int64, err error) {
 	if blobErr := t.restoreArchiveBlobs(dir, snapshot.Blobs); blobErr != nil {
 		return 0, blobErr
 	}
-	imported, err = t.insertArchiveExchanges(context.Background(), snapshot.Exchanges)
+	imported, err = t.insertArchiveExchanges(ctx, snapshot.Exchanges)
 	assert.That(imported >= 0, "imported exchange count must be non-negative")
 	assert.That(snapshot.Version == 1, "imported archive version must be 1")
 	return imported, err

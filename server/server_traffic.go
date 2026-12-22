@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -40,11 +41,11 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	ex, matched, err := tr.Page(trafficPageQuery(q, taskHosts), page, size)
+	ex, matched, err := tr.Page(r.Context(), trafficPageQuery(q, taskHosts), page, size)
 	if err != nil {
 		log.Printf("[traffic] read the traffic page: %v", err)
 	}
-	count, err := tr.Count() // global total, for the stat card
+	count, err := tr.Count(r.Context()) // global total, for the stat card
 	if err != nil {
 		log.Printf("[traffic] count the traffic: %v", err)
 	}
@@ -119,11 +120,11 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch {
 	case len(hosts) > 0:
-		result, err = tr.HostsForScope(hosts)
+		result, err = tr.HostsForScope(r.Context(), hosts)
 	case r.URL.Query().Get("task_id") != "":
 		result = []traffic.HostCount{}
 	default:
-		result, err = tr.Hosts()
+		result, err = tr.Hosts(r.Context())
 	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -150,7 +151,7 @@ func (s *Server) deleteTraffic(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing host")
 		return
 	}
-	n, err := tr.DeleteHost(host)
+	n, err := tr.DeleteHost(context.WithoutCancel(r.Context()), host)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -186,7 +187,7 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing hosts")
 		return
 	}
-	n, err := tr.DeleteHostsExact(hosts)
+	n, err := tr.DeleteHostsExact(context.WithoutCancel(r.Context()), hosts)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -199,14 +200,14 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 // the index is empty. The evidence of a finding is in the evidence store, and
 // this function does not touch it. The answer has the number of deleted
 // exchanges and the bytes that the index gave back.
-func (s *Server) deleteAllTraffic(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) deleteAllTraffic(w http.ResponseWriter, r *http.Request) {
 	assert.That(s != nil && s.m != nil && w != nil, "server and writer must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
 		return
 	}
-	n, reclaimed, err := tr.DeleteAll()
+	n, reclaimed, err := tr.DeleteAll(context.WithoutCancel(r.Context()))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -228,7 +229,7 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing id")
 		return
 	}
-	req, resp, err := tr.Get(id)
+	req, resp, err := tr.Get(r.Context(), id)
 	if err != nil {
 		writeErr(w, 404, err.Error())
 		return

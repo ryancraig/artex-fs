@@ -225,8 +225,8 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string) *Ser
 	s.ensureProxySupervisor()
 	s.proxyPoolWG.Add(1)
 	go func() { defer s.proxyPoolWG.Done(); s.runProxyPoolSupervisor(ctx) }()
-	go s.reconcileConcurrency()
-	s.startTaskArchiveWorker()
+	go s.reconcileConcurrency(ctx)
+	s.startTaskArchiveWorker(ctx)
 	if m.pg != nil {
 		s.seedCredentialProcessor()
 		go s.runCredentialProcessor()
@@ -273,10 +273,10 @@ func (s *Server) connectEngine() {
 func (s *Server) startDatabaseServices(ctx, logCtx context.Context) {
 	m := s.m
 	assert.That(m != nil && m.pg != nil, "server database must not be nil")
-	seedTools(m.pg)            // seed the catalog of the built-in tools table (first insert only)
-	seedPrompts(m.pg)          // seed the default prompts of the built-in agents into agent_prompts (only when empty)
-	s.seedOrchestrationTools() // seed the P2 tools that control other tasks into the tools table (bindable for each agent)
-	if err := s.seedFindingRetester(); err != nil {
+	seedTools(m.pg)               // seed the catalog of the built-in tools table (first insert only)
+	seedPrompts(m.pg)             // seed the default prompts of the built-in agents into agent_prompts (only when empty)
+	s.seedOrchestrationTools(ctx) // seed the P2 tools that control other tasks into the tools table (bindable for each agent)
+	if err := s.seedFindingRetester(ctx); err != nil {
 		log.Printf("[retester] seed: %v", err)
 	}
 	s.localizeSeededDefaults() // one time: change the Chinese prompts, tool text and rule names of an old database to English
@@ -289,7 +289,7 @@ func (s *Server) startDatabaseServices(ctx, logCtx context.Context) {
 	go newNotifier(s).Run(ctx)
 	// Fill the tool cache of each enabled MCP that has no tools yet (for example
 	// the seeded browser MCP at the first run). It runs apart, so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup()
+	go s.discoverEmptyMCPsOnStartup(ctx)
 	s.logs = activeLogSink()
 	s.logs.SetDB(logCtx, m.pg) // restore the last 100 log rows and start the async save
 }

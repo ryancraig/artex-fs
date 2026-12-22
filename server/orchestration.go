@@ -362,7 +362,7 @@ func (s *Server) runSpawnTask(ctx context.Context, in json.RawMessage) (actool.R
 	// breakdown in the background (round 0, LLM steps, each goal) and engine.Run.
 	// seed_first_intent is false by default (plan, then execute). A simple task
 	// can set it to send one work directly, for a test.
-	s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
+	s.launchTask(ctx, t, a.Description+" "+a.Goal, a.SeedFirstIntent)
 	return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 }
 
@@ -476,7 +476,7 @@ func (s *Server) setSpawnParent(t *Task, parentRef string) {
 
 func (s *Server) toolPauseTask() actool.CoreTool {
 	return wrTool("pause_task", "Pause the given task (stops its planner/worker loops).",
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID string `json:"task_id"`
 			}
@@ -487,7 +487,7 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 			if !ok {
 				return actool.Errorf("task not found: " + a.TaskID), nil
 			}
-			if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator); err != nil {
+			if _, err := s.applyTaskControlWithCause(context.WithoutCancel(ctx), t, "pause", agent.AbortPausedByOrchestrator); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text("task paused: " + a.TaskID), nil
@@ -520,7 +520,7 @@ func (s *Server) toolResumeTask() actool.CoreTool {
 			if !ok {
 				return actool.Errorf("task not found: " + rawID), nil
 			}
-			res, err := s.resumeOrReopenTask(t, agent.AbortPausedByOrchestrator)
+			res, err := s.resumeOrReopenTask(ctx, t, agent.AbortPausedByOrchestrator)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -689,7 +689,7 @@ func defaultOrchestrationToolBindings(name string) json.RawMessage {
 	}
 }
 
-func (s *Server) seedOrchestrationTools() {
+func (s *Server) seedOrchestrationTools(ctx context.Context) {
 	// The task tools and the platform tools have a default binding to the
 	// built-in Auto agent, which operates the platform. SeedTool writes a row only
 	// the first time. seedAutoDefaultBindings adds the binding to rows in old DBs.
@@ -718,7 +718,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedWorkerPrompt()
 	s.seedReporterAgent()             // Seed the "Report Writer" agent, its tool bindings and its finding trigger (one time).
 	s.upgradeReporterTriggerMessage() // Old DBs: tell the reporter to send evidence_version back.
-	s.migrateReporterWorkflow()       // Old DBs: fix the bindings of the legacy reproduce tool and prompt.
+	s.migrateReporterWorkflow(ctx)    // Old DBs: fix the bindings of the legacy reproduce tool and prompt.
 	if s.m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot) {
 		// Apply the opt-in again after the start seeds. Then a database that
 		// exists gets the reporter visibility and the fixed Playwright launch
@@ -727,9 +727,9 @@ func (s *Server) seedOrchestrationTools() {
 			log.Printf("[reporter] failed to sync the screenshot MCP launch configuration: %v", err)
 		}
 	}
-	s.seedFindingTrafficTools() // Add the optional evidence parameter and the read-only evidence tools. Keep the user configuration.
-	s.seedFindingWorkflowTools()
-	s.seedFindingCaseTools()
+	s.seedFindingTrafficTools(ctx) // Add the optional evidence parameter and the read-only evidence tools. Keep the user configuration.
+	s.seedFindingWorkflowTools(ctx)
+	s.seedFindingCaseTools(ctx)
 	// The default tool bindings of pentest need no change. A new database gets
 	// list_assets, insert_assets, report_finding, list_findings and
 	// list_companies with pentest from BuiltinToolSeeds.
@@ -771,7 +771,7 @@ func (s *Server) markSettingFlag(flag string) {
 // old prompt and trigger, a new finding fails after the agent collected all
 // the evidence. It keeps a reporter prompt of the user, unless the prompt has
 // the removed tool contract.
-func (s *Server) migrateReporterWorkflow() {
+func (s *Server) migrateReporterWorkflow(ctx context.Context) {
 	const flag = "reporter_workflow_markdown_v2"
 	if s.settingFlagSet(flag) {
 		return
@@ -799,7 +799,7 @@ func (s *Server) migrateReporterWorkflow() {
 	}
 	// The old row stays in the tool catalog for the audit history. The agents
 	// must not see it or call it at run time.
-	if _, execErr := s.m.pg.ExecContext(context.Background(), `UPDATE tools SET enabled=false, updated_at=now() WHERE key='update_finding_reproduction' AND system`); execErr != nil {
+	if _, execErr := s.m.pg.ExecContext(ctx, `UPDATE tools SET enabled=false, updated_at=now() WHERE key='update_finding_reproduction' AND system`); execErr != nil {
 		log.Printf("[reporter] failed to disable the legacy reproduction tool: %v", execErr)
 	}
 	s.migrateReporterTriggers()

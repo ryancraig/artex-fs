@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"testing"
 )
 
@@ -23,16 +24,16 @@ func TestLLMRecordsMigrateAddsRawColumnsToOldTable(t *testing.T) {
 	defer rollbackTx(tx) //nolint:errcheck // the test never commits
 
 	// Roll the table back to how a pre-upgrade install looks.
-	if _, err := txExecBG(tx, `ALTER TABLE llm_records DROP COLUMN IF EXISTS raw_request, DROP COLUMN IF EXISTS raw_response`); err != nil {
+	if _, err := execTx(context.Background(), tx, `ALTER TABLE llm_records DROP COLUMN IF EXISTS raw_request, DROP COLUMN IF EXISTS raw_response`); err != nil {
 		t.Fatalf("simulate old table: %v", err)
 	}
-	if _, err := txExecBG(tx, llmRecordsMigrate); err != nil {
+	if _, err := execTx(context.Background(), tx, llmRecordsMigrate); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 
 	for _, col := range []string{"raw_request", "raw_response"} {
 		var n int
-		if err := txQueryRowBG(tx,
+		if err := queryRowTx(context.Background(), tx,
 			`SELECT count(*) FROM information_schema.columns
 			 WHERE table_name='llm_records' AND column_name=$1`, col).Scan(&n); err != nil {
 			t.Fatalf("inspect %s: %v", col, err)
@@ -43,13 +44,13 @@ func TestLLMRecordsMigrateAddsRawColumnsToOldTable(t *testing.T) {
 	}
 
 	// A second run must stay a no-op because startup runs it every time.
-	if _, err := txExecBG(tx, llmRecordsMigrate); err != nil {
+	if _, err := execTx(context.Background(), tx, llmRecordsMigrate); err != nil {
 		t.Fatalf("migrate is not idempotent: %v", err)
 	}
 
 	// An insert with raw bodies must round-trip through the upgraded table.
 	var got string
-	if err := txQueryRowBG(tx,
+	if err := queryRowTx(context.Background(), tx,
 		`INSERT INTO llm_records(model, raw_request, raw_response) VALUES ('m','{"a":1}','data: x')
 		 RETURNING raw_response`).Scan(&got); err != nil {
 		t.Fatalf("insert into migrated table: %v", err)

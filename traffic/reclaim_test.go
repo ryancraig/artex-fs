@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -44,7 +45,7 @@ func TestDeleteReclaimsIndexSpace(t *testing.T) {
 		t.Fatalf("index is only %d bytes; sample too small to verify reclamation", grown)
 	}
 
-	if n, err := tr.DeleteHostsExact([]string{host}); err != nil || n != 30 {
+	if n, err := tr.DeleteHostsExact(context.Background(), []string{host}); err != nil || n != 30 {
 		t.Fatalf("DeleteHostsExact=(%d,%v), want (30,nil)", n, err)
 	}
 	tr.reaping.Wait() // Reclaim runs in background chunks.
@@ -76,7 +77,7 @@ func TestReclaimMergesFTSTombstones(t *testing.T) {
 			tr.record(newFlow(host, "GET", fmt.Sprintf("/p/%d", i), nil,
 				[]byte(strings.Repeat("secret token 中文正文 padding ", 200))))
 		}
-		if _, err := tr.DeleteHostsExact([]string{host}); err != nil {
+		if _, err := tr.DeleteHostsExact(context.Background(), []string{host}); err != nil {
 			t.Fatal(err)
 		}
 		tr.reaping.Wait()
@@ -128,7 +129,7 @@ func TestReclaimOnLegacyIndexIsHarmless(t *testing.T) {
 
 	const host = "legacy.example.com"
 	bulkRecord(tr, host, 8, 200*1024)
-	if n, delErr := tr.DeleteHostsExact([]string{host}); delErr != nil || n != 8 {
+	if n, delErr := tr.DeleteHostsExact(context.Background(), []string{host}); delErr != nil || n != 8 {
 		t.Fatalf("DeleteHostsExact=(%d,%v), want (8,nil)", n, delErr)
 	}
 	tr.reaping.Wait() // Reclaim must converge within the step budget.
@@ -163,7 +164,7 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 		t.Fatalf("index is only %d bytes; sample too small", grown)
 	}
 
-	deleted, reclaimed, err := tr.DeleteAll()
+	deleted, reclaimed, err := tr.DeleteAll(context.Background())
 	if err != nil {
 		t.Fatalf("DeleteAll: %v", err)
 	}
@@ -196,7 +197,7 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 	}
 	// Traffic capture must continue on the compacted database file.
 	tr.record(newFlow("d.example.com", "GET", "/after", nil, []byte("still recordable after clearing")))
-	if n, countErr := tr.Count(); countErr != nil || n != 1 {
+	if n, countErr := tr.Count(context.Background()); countErr != nil || n != 1 {
 		t.Fatalf("Count after clearing=(%d,%v), want (1,nil)", n, countErr)
 	}
 }
@@ -219,7 +220,7 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 	}
 
 	bulkRecord(tr, "legacy.example.com", 10, 200*1024)
-	if _, _, delErr := tr.DeleteAll(); delErr != nil {
+	if _, _, delErr := tr.DeleteAll(context.Background()); delErr != nil {
 		t.Fatalf("DeleteAll: %v", delErr)
 	}
 	if !tr.incrementalVacuum {
@@ -229,7 +230,7 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 	// The converted database now reclaims space when DeleteHostsExact deletes a host.
 	bulkRecord(tr, "again.example.com", 10, 200*1024)
 	grown := tr.indexBytes()
-	if _, delErr := tr.DeleteHostsExact([]string{"again.example.com"}); delErr != nil {
+	if _, delErr := tr.DeleteHostsExact(context.Background(), []string{"again.example.com"}); delErr != nil {
 		t.Fatal(delErr)
 	}
 	tr.reaping.Wait()

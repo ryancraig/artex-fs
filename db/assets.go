@@ -1223,7 +1223,7 @@ func collectAssetRowHosts(dst map[string]struct{}, domain, ip, rawURL string) {
 func (s *AssetStore) HostsForTaskDeletion(taskID, explorationID int64) ([]string, error) {
 	assert.That(s != nil, "asset store must not be nil")
 	assert.That(s.db != nil, "asset store DB must not be nil")
-	return hostsForTaskDeletion(s.db, taskID, explorationID)
+	return hostsForTaskDeletion(s.db.reqCtx, s.db, taskID, explorationID)
 }
 
 type rowsQuerier interface {
@@ -1259,9 +1259,9 @@ UNION ALL
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,''), false
 FROM assets a JOIN other_assets o ON o.id=a.id`
 
-func hostsForTaskDeletion(q rowsQuerier, taskID, explorationID int64) (out []string, err error) {
+func hostsForTaskDeletion(ctx context.Context, q rowsQuerier, taskID, explorationID int64) (out []string, err error) {
 	assert.That(q != nil, "rows querier must not be nil")
-	rows, err := q.QueryContext(context.Background(), hostsForTaskDeletionSQL, taskID, explorationID)
+	rows, err := q.QueryContext(ctx, hostsForTaskDeletionSQL, taskID, explorationID)
 	if err != nil {
 		return nil, err
 	}

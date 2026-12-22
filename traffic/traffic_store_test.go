@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -91,7 +92,7 @@ func TestRecordKeepsBodiesInIndex(t *testing.T) {
 	}
 
 	id := onlyExchangeID(t, tr)
-	req, resp, err := tr.Get(id)
+	req, resp, err := tr.Get(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +191,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	}
 
 	// Inline: a readable preview plus the pointer, not the whole body.
-	_, resp, err := tr.Get(onlyExchangeID(t, tr))
+	_, resp, err := tr.Get(context.Background(), onlyExchangeID(t, tr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +252,7 @@ func TestBinaryBodyStaysOutOfIndex(t *testing.T) {
 	if len(rows) != 0 {
 		t.Fatalf("a binary body must not enter the full-text index, but it hit %d rows", len(rows))
 	}
-	_, resp, err := tr.Get(onlyExchangeID(t, tr))
+	_, resp, err := tr.Get(context.Background(), onlyExchangeID(t, tr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +282,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200
 		t.Fatal(err)
 	}
 
-	req, resp, err := tr.Get(id)
+	req, resp, err := tr.Get(context.Background(), id)
 	if err != nil {
 		t.Fatalf("legacy records should still be readable: %v", err)
 	}
@@ -310,7 +311,7 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if n, err := tr.DeleteHostsExact([]string{host}); err != nil || n != 1 {
+	if n, err := tr.DeleteHostsExact(context.Background(), []string{host}); err != nil || n != 1 {
 		t.Fatalf("DeleteHostsExact=(%d,%v), want (1,nil)", n, err)
 	}
 	if _, err := os.Stat(filepath.Join(bucket, hash+".bin")); !os.IsNotExist(err) {
@@ -353,7 +354,7 @@ func TestPageSearchesBodies(t *testing.T) {
 	tr.record(newFlow("api.example.com", "POST", "/v1/login", nil, []byte(`{"error":"invalid credentials"}`)))
 	tr.record(newFlow("api.example.com", "GET", "/v1/health", nil, []byte(`{"status":"ok"}`)))
 
-	rows, total, err := tr.Page(PageQuery{Query: "invalid credentials", RespMin: -1, RespMax: -1}, 0, 100)
+	rows, total, err := tr.Page(context.Background(), PageQuery{Query: "invalid credentials", RespMin: -1, RespMax: -1}, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +362,7 @@ func TestPageSearchesBodies(t *testing.T) {
 		t.Fatalf("body keyword hit total=%d rows=%d, want 1/1", total, len(rows))
 	}
 	// Metadata match still works alongside body search.
-	if _, total, err := tr.Page(PageQuery{Query: "health", RespMin: -1, RespMax: -1}, 0, 100); err != nil || total != 1 {
+	if _, total, err := tr.Page(context.Background(), PageQuery{Query: "health", RespMin: -1, RespMax: -1}, 0, 100); err != nil || total != 1 {
 		t.Fatalf("URL keyword total=%d err=%v, want 1", total, err)
 	}
 }
@@ -377,30 +378,30 @@ func TestPageFiltersAndSort(t *testing.T) {
 	tr.record(newFlow("api.example.com", "GET", "/api/users/1", nil, make([]byte, 50), status(500)))
 
 	// Status class band.
-	if rows, _, err := tr.Page(PageQuery{Status: "4xx", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
+	if rows, _, err := tr.Page(context.Background(), PageQuery{Status: "4xx", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
 		t.Fatalf("status=4xx should hit one 404 row, got %d rows err=%v", len(rows), err)
 	}
 	// Exact status.
-	if rows, _, err := tr.Page(PageQuery{Status: "500", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 500 {
+	if rows, _, err := tr.Page(context.Background(), PageQuery{Status: "500", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 500 {
 		t.Fatalf("status=500 should hit 1 row, got %d rows err=%v", len(rows), err)
 	}
 	// Response-size lower bound (>=60 keeps only the 100-byte row).
-	if rows, _, err := tr.Page(PageQuery{RespMin: 60, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].RespLen != 100 {
+	if rows, _, err := tr.Page(context.Background(), PageQuery{RespMin: 60, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].RespLen != 100 {
 		t.Fatalf("resp_min=60 should hit one 100B row, got %d rows err=%v", len(rows), err)
 	}
 	// Path (url_template) filter narrows to the /api/admin exchange.
-	if rows, _, err := tr.Page(PageQuery{Path: "/api/admin", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
+	if rows, _, err := tr.Page(context.Background(), PageQuery{Path: "/api/admin", RespMin: -1, RespMax: -1}, 0, 100); err != nil || len(rows) != 1 || rows[0].Status != 404 {
 		t.Fatalf("path=/api/admin should hit 1 row, got %d rows err=%v", len(rows), err)
 	}
 	// Sort by response length in asc and desc order.
-	asc, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "asc"}, 0, 100)
+	asc, _, err := tr.Page(context.Background(), PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "asc"}, 0, 100)
 	if err != nil || len(asc) != 3 {
 		t.Fatalf("resp_len asc should return 3 rows, got %d rows err=%v", len(asc), err)
 	}
 	if asc[0].RespLen != 10 || asc[1].RespLen != 50 || asc[2].RespLen != 100 {
 		t.Fatalf("resp_len asc order is wrong: %d,%d,%d", asc[0].RespLen, asc[1].RespLen, asc[2].RespLen)
 	}
-	desc, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "desc"}, 0, 100)
+	desc, _, err := tr.Page(context.Background(), PageQuery{RespMin: -1, RespMax: -1, Sort: "resp_len", Order: "desc"}, 0, 100)
 	if err != nil || len(desc) != 3 || desc[0].RespLen != 100 || desc[2].RespLen != 10 {
 		t.Fatalf("resp_len desc order is wrong err=%v", err)
 	}
@@ -411,15 +412,15 @@ func TestPageHostScopeMatchesTaskHostsAndPorts(t *testing.T) {
 	tr.record(newFlow("api.example.com", "GET", "/", nil, []byte("bare")))
 	tr.record(newFlow("api.example.com:8443", "GET", "/", nil, []byte("port")))
 	tr.record(newFlow("other.example.com", "GET", "/", nil, []byte("other")))
-	rows, total, err := tr.Page(PageQuery{Hosts: []string{"api.example.com"}, RespMin: -1, RespMax: -1}, 0, 100)
+	rows, total, err := tr.Page(context.Background(), PageQuery{Hosts: []string{"api.example.com"}, RespMin: -1, RespMax: -1}, 0, 100)
 	if err != nil || total != 2 || len(rows) != 2 {
 		t.Fatalf("task host scope should match bare host and host:port, total=%d rows=%d err=%v", total, len(rows), err)
 	}
-	hosts, err := tr.HostsForScope([]string{"api.example.com"})
+	hosts, err := tr.HostsForScope(context.Background(), []string{"api.example.com"})
 	if err != nil || len(hosts) != 1 {
 		t.Fatalf("scoped host picker should return 1 normalized host, len=%d err=%v", len(hosts), err)
 	}
-	rows, total, err = tr.Page(PageQuery{Hosts: []string{"*.example.com"}, RespMin: -1, RespMax: -1}, 0, 100)
+	rows, total, err = tr.Page(context.Background(), PageQuery{Hosts: []string{"*.example.com"}, RespMin: -1, RespMax: -1}, 0, 100)
 	if err != nil || total != 3 || len(rows) != 3 {
 		t.Fatalf("wildcard root scope should include subdomains, total=%d rows=%d err=%v", total, len(rows), err)
 	}

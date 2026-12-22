@@ -456,7 +456,7 @@ func (d *DB) SetActiveProfile(id int64) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 	var format string
-	if scanErr := txQueryRowBG(tx, `SELECT format FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, id).Scan(&format); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT format FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, id).Scan(&format); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return ErrLLMProfileNotFound
 		}
@@ -465,10 +465,10 @@ func (d *DB) SetActiveProfile(id int64) error {
 	if format == "jev" {
 		return ErrJevProfileJudgeOnly
 	}
-	if _, updErr := txExecBG(tx, `UPDATE llm_profiles SET is_default=false WHERE is_default`); updErr != nil {
+	if _, updErr := execTx(d.reqCtx, tx, `UPDATE llm_profiles SET is_default=false WHERE is_default`); updErr != nil {
 		return updErr
 	}
-	res, err := txExecBG(tx, `UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
+	res, err := execTx(d.reqCtx, tx, `UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
@@ -685,7 +685,7 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 	var agentID int64
-	if scanErr := txQueryRowBG(tx, `SELECT id FROM agents WHERE key=$1 FOR UPDATE`, key).Scan(&agentID); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT id FROM agents WHERE key=$1 FOR UPDATE`, key).Scan(&agentID); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return tx.Commit()
 		}
@@ -696,14 +696,14 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 	}
 	if id != nil {
 		var format string
-		if fmtErr := txQueryRowBG(tx, `SELECT format FROM llm_profiles WHERE id=$1`, *id).Scan(&format); fmtErr != nil {
+		if fmtErr := queryRowTx(d.reqCtx, tx, `SELECT format FROM llm_profiles WHERE id=$1`, *id).Scan(&format); fmtErr != nil {
 			return fmtErr
 		}
 		if format == "jev" {
 			return ErrJevProfileJudgeOnly
 		}
 	}
-	if _, updErr := txExecBG(tx, `UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); updErr != nil {
+	if _, updErr := execTx(d.reqCtx, tx, `UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); updErr != nil {
 		return updErr
 	}
 	return tx.Commit()
@@ -878,15 +878,15 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 	var ver int
-	if scanErr := txQueryRowBG(tx, `SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); scanErr != nil {
 		return 0, scanErr
 	}
 	var pid int64
-	if insErr := txQueryRowBG(tx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
+	if insErr := queryRowTx(d.reqCtx, tx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
 		agentID, ver, template, note, by).Scan(&pid); insErr != nil {
 		return 0, insErr
 	}
-	if _, updErr := txExecBG(tx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); updErr != nil {
+	if _, updErr := execTx(d.reqCtx, tx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); updErr != nil {
 		return 0, updErr
 	}
 	return ver, tx.Commit()
@@ -1059,11 +1059,11 @@ func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if _, delErr := txExecBG(tx, `DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); delErr != nil {
 		return delErr
 	}
 	for _, t := range tools {
-		if _, insErr := txExecBG(tx, `INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
+		if _, insErr := execTx(d.reqCtx, tx, `INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
 ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); insErr != nil {
 			return insErr
 		}
@@ -1104,10 +1104,10 @@ func (d *DB) DeleteMCP(id int64) error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if _, delErr := txExecBG(tx, `DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); delErr != nil {
 		return delErr
 	}
-	if _, delErr := txExecBG(tx, `DELETE FROM mcp_servers WHERE id=$1`, id); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM mcp_servers WHERE id=$1`, id); delErr != nil {
 		return delErr
 	}
 	return tx.Commit()
@@ -1162,11 +1162,11 @@ func (d *DB) SetAgentSkillVisibility(agentID int64, names []string) error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if _, delErr := txExecBG(tx, `DELETE FROM agent_skill_visibility WHERE agent_id=$1`, agentID); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM agent_skill_visibility WHERE agent_id=$1`, agentID); delErr != nil {
 		return delErr
 	}
 	for _, name := range names {
-		if _, insErr := txExecBG(tx, `INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+		if _, insErr := execTx(d.reqCtx, tx, `INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); insErr != nil {
 			return insErr
 		}
@@ -1229,11 +1229,11 @@ func (d *DB) SetAgentVisibilityKind(agentID int64, kind string, resourceIDs []in
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if _, delErr := txExecBG(tx, `DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); delErr != nil {
 		return delErr
 	}
 	for _, rid := range resourceIDs {
-		if _, insErr := txExecBG(tx, `INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+		if _, insErr := execTx(d.reqCtx, tx, `INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, rid); insErr != nil {
 			return insErr
 		}

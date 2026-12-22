@@ -28,8 +28,8 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(current.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(source.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), current.ID, DeleteTaskOptions{})
+		_, _ = m.DeleteTask(context.Background(), source.ID, DeleteTaskOptions{})
 	})
 
 	plannerStep, err := source.Store.AppendActivity(db.Activity{
@@ -81,7 +81,7 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatalf("terminal inherited worker detail missing: %q", got)
 	}
 
-	if _, err := m.DeleteTask(source.ID, DeleteTaskOptions{}); err != nil {
+	if _, err := m.DeleteTask(context.Background(), source.ID, DeleteTaskOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	currentAfter, ok := m.Task(current.ID)

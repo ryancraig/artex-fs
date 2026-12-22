@@ -216,7 +216,7 @@ func TestMCPACPRecordsTheAgentOnATask(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		if _, derr := m.DeleteTask(spawned.TaskID, DeleteTaskOptions{}); derr != nil {
+		if _, derr := m.DeleteTask(context.Background(), spawned.TaskID, DeleteTaskOptions{}); derr != nil {
 			t.Errorf("delete task: %v", derr)
 		}
 	}()

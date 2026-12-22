@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -448,7 +449,7 @@ func (m *Manager) openTraffic(proxyAddr string) error {
 	tr, err := traffic.Open(filepath.Join(m.dir, "traffic"), proxyAddr)
 	if err != nil {
 		log.Printf("[traffic] disabled: %v", err)
-	} else if err := tr.RecoverHostDeleteStages(pgArchiveCommitChecker{pg: m.pg}); err != nil {
+	} else if err := tr.RecoverHostDeleteStages(context.Background(), pgArchiveCommitChecker{pg: m.pg}); err != nil {
 		if closeErr := tr.Close(); closeErr != nil {
 			log.Printf("[traffic] close after a failed recovery: %v", closeErr)
 		}

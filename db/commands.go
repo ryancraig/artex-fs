@@ -190,13 +190,13 @@ func (d *DB) EnsureLLMRecordsTable() error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if err := coordinateWithSchemaMigration(tx); err != nil {
+	if err := coordinateWithSchemaMigration(d.reqCtx, tx); err != nil {
 		return err
 	}
-	if _, err := txExecBG(tx, llmRecordsSchema); err != nil {
+	if _, err := execTx(d.reqCtx, tx, llmRecordsSchema); err != nil {
 		return err
 	}
-	if _, err := txExecBG(tx, llmRecordsMigrate); err != nil {
+	if _, err := execTx(d.reqCtx, tx, llmRecordsMigrate); err != nil {
 		return err
 	}
 	return tx.Commit()

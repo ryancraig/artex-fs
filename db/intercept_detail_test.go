@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -144,15 +145,15 @@ func assertInterceptArchiveRoundTrip(t *testing.T, d *DB, legacy bool) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(tx)
-	if _, err = txExecBG(tx, `DELETE FROM intercept_pending WHERE id=$1`, id); err != nil {
+	if _, err = execTx(context.Background(), tx, `DELETE FROM intercept_pending WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
-	if err = restoreInterceptRows(tx, archived); err != nil {
+	if err = restoreInterceptRows(context.Background(), tx, archived); err != nil {
 		t.Fatalf("legacy=%t: %v", legacy, err)
 	}
 	var status, source string
 	var auditJSON []byte
-	if err = txQueryRowBG(tx, `SELECT status, decision_source, audit FROM intercept_pending WHERE id=$1`, id).Scan(&status, &source, &auditJSON); err != nil {
+	if err = queryRowTx(context.Background(), tx, `SELECT status, decision_source, audit FROM intercept_pending WHERE id=$1`, id).Scan(&status, &source, &auditJSON); err != nil {
 		t.Fatal(err)
 	}
 	if status != "timeout" || source != "model" {

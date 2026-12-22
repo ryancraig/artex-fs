@@ -112,7 +112,7 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	pauseDone := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := s.applyTaskControl(task, "pause")
+		_, err := s.applyTaskControl(context.Background(), task, "pause")
 		pauseDone <- err
 	}()
 	<-started
@@ -130,7 +130,7 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	admitDone := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := s.admitTask(task, "resume")
+		_, err := s.admitTask(context.Background(), task, "resume")
 		admitDone <- err
 	}()
 	<-started
@@ -154,7 +154,7 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 	s := &Server{m: m, engine: NewEngine(m)}
 
 	// An engine-only pause is not authoritative. The committed task is running,

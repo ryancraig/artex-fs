@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["engine_mode"] = "idle"              // spec enum; the task code below can change it
 	out["llm_configured"] = s.engine.Ready() // true when the server has an LLM provider
 	if tr := s.m.Traffic(); tr != nil {
-		c, err := tr.Count()
+		c, err := tr.Count(r.Context())
 		if err != nil {
 			log.Printf("[stats] count traffic: %v", err)
 		}
@@ -241,7 +242,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
-	result, err := s.applyTaskControl(t, req.Action)
+	result, err := s.applyTaskControl(context.WithoutCancel(r.Context()), t, req.Action)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -257,7 +258,7 @@ func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	result, err := s.resumeOrReopenTask(t, agent.AbortPausedByUser)
+	result, err := s.resumeOrReopenTask(context.WithoutCancel(r.Context()), t, agent.AbortPausedByUser)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -355,7 +356,7 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "intent is not in a rerunnable state (only blocked/exhausted/stopped can be rerun)")
 		return
 	}
-	queued, err := s.admitTask(t, "resume")
+	queued, err := s.admitTask(context.WithoutCancel(r.Context()), t, "resume")
 	if err != nil {
 		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
 			err = fmt.Errorf("%w; restore intent %d after admission failure: %w", err, iid, rollbackErr)
@@ -401,7 +402,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	}
 	queued := false
 	if n > 0 {
-		queued, err = s.admitTask(t, "resume")
+		queued, err = s.admitTask(context.WithoutCancel(r.Context()), t, "resume")
 		if err != nil {
 			writeErr(w, 500, restoreBlockedIntents(t, before, err).Error())
 			return
@@ -470,7 +471,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
-	t, cerr := s.createTaskFromRequest(req)
+	t, cerr := s.createTaskFromRequest(context.WithoutCancel(r.Context()), req)
 	if cerr != nil {
 		writeErr(w, cerr.Status, cerr.Msg)
 		return
@@ -482,7 +483,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 // createTaskFromRequest checks a create request, saves the task, and starts
 // it. POST /api/tasks and the MCP spawn_task tool both use it, so both apply
 // the same checks.
-func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateError) {
+func (s *Server) createTaskFromRequest(ctx context.Context, req createTaskReq) (*Task, *taskCreateError) {
 	opts, cerr := s.createTaskOptions(&req)
 	if cerr != nil {
 		return nil, cerr
@@ -497,7 +498,7 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 	// runs in the background and does not block the UI. The goal split shows
 	// in the background.
 	if opts.Schedule == nil || opts.Schedule.StartImmediately {
-		s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+		s.launchTask(ctx, t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
 	} else {
 		s.engine.Pause(t.ID, agent.AbortPausedBySchedule)
 	}
@@ -682,7 +683,7 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// the time when the call returns. A wake lets an idle running task resume
 	// soon.
 	t.Wake()
-	go s.reconcileConcurrency()
+	go s.reconcileConcurrency(context.WithoutCancel(r.Context()))
 	llmState := t.llmStateSnapshot()
 	result := map[string]any{
 		"id": t.ID, "llm_profile_ids": llmState.ProfileIDs,

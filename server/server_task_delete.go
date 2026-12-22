@@ -122,7 +122,8 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	result, err := s.m.DeleteTask(id, opts)
+	// A delete that started must finish, also when the client goes away.
+	result, err := s.m.DeleteTask(context.WithoutCancel(r.Context()), id, opts)
 	if err != nil {
 		var committed *taskDeleteCommittedError
 		if errors.As(err, &committed) {

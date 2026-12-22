@@ -122,9 +122,9 @@ func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action schemaCo
 }
 
 // coordinateWithSchemaMigration synchronizes archive transactions with startup DDL.
-func coordinateWithSchemaMigration(tx *sql.Tx) error {
+func coordinateWithSchemaMigration(ctx context.Context, tx *sql.Tx) error {
 	assert.That(tx != nil, "transaction must not be nil")
-	if _, err := txExecBG(tx, `SELECT pg_advisory_xact_lock($1)`, schemaMigrationLockKey); err != nil {
+	if _, err := execTx(ctx, tx, `SELECT pg_advisory_xact_lock($1)`, schemaMigrationLockKey); err != nil {
 		return fmt.Errorf("coordinate with schema migration: %w", err)
 	}
 	assert.That(tx != nil, "transaction remained non-nil")

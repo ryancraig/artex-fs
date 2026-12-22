@@ -94,13 +94,13 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 // applyTaskControl is the shared path of the single and batch endpoints. Task resume
 // accepts only paused tasks, on purpose. Reruns and finding follow-ups use
 // admitTask directly when they must revive a terminal task.
-func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, error) {
+func (s *Server) applyTaskControl(ctx context.Context, t *Task, action string) (taskControlResult, error) {
 	assert.That(s != nil, "server must not be nil")
 	assert.That(action != "", "control action must not be empty")
-	return s.applyTaskControlWithCause(t, action, agent.AbortPausedByUser)
+	return s.applyTaskControlWithCause(ctx, t, action, agent.AbortPausedByUser)
 }
 
-func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause error) (taskControlResult, error) {
+func (s *Server) applyTaskControlWithCause(ctx context.Context, t *Task, action string, pauseCause error) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
@@ -108,13 +108,13 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	out := taskControlResult{ID: t.ID}
 	switch action {
 	case "pause":
-		paused, err := s.pauseTask(t, pauseCause)
+		paused, err := s.pauseTask(ctx, t, pauseCause)
 		if err != nil {
 			return paused, err
 		}
 		out = paused
 	case "resume":
-		queued, err := s.admitTaskWhenScheduled(t, "resume", true, errors.Is(pauseCause, agent.AbortPausedBySchedule))
+		queued, err := s.admitTaskWhenScheduled(ctx, t, "resume", true, errors.Is(pauseCause, agent.AbortPausedBySchedule))
 		if err != nil {
 			return out, err
 		}
@@ -144,7 +144,7 @@ func pauseReasonFor(pauseCause error) string {
 
 // pauseTask pauses t for pauseCause. It holds concMu and an operation slot of the task
 // while it works.
-func (s *Server) pauseTask(t *Task, pauseCause error) (taskControlResult, error) {
+func (s *Server) pauseTask(ctx context.Context, t *Task, pauseCause error) (taskControlResult, error) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
 	assert.That(s.m != nil && s.engine != nil, "manager and engine must not be nil")
 	out := taskControlResult{ID: t.ID}
@@ -166,14 +166,14 @@ func (s *Server) pauseTask(t *Task, pauseCause error) (taskControlResult, error)
 		if errors.Is(pauseCause, agent.AbortPausedBySchedule) {
 			return out, fmt.Errorf("task is already paused")
 		}
-		return s.repauseTask(t, pauseCause)
+		return s.repauseTask(ctx, t, pauseCause)
 	}
-	return s.pauseActiveTask(t, lifecycle, pauseCause)
+	return s.pauseActiveTask(ctx, t, lifecycle, pauseCause)
 }
 
 // repauseTask sets a new pause cause on a task that is already paused.
 // The caller holds concMu.
-func (s *Server) repauseTask(t *Task, pauseCause error) (taskControlResult, error) {
+func (s *Server) repauseTask(ctx context.Context, t *Task, pauseCause error) (taskControlResult, error) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
 	out := taskControlResult{ID: t.ID}
 	if pauseCause == nil {
@@ -181,7 +181,7 @@ func (s *Server) repauseTask(t *Task, pauseCause error) (taskControlResult, erro
 	}
 	reason := pauseReasonFor(pauseCause)
 	assert.That(reason != "" && reason != "paused_by_schedule", "a repause must have a non-schedule reason")
-	if _, err := s.m.pg.ExecContext(context.Background(), `UPDATE tasks SET schedule_paused=false, pause_reason=$2 WHERE id=$1`, t.ID, reason); err != nil {
+	if _, err := s.m.pg.ExecContext(context.WithoutCancel(ctx), `UPDATE tasks SET schedule_paused=false, pause_reason=$2 WHERE id=$1`, t.ID, reason); err != nil {
 		return out, err
 	}
 	t.updateLifecycle(func(state *taskLifecycleState) {
@@ -203,7 +203,7 @@ func (s *Server) repauseTask(t *Task, pauseCause error) (taskControlResult, erro
 }
 
 // pauseActiveTask pauses a task that is not paused yet. The caller holds concMu.
-func (s *Server) pauseActiveTask(t *Task, lifecycle taskLifecycleState, pauseCause error) (taskControlResult, error) {
+func (s *Server) pauseActiveTask(ctx context.Context, t *Task, lifecycle taskLifecycleState, pauseCause error) (taskControlResult, error) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
 	out := taskControlResult{ID: t.ID}
 	wasQueued := lifecycle.Queued
@@ -228,7 +228,7 @@ func (s *Server) pauseActiveTask(t *Task, lifecycle taskLifecycleState, pauseCau
 	// it does not lose a valid conversation turn.
 	s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
 	out.Paused, out.Status = true, "paused"
-	go s.reconcileConcurrency()
+	go s.reconcileConcurrency(ctx)
 	return out, nil
 }
 
@@ -261,7 +261,7 @@ func (s *Server) agentResumeBlocked(t *Task) error {
 // intents to execute. applyTaskControl("resume") accepts only paused tasks for
 // schedule, proxy, and batch control callers. This function is different: it is the
 // explicit reopen path of the operator or agent (POST /api/tasks/{id}/resume and resume_task).
-func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, error) {
+func (s *Server) resumeOrReopenTask(ctx context.Context, t *Task, cause error) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
@@ -274,7 +274,7 @@ func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, er
 	}
 	lifecycle := t.lifecycleSnapshot()
 	if !isTerminalStatus(lifecycle.Status) {
-		return s.resumeLiveTask(t, lifecycle, cause)
+		return s.resumeLiveTask(ctx, t, lifecycle, cause)
 	}
 
 	if !s.engine.beginTaskOperation(t.ID) {
@@ -289,22 +289,22 @@ func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, er
 	lifecycle = t.lifecycleSnapshot()
 	if !isTerminalStatus(lifecycle.Status) {
 		if lifecycle.Paused || s.engine.IsPaused(t.ID) {
-			return s.applyTaskControlWithCause(t, "resume", cause)
+			return s.applyTaskControlWithCause(ctx, t, "resume", cause)
 		}
 		out.Queued = lifecycle.Queued
 		out.Status = s.deriveTaskStatus(t)
 		return out, nil
 	}
 	assert.That(isTerminalStatus(lifecycle.Status), "only a terminal task can reopen")
-	return s.reopenTerminalTask(t, lifecycle)
+	return s.reopenTerminalTask(ctx, t, lifecycle)
 }
 
 // resumeLiveTask resumes a task that is not in a terminal state.
-func (s *Server) resumeLiveTask(t *Task, lifecycle taskLifecycleState, cause error) (taskControlResult, error) {
+func (s *Server) resumeLiveTask(ctx context.Context, t *Task, lifecycle taskLifecycleState, cause error) (taskControlResult, error) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
 	out := taskControlResult{ID: t.ID}
 	if lifecycle.Paused || s.engine.IsPaused(t.ID) {
-		return s.applyTaskControlWithCause(t, "resume", cause)
+		return s.applyTaskControlWithCause(ctx, t, "resume", cause)
 	}
 	if lifecycle.Queued {
 		return out, fmt.Errorf("the task is already queued to run; no resume is needed")
@@ -314,7 +314,7 @@ func (s *Server) resumeLiveTask(t *Task, lifecycle taskLifecycleState, cause err
 	}
 	mode := s.resumeAdmissionMode(t)
 	assert.That(mode != "", "admission mode must not be empty")
-	queued, err := s.admitTask(t, mode)
+	queued, err := s.admitTask(ctx, t, mode)
 	if err != nil {
 		return out, err
 	}
@@ -325,7 +325,7 @@ func (s *Server) resumeLiveTask(t *Task, lifecycle taskLifecycleState, cause err
 
 // reopenTerminalTask runs a terminal task again when it has open work.
 // The caller holds an operation slot of the task.
-func (s *Server) reopenTerminalTask(t *Task, lifecycle taskLifecycleState) (taskControlResult, error) {
+func (s *Server) reopenTerminalTask(ctx context.Context, t *Task, lifecycle taskLifecycleState) (taskControlResult, error) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
 	out := taskControlResult{ID: t.ID}
 	mode, err := reopenAdmissionMode(t, lifecycle)
@@ -333,7 +333,7 @@ func (s *Server) reopenTerminalTask(t *Task, lifecycle taskLifecycleState) (task
 		return out, err
 	}
 	assert.That(mode == "resume" || mode == "bootstrap", "reopen mode must be resume or bootstrap")
-	queued, err := s.admitTask(t, mode)
+	queued, err := s.admitTask(ctx, t, mode)
 	if err != nil {
 		return out, err
 	}
@@ -524,7 +524,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 			items = append(items, item)
 			continue
 		}
-		result, err := s.applyTaskControl(t, req.Action)
+		result, err := s.applyTaskControl(context.WithoutCancel(r.Context()), t, req.Action)
 		if err != nil {
 			item.Error = err.Error()
 		} else {

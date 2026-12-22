@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -54,7 +55,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	}
 
 	// Partial host match "a.example" removes a.example.com and keeps b.example.com.
-	n, err := tr.DeleteHost("a.example")
+	n, err := tr.DeleteHost(context.Background(), "a.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,12 +78,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		t.Fatalf("rows=%d, want 1", c)
 	}
 	// A pattern with no match returns zero without error.
-	n, err = tr.DeleteHost("nope.example")
+	n, err = tr.DeleteHost(context.Background(), "nope.example")
 	if err != nil || n != 0 {
 		t.Fatalf("DeleteHost(missing)=%d, err=%v; want 0, nil", n, err)
 	}
 	// A broader pattern removes the last host too.
-	if n, err = tr.DeleteHost("example.com"); err != nil || n != 1 {
+	if n, err = tr.DeleteHost(context.Background(), "example.com"); err != nil || n != 1 {
 		t.Fatalf("DeleteHost(example.com)=%d, err=%v; want 1, nil", n, err)
 	}
 	c = 0
@@ -111,7 +112,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			t.Fatal(execErr)
 		}
 	}
-	hosts, err := tr.Hosts()
+	hosts, err := tr.Hosts(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +154,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	seed("1-0003", "shop.example.com")
 
 	// Duplicate entry in the batch must not double-delete or error.
-	n, err := tr.DeleteHostsExact([]string{"api.example.com", "api.example.com", "shop.example.com"})
+	n, err := tr.DeleteHostsExact(context.Background(), []string{"api.example.com", "api.example.com", "shop.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +200,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	}
 	tr.dir = notDir
 
-	n, err := tr.DeleteHostsExact([]string{host})
+	n, err := tr.DeleteHostsExact(context.Background(), []string{host})
 	if err == nil {
 		t.Fatal("DeleteHostsExact returned nil after traffic tree removal failed")
 	}
@@ -235,7 +236,7 @@ WHEN OLD.host='b.example.com' BEGIN SELECT RAISE(ABORT, 'forced delete failure')
 		t.Fatal(execErr)
 	}
 
-	if n, delErr := tr.DeleteHostsExact([]string{"a.example.com", "b.example.com"}); delErr == nil || n != 0 {
+	if n, delErr := tr.DeleteHostsExact(context.Background(), []string{"a.example.com", "b.example.com"}); delErr == nil || n != 0 {
 		t.Fatalf("DeleteHostsExact failure=(%d,%v), want (0,error)", n, delErr)
 	}
 	var count int
@@ -272,7 +273,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200
 		t.Fatal(execErr)
 	}
 
-	stage, err := tr.StageDeleteHostsExact([]string{host})
+	stage, err := tr.StageDeleteHostsExact(context.Background(), []string{host})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +317,7 @@ func TestStageDeleteHostsExactRollbackReportsRestoreFailure(t *testing.T) {
 	if mkErr := os.MkdirAll(hostDir, 0o750); mkErr != nil {
 		t.Fatal(mkErr)
 	}
-	stage, err := tr.StageDeleteHostsExact([]string{host})
+	stage, err := tr.StageDeleteHostsExact(context.Background(), []string{host})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +356,7 @@ func TestDeleteHostGCBlobs(t *testing.T) {
 	seedLegacyBlobHost(t, tr, dir, "1-0004", "d.example.com", hc)
 
 	// Delete a: blobA becomes unreferenced; blobB and blobC stay referenced.
-	if n, delErr := tr.DeleteHost("a.example"); delErr != nil || n != 1 {
+	if n, delErr := tr.DeleteHost(context.Background(), "a.example"); delErr != nil || n != 1 {
 		t.Fatalf("DeleteHost(a.example)=%d, err=%v; want 1, nil", n, delErr)
 	}
 	assertPathAbsent(t, blobA, "orphaned blobA")
@@ -363,13 +364,13 @@ func TestDeleteHostGCBlobs(t *testing.T) {
 	assertPathExists(t, blobC, "shared blobC")
 
 	// Delete c (shares blobC with d): blobC must survive.
-	if n, delErr := tr.DeleteHost("c.example"); delErr != nil || n != 1 {
+	if n, delErr := tr.DeleteHost(context.Background(), "c.example"); delErr != nil || n != 1 {
 		t.Fatalf("DeleteHost(c.example)=%d, err=%v; want 1, nil", n, delErr)
 	}
 	assertPathExists(t, blobC, "shared blobC after first sharer delete")
 
 	// Delete d: last reference disappears and GC removes blobC.
-	if n, delErr := tr.DeleteHost("d.example"); delErr != nil || n != 1 {
+	if n, delErr := tr.DeleteHost(context.Background(), "d.example"); delErr != nil || n != 1 {
 		t.Fatalf("DeleteHost(d.example)=%d, err=%v; want 1, nil", n, delErr)
 	}
 	assertPathAbsent(t, blobC, "blobC after last reference")

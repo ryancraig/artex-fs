@@ -49,7 +49,7 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
-	if err := s.seedFindingRetester(); err != nil {
+	if err := s.seedFindingRetester(ctx); err != nil {
 		t.Fatal(err)
 	}
 	fid, err := pg.AddFinding(0, 0, "retest-server", "retest fixture", "high", "summary", "original proof", "worker", nil)
@@ -327,7 +327,7 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 	if _, err := s.m.pg.SavePrompt(a.ID, "customized retest prompt", "test", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.seedFindingRetester(); err != nil {
+	if err := s.seedFindingRetester(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	var prompt string

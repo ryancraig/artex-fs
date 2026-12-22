@@ -202,15 +202,15 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	expID, err := insertTaskExplorationTx(tx, description, goal)
+	expID, err := insertTaskExplorationTx(d.reqCtx, tx, description, goal)
 	if err != nil {
 		return nil, err
 	}
-	categoryName, err := loadTaskCategoryNameTx(tx, opts.CategoryID)
+	categoryName, err := loadTaskCategoryNameTx(d.reqCtx, tx, opts.CategoryID)
 	if err != nil {
 		return nil, err
 	}
-	t, err := insertTaskRowTx(tx, description, goal, expID, categoryName, opts)
+	t, err := insertTaskRowTx(d.reqCtx, tx, description, goal, expID, categoryName, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -252,10 +252,10 @@ func normalizeTaskCreateOptions(opts *TaskCreateOptions) error {
 	return nil
 }
 
-func insertTaskExplorationTx(tx *sql.Tx, description, goal string) (int64, error) {
+func insertTaskExplorationTx(ctx context.Context, tx *sql.Tx, description, goal string) (int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	var expID int64
-	if err := txQueryRowBG(tx, `INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`, description, goal).Scan(&expID); err != nil {
+	if err := queryRowTx(ctx, tx, `INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`, description, goal).Scan(&expID); err != nil {
 		return 0, err
 	}
 	originPayload, err := json.Marshal(map[string]any{
@@ -266,7 +266,7 @@ func insertTaskExplorationTx(tx *sql.Tx, description, goal string) (int64, error
 	if err != nil {
 		return 0, err
 	}
-	if _, err := txExecBG(tx, `
+	if _, err := execTx(ctx, tx, `
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
 		return 0, err
@@ -275,7 +275,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	return expID, nil
 }
 
-func loadTaskCategoryNameTx(tx *sql.Tx, categoryID *int64) (string, error) {
+func loadTaskCategoryNameTx(ctx context.Context, tx *sql.Tx, categoryID *int64) (string, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	if categoryID == nil {
 		return "", nil
@@ -284,7 +284,7 @@ func loadTaskCategoryNameTx(tx *sql.Tx, categoryID *int64) (string, error) {
 		return "", fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
 	}
 	var categoryName string
-	if err := txQueryRowBG(tx, `SELECT name FROM task_categories WHERE id=$1`, *categoryID).Scan(&categoryName); err != nil {
+	if err := queryRowTx(ctx, tx, `SELECT name FROM task_categories WHERE id=$1`, *categoryID).Scan(&categoryName); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrTaskCategoryNotFound
 		}
@@ -293,7 +293,7 @@ func loadTaskCategoryNameTx(tx *sql.Tx, categoryID *int64) (string, error) {
 	return categoryName, nil
 }
 
-func insertTaskRowTx(tx *sql.Tx, description, goal string, expID int64, categoryName string, opts TaskCreateOptions) (*Task, error) {
+func insertTaskRowTx(ctx context.Context, tx *sql.Tx, description, goal string, expID int64, categoryName string, opts TaskCreateOptions) (*Task, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(expID > 0, "precondition failed: expID > 0")
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
@@ -314,7 +314,7 @@ func insertTaskRowTx(tx *sql.Tx, description, goal string, expID int64, category
 		CoverageEnabled: coverageEnabled, ShareGlobalAssets: opts.ShareGlobalAssets, WorkerCount: opts.WorkerCount, Remark: opts.Remark,
 		ScopePolicy: opts.ScopePolicy, Delegator: opts.Delegator, Agent: opts.Agent,
 	}
-	if err := txQueryRowBG(tx, `
+	if err := queryRowTx(ctx, tx, `
 INSERT INTO tasks(name, remark, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, worker_count, share_global_assets, no_result_seconds, no_result_min_findings, no_result_min_severity, scope_policy, delegator, agent)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 RETURNING id, status, paused, created_at`,
@@ -826,19 +826,19 @@ func (d *DB) DeleteTaskCascadePrepared(
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 	var expID int64
-	if scanErr := txQueryRowBG(tx, `SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE`, id).Scan(&expID); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE`, id).Scan(&expID); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return result, nil
 		}
 		return result, scanErr
 	}
 	if deleteAssets || preparer != nil {
-		if _, lockErr := txExecBG(tx, `LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); lockErr != nil {
+		if _, lockErr := execTx(d.reqCtx, tx, `LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); lockErr != nil {
 			return result, lockErr
 		}
 	}
 	if preparer != nil {
-		hosts, hostErr := hostsForTaskDeletion(tx, id, expID)
+		hosts, hostErr := hostsForTaskDeletion(d.reqCtx, tx, id, expID)
 		if hostErr != nil {
 			return result, hostErr
 		}
@@ -849,23 +849,23 @@ func (d *DB) DeleteTaskCascadePrepared(
 			return result, prepErr
 		}
 	}
-	if cleanErr := deleteTaskRelatedRowsTx(tx, id, expID, deleteAssets, deleteFindings, deleteLLMRecords, &result); cleanErr != nil {
+	if cleanErr := deleteTaskRelatedRowsTx(d.reqCtx, tx, id, expID, deleteAssets, deleteFindings, deleteLLMRecords, &result); cleanErr != nil {
 		return result, cleanErr
 	}
-	if _, delErr := txExecBG(tx, `DELETE FROM tasks WHERE id=$1`, id); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM tasks WHERE id=$1`, id); delErr != nil {
 		return result, delErr
 	}
-	if _, delErr := txExecBG(tx, `DELETE FROM explorations WHERE id=$1`, expID); delErr != nil {
+	if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM explorations WHERE id=$1`, expID); delErr != nil {
 		return result, delErr
 	}
 	return result, tx.Commit()
 }
 
-func deleteTaskRelatedRowsTx(tx *sql.Tx, id, expID int64, deleteAssets, deleteFindings, deleteLLMRecords bool, result *TaskDeleteResult) error {
+func deleteTaskRelatedRowsTx(ctx context.Context, tx *sql.Tx, id, expID int64, deleteAssets, deleteFindings, deleteLLMRecords bool, result *TaskDeleteResult) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	assert.That(result != nil, "result must not be nil")
 	if deleteAssets {
-		deleted, detached, err := deleteExclusiveTaskAssetsTx(tx, id, expID)
+		deleted, detached, err := deleteExclusiveTaskAssetsTx(ctx, tx, id, expID)
 		if err != nil {
 			return err
 		}
@@ -873,7 +873,7 @@ func deleteTaskRelatedRowsTx(tx *sql.Tx, id, expID int64, deleteAssets, deleteFi
 		result.AssetsDetached = detached
 	}
 	if deleteFindings {
-		res, err := txExecBG(tx, `DELETE FROM findings WHERE task_id = $1`, id)
+		res, err := execTx(ctx, tx, `DELETE FROM findings WHERE task_id = $1`, id)
 		if err != nil {
 			return err
 		}
@@ -885,7 +885,7 @@ func deleteTaskRelatedRowsTx(tx *sql.Tx, id, expID int64, deleteAssets, deleteFi
 		result.FindingsDeleted = n
 	}
 	if deleteLLMRecords {
-		res, err := txExecBG(tx, `DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
+		res, err := execTx(ctx, tx, `DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
 		if err != nil {
 			return err
 		}
@@ -899,9 +899,9 @@ func deleteTaskRelatedRowsTx(tx *sql.Tx, id, expID int64, deleteAssets, deleteFi
 	return nil
 }
 
-func deleteExclusiveTaskAssetsTx(tx *sql.Tx, id, expID int64) (deleted, detached int64, err error) {
+func deleteExclusiveTaskAssetsTx(ctx context.Context, tx *sql.Tx, id, expID int64) (deleted, detached int64, err error) {
 	assert.That(tx != nil, "transaction must not be nil")
-	res, err := txExecBG(tx, `
+	res, err := execTx(ctx, tx, `
 WITH candidate_assets AS (
   SELECT id FROM assets WHERE $1 = ANY(task_ids)
   UNION
@@ -933,7 +933,7 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 	if err != nil {
 		return 0, 0, err
 	}
-	res, err = txExecBG(tx, `UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, id)
+	res, err = execTx(ctx, tx, `UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, id)
 	if err != nil {
 		return 0, 0, err
 	}

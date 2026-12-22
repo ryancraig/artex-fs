@@ -552,7 +552,7 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	var tokenIDs []int64
 	defer func() {
 		for _, id := range created {
-			_, _ = m.DeleteTask(id, DeleteTaskOptions{})
+			_, _ = m.DeleteTask(context.Background(), id, DeleteTaskOptions{})
 		}
 		for _, id := range tokenIDs {
 			_ = m.pg.DeleteAPIToken(id)

@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -65,7 +66,7 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 	  }
 	}`
 
-	res, err := tr.ImportHAR([]byte(har))
+	res, err := tr.ImportHAR(context.Background(), []byte(har))
 	if err != nil {
 		t.Fatalf("ImportHAR: %v", err)
 	}
@@ -74,7 +75,7 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 	}
 
 	// Repeat import of the same HAR skips duplicate entries.
-	res2, err := tr.ImportHAR([]byte(har))
+	res2, err := tr.ImportHAR(context.Background(), []byte(har))
 	if err != nil {
 		t.Fatalf("re-import: %v", err)
 	}
@@ -83,7 +84,7 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 	}
 
 	// Verify the importer strips URL userinfo and indexes the body.
-	rows, total, err := tr.Page(PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1}, 0, 10)
+	rows, total, err := tr.Page(context.Background(), PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1}, 0, 10)
 	if err != nil || total != 2 || len(rows) != 2 {
 		t.Fatalf("Page got rows=%d total=%d err=%v", len(rows), total, err)
 	}
@@ -94,7 +95,7 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 	}
 
 	// Export HAR and verify valid JSON and base64 binary data.
-	exp, err := tr.ExportHAR(PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1})
+	exp, err := tr.ExportHAR(context.Background(), PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1})
 	if err != nil {
 		t.Fatalf("ExportHAR: %v", err)
 	}

@@ -254,14 +254,14 @@ func (d *DB) SetTasksCategory(taskIDs []int64, categoryID *int64) ([]int64, *Tas
 	defer rollbackTx(tx)
 	if categoryID != nil {
 		var exists bool
-		if scanErr := txQueryRowBG(tx, `SELECT EXISTS(SELECT 1 FROM task_categories WHERE id=$1)`, *categoryID).Scan(&exists); scanErr != nil {
+		if scanErr := queryRowTx(d.reqCtx, tx, `SELECT EXISTS(SELECT 1 FROM task_categories WHERE id=$1)`, *categoryID).Scan(&exists); scanErr != nil {
 			return nil, nil, scanErr
 		}
 		if !exists {
 			return nil, nil, ErrTaskCategoryNotFound
 		}
 	}
-	rows, err := txQueryBG(tx, `
+	rows, err := queryTx(d.reqCtx, tx, `
 UPDATE tasks SET category_id=$2
 WHERE id=ANY($1::bigint[]) AND deleted_at IS NULL
 RETURNING id`, taskIDs, categoryID)
@@ -274,7 +274,7 @@ RETURNING id`, taskIDs, categoryID)
 	}
 	var category *TaskCategory
 	if categoryID != nil {
-		fetched, fetchErr := scanTaskCategory(txQueryRowBG(tx, `
+		fetched, fetchErr := scanTaskCategory(queryRowTx(d.reqCtx, tx, `
 SELECT `+taskCategoryCols+`
 FROM task_categories category
 LEFT JOIN tasks task ON task.category_id=category.id

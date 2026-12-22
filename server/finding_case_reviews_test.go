@@ -116,7 +116,7 @@ func TestFindingCaseReviewCompletionRequiresReadsNotFreshReport(t *testing.T) {
 	if err := s.saveFindingReviewConclusion(ctx, conv, a); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.validateFindingReviewCompletion(conv); err != nil {
+	if err := s.validateFindingReviewCompletion(ctx, conv); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.checkCaseReviewScope(ctx, "update_finding_case_report", findingCaseRequest{CaseID: json.RawMessage(fmt.Sprint(cid))}); err == nil {
@@ -125,7 +125,7 @@ func TestFindingCaseReviewCompletionRequiresReadsNotFreshReport(t *testing.T) {
 	if _, err := s.m.pg.Exec(`UPDATE findings SET evidence='new proof' WHERE id=$1`, ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.validateFindingReviewCompletion(conv); err != nil {
+	if err := s.validateFindingReviewCompletion(ctx, conv); err != nil {
 		t.Fatalf("stale unified report should not block merged conclusion: %v", err)
 	}
 }

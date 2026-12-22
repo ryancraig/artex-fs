@@ -505,7 +505,7 @@ func (m *credentialTrafficMatch) searchSecret(ctx context.Context, secret string
 			return
 		}
 		m.queries++
-		rows, _, err := m.tr.Page(traffic.PageQuery{Host: host, Body: secret, RespMin: -1, RespMax: -1}, 0, 4)
+		rows, _, err := m.tr.Page(ctx, traffic.PageQuery{Host: host, Body: secret, RespMin: -1, RespMax: -1}, 0, 4)
 		if err != nil {
 			continue
 		}
@@ -594,7 +594,7 @@ func (s *Server) credentialTrafficDetail(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 200, map[string]any{"reference": ref, "unavailable": true})
 		return
 	}
-	req, resp, err := s.m.traffic.Get(ref.ID)
+	req, resp, err := s.m.traffic.Get(r.Context(), ref.ID)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"reference": ref, "unavailable": true})
 		return

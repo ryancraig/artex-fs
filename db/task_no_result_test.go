@@ -86,12 +86,12 @@ func assertLegacyArchiveTaskDefaults(t *testing.T, d *DB, taskID int64) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(tx)
-	if err = restoreTaskStub(tx, row, taskID, 0); err != nil {
+	if err = restoreTaskStub(context.Background(), tx, row, taskID, 0); err != nil {
 		t.Fatalf("restore old archive without checkpoint fields: %v", err)
 	}
 	var seconds, minimum int
 	var severity, reason string
-	if err = txQueryRowBG(tx, `SELECT no_result_seconds,no_result_min_findings,no_result_min_severity,stop_reason FROM tasks WHERE id=$1`, taskID).Scan(&seconds, &minimum, &severity, &reason); err != nil || seconds != 0 || minimum != 1 || severity != "" || reason != "" {
+	if err = queryRowTx(context.Background(), tx, `SELECT no_result_seconds,no_result_min_findings,no_result_min_severity,stop_reason FROM tasks WHERE id=$1`, taskID).Scan(&seconds, &minimum, &severity, &reason); err != nil || seconds != 0 || minimum != 1 || severity != "" || reason != "" {
 		t.Fatalf("legacy defaults: %d %d %q %q, %v", seconds, minimum, severity, reason, err)
 	}
 }
@@ -290,7 +290,7 @@ func TestNoResultCheckpointBlocksLaterFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pid int
-	if err = txQueryRowBG(tx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+	if err = queryRowTx(ctx, tx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
 	writerErr := make(chan error, 1)

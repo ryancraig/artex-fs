@@ -597,11 +597,6 @@ func (s *Server) waitProxyPoolTick(ctx context.Context, d time.Duration) bool {
 	return true
 }
 
-// proxyPoolTick runs one pool tick with the server context.
-func (s *Server) proxyPoolTick() proxyPoolTickOutcome {
-	return s.proxyPoolTickCtx(serverContext(s))
-}
-
 // proxyPoolTickCtx runs one pool tick. The probes stop when ctx stops.
 func (s *Server) proxyPoolTickCtx(ctx context.Context) proxyPoolTickOutcome {
 	if s == nil {
@@ -621,7 +616,7 @@ func (s *Server) proxyPoolTickLocked(ctx context.Context, forceHealth bool) prox
 	threshold, cooldown, healthInterval := s.m.proxyHealthConfig()
 	if s.proxyHealthDue(now, healthInterval, cooldown) || forceHealth {
 		outcome.confirmed = s.probeProxyPool(ctx, now, threshold, cooldown, forceHealth)
-		if s.reconcileProxyPoolAfterProbe(outcome.confirmed) {
+		if s.reconcileProxyPoolAfterProbe(ctx, outcome.confirmed) {
 			outcome.switched = true
 		}
 	}
@@ -632,7 +627,7 @@ func (s *Server) proxyPoolTickLocked(ctx context.Context, forceHealth bool) prox
 	// from it at once.
 	if !outcome.switched && s.proxyTimedRotate(now) {
 		outcome.switched = true
-		s.proxyReconnectSuccess()
+		s.proxyReconnectSuccess(ctx)
 	}
 	return outcome
 }
@@ -749,12 +744,12 @@ func serverContext(s *Server) context.Context {
 	return context.Background()
 }
 
-func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
+func (s *Server) reconcileProxyPoolAfterProbe(ctx context.Context, activeConfirmed bool) bool {
 	entries := s.m.proxyPoolEntries()
 	activeID := s.m.proxyPoolActiveID()
 	if proxyEntryAvailable(entries, activeID) {
 		if activeConfirmed {
-			s.proxyReconnectSuccess()
+			s.proxyReconnectSuccess(ctx)
 		}
 		return false
 	}
@@ -766,7 +761,7 @@ func (s *Server) reconcileProxyPoolAfterProbe(activeConfirmed bool) bool {
 	}
 	s.m.proxyPool.mu.Unlock()
 	if err == nil && id != "" {
-		s.proxyReconnectSuccess()
+		s.proxyReconnectSuccess(ctx)
 		return true
 	}
 	enabled, allCooling := proxyCoolingState(entries)
@@ -815,7 +810,7 @@ func (m *Manager) activateProxyID(id, reason string) error {
 	return nil
 }
 
-func (s *Server) handleProxyPoolFailure(cause error) bool {
+func (s *Server) handleProxyPoolFailure(ctx context.Context, cause error) bool {
 	if s == nil || s.m == nil || s.m.proxyPool == nil || !isGlobalProxyDialFailure(cause) {
 		return false
 	}
@@ -823,7 +818,7 @@ func (s *Server) handleProxyPoolFailure(cause error) bool {
 	if cur == "" {
 		return false
 	}
-	res := s.runProxyProbe(serverContext(s), cur, "", s.m.egressProbes(), proxyPoolProbeTimeout)
+	res := s.runProxyProbe(ctx, cur, "", s.m.egressProbes(), proxyPoolProbeTimeout)
 	if res.OK {
 		return false
 	}
@@ -848,7 +843,7 @@ func (s *Server) handleProxyPoolFailure(cause error) bool {
 			if err := s.m.applyActiveProxyLocked(id, "failure"); err == nil {
 				s.m.proxyPool.mu.Unlock()
 				s.proxyPoolTickMu.Unlock()
-				s.proxyReconnectSuccess()
+				s.proxyReconnectSuccess(ctx)
 				return true
 			}
 		}
@@ -1052,15 +1047,15 @@ type proxyRouteChange struct {
 
 // apply pauses the proxy tasks, or resumes them after a switch or a cleared
 // route, as rc tells.
-func (s *Server) applyProxyRouteChange(rc proxyRouteChange, proxyGuards map[string]proxyReconnectGuard) {
+func (s *Server) applyProxyRouteChange(ctx context.Context, rc proxyRouteChange, proxyGuards map[string]proxyReconnectGuard) {
 	if rc.needPause {
 		s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
 	}
 	if rc.switched {
-		s.proxyReconnectSuccess()
+		s.proxyReconnectSuccess(ctx)
 	}
 	if rc.recoverPaused {
-		s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
+		s.proxyReconnectSuccessWithGuards(ctx, proxyGuards, nil)
 	}
 }
 
@@ -1083,7 +1078,7 @@ func (s *Server) updateProxyPool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
-	s.applyProxyRouteChange(rc, proxyGuards)
+	s.applyProxyRouteChange(context.WithoutCancel(r.Context()), rc, proxyGuards)
 	writeJSON(w, 200, map[string]any{"entry": out})
 }
 
@@ -1232,7 +1227,7 @@ func (s *Server) deleteProxyPool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
-	s.applyProxyRouteChange(rc, proxyGuards)
+	s.applyProxyRouteChange(context.WithoutCancel(r.Context()), rc, proxyGuards)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1275,6 +1270,7 @@ func (s *Server) deleteProxyEntryLocked(id string) (rc proxyRouteChange, status 
 }
 
 func (s *Server) activateProxyPool(w http.ResponseWriter, r *http.Request) {
+	ctx := context.WithoutCancel(r.Context())
 	id := r.PathValue("id")
 	before := s.m.proxyPoolActiveID()
 	if err := s.m.activateProxyID(id, "manual"); err != nil {
@@ -1282,7 +1278,7 @@ func (s *Server) activateProxyPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if before != id {
-		s.proxyReconnectSuccess()
+		s.proxyReconnectSuccess(ctx)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "active_id": id, "active_proxy": maskSecrets(s.m.GlobalProxy())})
 }
@@ -1298,7 +1294,7 @@ func (s *Server) testProxyPoolEntry(w http.ResponseWriter, r *http.Request) {
 		res := s.runProxyProbe(r.Context(), e.RawURL, "", s.m.egressProbes(), proxyPoolProbeTimeout)
 		s.m.markProxyProbe(id, res)
 		if res.OK {
-			s.reconcileProxyPoolAfterProbe(id == s.m.proxyPoolActiveID())
+			s.reconcileProxyPoolAfterProbe(context.WithoutCancel(r.Context()), id == s.m.proxyPoolActiveID())
 		}
 		writeJSON(w, 200, map[string]any{"ok": res.OK, "result": res})
 		return

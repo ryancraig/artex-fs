@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -57,7 +58,7 @@ func TestWorkerPoolProfileHotReload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+			defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 			intentID, err := task.Store.AddIntent(map[string]any{"text": "first intent"}, 0, nil, "test")
 			if err != nil {
 				t.Fatal(err)

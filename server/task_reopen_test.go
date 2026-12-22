@@ -35,7 +35,7 @@ func TestResumeTaskToolReopensDoneTaskWithOpenIntents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "initial goal"}, "system")
 	if err != nil {
@@ -100,7 +100,7 @@ func TestResumeTaskToolRefusesDoneTaskWithNoOpenWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "finished goal"}, "system")
 	if err != nil {
@@ -138,12 +138,12 @@ func TestResumeTaskToolInMainAgentContextDefaultsAndScopesTaskID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task1.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task1.ID, DeleteTaskOptions{}) }()
 	task2, err := m.CreateTask("task2", "goal2", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task2.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task2.ID, DeleteTaskOptions{}) }()
 
 	if _, err := task1.Store.AddIntent(map[string]any{"summary": "open work 1"}, 5, nil, "planner"); err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(doneTask.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), doneTask.ID, DeleteTaskOptions{}) }()
 	gID, err := doneTask.Store.AddGoal(map[string]any{"text": "old goal"}, "system")
 	if err != nil {
 		t.Fatal(err)
@@ -233,7 +233,7 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	}
 
 	// 2. set_task_goals on a task that an orchestration agent paused clears the pause and revives it.
-	if _, err := s.applyTaskControlWithCause(doneTask, "pause", agent.AbortPausedByOrchestrator); err != nil {
+	if _, err := s.applyTaskControlWithCause(context.Background(), doneTask, "pause", agent.AbortPausedByOrchestrator); err != nil {
 		t.Fatal(err)
 	}
 	if !doneTask.lifecycleSnapshot().Paused {
@@ -256,7 +256,7 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 
 	// A pause by the operator is a stop order: neither a new goal nor resume_task
 	// from a model lifts it. Only the operator's own resume does.
-	if _, err := s.applyTaskControl(doneTask, "pause"); err != nil {
+	if _, err := s.applyTaskControl(context.Background(), doneTask, "pause"); err != nil {
 		t.Fatal(err)
 	}
 	inGoals3, _ := json.Marshal(map[string]any{
@@ -284,7 +284,7 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	if !doneTask.lifecycleSnapshot().Paused {
 		t.Fatal("resume_task lifted a pause made by the operator")
 	}
-	if _, err := s.resumeOrReopenTask(doneTask, agent.AbortPausedByUser); err != nil {
+	if _, err := s.resumeOrReopenTask(context.Background(), doneTask, agent.AbortPausedByUser); err != nil {
 		t.Fatalf("operator resume failed: %v", err)
 	}
 	if doneTask.lifecycleSnapshot().Paused {
@@ -296,7 +296,7 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(intentTask.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), intentTask.ID, DeleteTaskOptions{}) }()
 	gID2, err := intentTask.Store.AddGoal(map[string]any{"text": "old goal"}, "system")
 	if err != nil {
 		t.Fatal(err)
@@ -367,7 +367,7 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "g"}, "system")
 	if err != nil {
 		t.Fatal(err)
@@ -406,7 +406,7 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 	}
 
 	// Pause then resume → 200 running.
-	if _, err := s.applyTaskControl(task, "pause"); err != nil {
+	if _, err := s.applyTaskControl(ctx, task, "pause"); err != nil {
 		t.Fatal(err)
 	}
 	if rec := postResume(task.ID); rec.Code != http.StatusOK {
@@ -456,7 +456,7 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
 	if _, err := task.Store.AddIntent(map[string]any{"summary": "remaining intent"}, 6, nil, "planner"); err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +465,7 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	}
 	tok := &db.APIToken{ID: 1, Name: "test", Scopes: []string{db.APIScopeTaskControl}}
 	mcpIn, _ := json.Marshal(map[string]any{"task_id": task.ID})
-	mcpRes, err := s.mcpControlTask(tok, mcpIn, "resume")
+	mcpRes, err := s.mcpControlTask(context.Background(), tok, mcpIn, "resume")
 	if err != nil {
 		t.Fatal(err)
 	}

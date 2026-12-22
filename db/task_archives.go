@@ -266,19 +266,19 @@ func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	cand, err := lockArchiveTaskCandidateTx(tx, taskID)
+	cand, err := lockArchiveTaskCandidateTx(d.reqCtx, tx, taskID)
 	if err != nil {
 		return nil, err
 	}
-	if depErr := ensureNoLiveArchiveDependentTx(tx, taskID); depErr != nil {
+	if depErr := ensureNoLiveArchiveDependentTx(d.reqCtx, tx, taskID); depErr != nil {
 		return nil, depErr
 	}
-	sources, err := loadTaskSourcesTx(tx, taskID)
+	sources, err := loadTaskSourcesTx(d.reqCtx, tx, taskID)
 	if err != nil {
 		return nil, err
 	}
 	remaining := computeArchiveRemainingSeconds(cand.paused, cand.deadline)
-	item, err := upsertQueuedTaskArchiveTx(tx, taskID, cand, sources, remaining)
+	item, err := upsertQueuedTaskArchiveTx(d.reqCtx, tx, taskID, cand, sources, remaining)
 	if err != nil {
 		return nil, err
 	}
@@ -288,10 +288,10 @@ func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	return item, nil
 }
 
-func lockArchiveTaskCandidateTx(tx *sql.Tx, taskID int64) (archiveTaskCandidate, error) {
+func lockArchiveTaskCandidateTx(ctx context.Context, tx *sql.Tx, taskID int64) (archiveTaskCandidate, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	var cand archiveTaskCandidate
-	err := txQueryRowBG(tx, `SELECT COALESCE(t.name,''), t.description, t.goal, t.status,
+	err := queryRowTx(ctx, tx, `SELECT COALESCE(t.name,''), t.description, t.goal, t.status,
  t.category_id, COALESCE(c.name,''), t.paused, t.queued, t.deadline_at
 FROM tasks t LEFT JOIN task_categories c ON c.id=t.category_id
 WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
@@ -313,10 +313,10 @@ WHERE t.id=$1 AND t.deleted_at IS NULL FOR UPDATE OF t`, taskID).Scan(
 	return cand, nil
 }
 
-func ensureNoLiveArchiveDependentTx(tx *sql.Tx, taskID int64) error {
+func ensureNoLiveArchiveDependentTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
 	assert.That(tx != nil, "transaction must not be nil")
 	var dependent int64
-	err := txQueryRowBG(tx, `SELECT child.id FROM task_relations relation
+	err := queryRowTx(ctx, tx, `SELECT child.id FROM task_relations relation
 JOIN tasks child ON child.id=relation.task_id AND child.deleted_at IS NULL
 LEFT JOIN task_archives pending ON pending.task_id=child.id
 WHERE relation.source_task_id=$1
@@ -331,9 +331,9 @@ LIMIT 1`, taskID).Scan(&dependent)
 	return nil
 }
 
-func loadTaskSourcesTx(tx *sql.Tx, taskID int64) ([]int64, error) {
+func loadTaskSourcesTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]int64, error) {
 	assert.That(tx != nil, "transaction must not be nil")
-	rows, err := txQueryBG(tx, `SELECT source_task_id FROM task_relations WHERE task_id=$1 ORDER BY created_at, source_task_id`, taskID)
+	rows, err := queryTx(ctx, tx, `SELECT source_task_id FROM task_relations WHERE task_id=$1 ORDER BY created_at, source_task_id`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -352,12 +352,12 @@ func computeArchiveRemainingSeconds(paused bool, deadline *time.Time) int64 {
 	return remaining
 }
 
-func upsertQueuedTaskArchiveTx(tx *sql.Tx, taskID int64, cand archiveTaskCandidate, sources []int64, remaining int64) (*TaskArchive, error) {
+func upsertQueuedTaskArchiveTx(ctx context.Context, tx *sql.Tx, taskID int64, cand archiveTaskCandidate, sources []int64, remaining int64) (*TaskArchive, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	if sources == nil {
 		sources = []int64{}
 	}
-	_, err := txExecBG(tx, `INSERT INTO task_archives(
+	_, err := execTx(ctx, tx, `INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
  category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
@@ -374,7 +374,7 @@ VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
 	if err != nil {
 		return nil, err
 	}
-	item, err := scanTaskArchive(txQueryRowBG(tx, `SELECT `+taskArchiveCols+` FROM task_archives WHERE task_id=$1`, taskID))
+	item, err := scanTaskArchive(queryRowTx(ctx, tx, `SELECT `+taskArchiveCols+` FROM task_archives WHERE task_id=$1`, taskID))
 	if err != nil {
 		return nil, err
 	}
@@ -408,14 +408,14 @@ func (d *DB) QueueTaskArchiveDelete(id int64) (*TaskArchive, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
 	var taskID int64
-	if scanErr := txQueryRowBG(tx, `SELECT task_id FROM task_archives WHERE id=$1 AND state IN ('ready','delete_failed') FOR UPDATE`, id).Scan(&taskID); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT task_id FROM task_archives WHERE id=$1 AND state IN ('ready','delete_failed') FOR UPDATE`, id).Scan(&taskID); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return nil, ErrTaskArchiveState
 		}
 		return nil, scanErr
 	}
 	var dependent int64
-	err = txQueryRowBG(tx, `SELECT task_id FROM task_archives
+	err = queryRowTx(d.reqCtx, tx, `SELECT task_id FROM task_archives
 WHERE id<>$1 AND $2=ANY(source_task_ids) AND state NOT IN ('delete_queued','deleting') LIMIT 1`, id, taskID).Scan(&dependent)
 	if err == nil {
 		return nil, fmt.Errorf("%w: task %d", ErrTaskArchiveDeleteBlocked, dependent)
@@ -423,7 +423,7 @@ WHERE id<>$1 AND $2=ANY(source_task_ids) AND state NOT IN ('delete_queued','dele
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	item, err := scanTaskArchive(txQueryRowBG(tx, `UPDATE task_archives
+	item, err := scanTaskArchive(queryRowTx(d.reqCtx, tx, `UPDATE task_archives
 SET state=$2, phase='queued', progress=0, error='', requested_at=now()
 WHERE id=$1 RETURNING `+taskArchiveCols, id, DeleteQueued))
 	if err != nil {
@@ -564,9 +564,9 @@ func (d *DB) FailTaskArchiveJob(id int64, activeState string, cause error) error
 	return err
 }
 
-func queryArchiveRows(q rowsQuerier, inner string, args ...any) (raw json.RawMessage, count int64, err error) {
+func queryArchiveRows(ctx context.Context, q rowsQuerier, inner string, args ...any) (raw json.RawMessage, count int64, err error) {
 	assert.That(q != nil, "rows querier must not be nil")
-	rows, err := q.QueryContext(context.Background(), `SELECT row_to_json(row_data)::text FROM (`+inner+`) row_data`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT row_to_json(row_data)::text FROM (`+inner+`) row_data`, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -638,10 +638,10 @@ func writeArchiveRows(rows archiveRowCursor, writer io.Writer) (int64, error) {
 	return count, nil
 }
 
-func streamArchiveRows(q rowsQuerier, writer io.Writer, inner string, args ...any) (count int64, err error) {
+func streamArchiveRows(ctx context.Context, q rowsQuerier, writer io.Writer, inner string, args ...any) (count int64, err error) {
 	assert.That(q != nil, "q must not be nil")
 	assert.That(writer != nil, "writer must not be nil")
-	rows, err := q.QueryContext(context.Background(), `SELECT row_to_json(row_data)::text FROM (`+inner+`) row_data`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT row_to_json(row_data)::text FROM (`+inner+`) row_data`, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -729,35 +729,35 @@ func archiveTableQueries(taskID, expID int64) []archiveTableQuery {
 func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
 	assert.That(d != nil, "DB must not be nil")
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
-	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := d.BeginTx(d.reqCtx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if migErr := coordinateWithSchemaMigration(tx); migErr != nil {
+	if migErr := coordinateWithSchemaMigration(d.reqCtx, tx); migErr != nil {
 		return nil, migErr
 	}
 	var expID int64
-	if scanErr := txQueryRowBG(tx, `SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID); scanErr != nil {
+	if scanErr := queryRowTx(d.reqCtx, tx, `SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID); scanErr != nil {
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return nil, ErrTaskArchiveNotFound
 		}
 		return nil, scanErr
 	}
-	tables, counts, streamedTables, err := snapshotArchiveTablesTx(tx, taskID, expID, llmRecords)
+	tables, counts, streamedTables, err := snapshotArchiveTablesTx(d.reqCtx, tx, taskID, expID, llmRecords)
 	if err != nil {
 		return nil, err
 	}
-	exclusiveAssetIDs, hosts, exclusiveHosts, err := archiveAssetMetadata(tx, taskID, expID, tables["assets"])
+	exclusiveAssetIDs, hosts, exclusiveHosts, err := archiveAssetMetadata(d.reqCtx, tx, taskID, expID, tables["assets"])
 	if err != nil {
 		return nil, err
 	}
-	sources, err := loadTaskSourcesTx(tx, taskID)
+	sources, err := loadTaskSourcesTx(d.reqCtx, tx, taskID)
 	if err != nil {
 		return nil, err
 	}
-	stats, err := taskArchiveAggregates(tx, taskID, expID)
+	stats, err := taskArchiveAggregates(d.reqCtx, tx, taskID, expID)
 	if err != nil {
 		return nil, err
 	}
@@ -770,7 +770,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	return snapshot, tx.Commit()
 }
 
-func snapshotArchiveTablesTx(tx *sql.Tx, taskID, expID int64, llmRecords io.Writer) (
+func snapshotArchiveTablesTx(ctx context.Context, tx *sql.Tx, taskID, expID int64, llmRecords io.Writer) (
 	tables map[string]json.RawMessage,
 	counts map[string]int64,
 	streamedTables map[string]string,
@@ -783,7 +783,7 @@ func snapshotArchiveTablesTx(tx *sql.Tx, taskID, expID int64, llmRecords io.Writ
 	streamedTables = map[string]string{}
 	for _, query := range queries {
 		if query.name == "llm_records" && llmRecords != nil {
-			count, streamErr := streamArchiveRows(tx, llmRecords, query.query, query.args...)
+			count, streamErr := streamArchiveRows(ctx, tx, llmRecords, query.query, query.args...)
 			if streamErr != nil {
 				return nil, nil, nil, fmt.Errorf("snapshot %s: %w", query.name, streamErr)
 			}
@@ -792,7 +792,7 @@ func snapshotArchiveTablesTx(tx *sql.Tx, taskID, expID int64, llmRecords io.Writ
 			streamedTables[query.name] = TaskArchiveLLMRecordsPath
 			continue
 		}
-		raw, count, queryErr := queryArchiveRows(tx, query.query, query.args...)
+		raw, count, queryErr := queryArchiveRows(ctx, tx, query.query, query.args...)
 		if queryErr != nil {
 			return nil, nil, nil, fmt.Errorf("snapshot %s: %w", query.name, queryErr)
 		}
@@ -802,18 +802,18 @@ func snapshotArchiveTablesTx(tx *sql.Tx, taskID, expID int64, llmRecords io.Writ
 	return tables, counts, streamedTables, nil
 }
 
-func archiveAssetMetadata(tx *sql.Tx, taskID, expID int64, assetRows json.RawMessage) (exclusiveIDs []int64, hosts, exclusiveHosts []string, err error) {
+func archiveAssetMetadata(ctx context.Context, tx *sql.Tx, taskID, expID int64, assetRows json.RawMessage) (exclusiveIDs []int64, hosts, exclusiveHosts []string, err error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	var rows []map[string]any
 	if unmarshalErr := json.Unmarshal(assetRows, &rows); unmarshalErr != nil {
 		return nil, nil, nil, unmarshalErr
 	}
 	hosts = collectArchiveAssetHosts(rows)
-	exclusiveHosts, err = hostsForTaskDeletion(tx, taskID, expID)
+	exclusiveHosts, err = hostsForTaskDeletion(ctx, tx, taskID, expID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	rowsID, err := txQueryBG(tx, `WITH candidate AS (`+archiveAssetIDsQuery()+`)
+	rowsID, err := queryTx(ctx, tx, `WITH candidate AS (`+archiveAssetIDsQuery()+`)
 SELECT asset.id FROM assets asset JOIN candidate ON candidate.id=asset.id
 WHERE asset.company_id IS NULL
 AND NOT EXISTS (SELECT 1 FROM tasks task WHERE task.id<>$1 AND task.deleted_at IS NULL AND task.id=ANY(asset.task_ids))
@@ -854,11 +854,11 @@ func collectArchiveAssetHosts(rows []map[string]any) []string {
 	return hosts
 }
 
-func taskArchiveAggregates(tx *sql.Tx, taskID, expID int64) (map[string]any, error) {
+func taskArchiveAggregates(ctx context.Context, tx *sql.Tx, taskID, expID int64) (map[string]any, error) {
 	assert.That(tx != nil, "transaction must not be nil")
 	stats := map[string]any{}
 	var calls, input, output, cacheRead, cacheWrite int64
-	if err := txQueryRowBG(tx, `SELECT count(*),COALESCE(sum(input_tokens),0),COALESCE(sum(output_tokens),0),
+	if err := queryRowTx(ctx, tx, `SELECT count(*),COALESCE(sum(input_tokens),0),COALESCE(sum(output_tokens),0),
 COALESCE(sum(cache_read),0),COALESCE(sum(cache_write),0)
 FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2`, strconv.FormatInt(taskID, 10), expID).
 		Scan(&calls, &input, &output, &cacheRead, &cacheWrite); err != nil {
@@ -867,7 +867,7 @@ FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2`, strconv.Form
 	stats["tokens"] = map[string]int64{"calls": calls, "input_tokens": input, "output_tokens": output, "cache_read_tokens": cacheRead, "cache_write_tokens": cacheWrite}
 	for _, item := range archiveAggregateQueries(taskID, expID) {
 		var raw []byte
-		if err := txQueryRowBG(tx, item.query, item.args...).Scan(&raw); err != nil {
+		if err := queryRowTx(ctx, tx, item.query, item.args...).Scan(&raw); err != nil {
 			return nil, err
 		}
 		var value any

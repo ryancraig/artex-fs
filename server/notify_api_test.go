@@ -19,8 +19,8 @@ import (
 
 // This file covers the end-to-end behaviour of notifications: finding persisted → event → fan-out → real HTTP send.
 //
-// One safety note: these cases **do not call the global Notifier.step()**; they only call
-// stepRealtime/stepDigest on the channels they create themselves. The reason is that step() walks every enabled channel in the database -
+// One safety note: these cases **do not call the global Notifier.step(ctx)**; they only call
+// stepRealtime/stepDigest on the channels they create themselves. The reason is that step(ctx) walks every enabled channel in the database -
 // running the tests against a development database with real DingTalk/WeCom bots configured, a global step would really send the findings
 // produced during the test to those groups. Per-channel calls confine the blast radius strictly to the fake receivers the tests build themselves.
 //

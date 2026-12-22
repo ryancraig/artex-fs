@@ -69,10 +69,10 @@ func (d *DB) EnsureOASTTables() error {
 	}
 	assert.That(tx != nil, "transaction must not be nil")
 	defer rollbackTx(tx)
-	if err := coordinateWithSchemaMigration(tx); err != nil {
+	if err := coordinateWithSchemaMigration(d.reqCtx, tx); err != nil {
 		return err
 	}
-	if _, err := txExecBG(tx, oastSchema); err != nil {
+	if _, err := execTx(d.reqCtx, tx, oastSchema); err != nil {
 		return err
 	}
 	return tx.Commit()

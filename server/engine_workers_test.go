@@ -68,7 +68,7 @@ func TestWorkerHotResizeDrainsBeforeReusingSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
 	count := 2
 	if _, err := m.UpdateTaskMetadata(task.ID, db.TaskPatch{WorkerCount: &count}); err != nil {
 		t.Fatal(err)
@@ -195,13 +195,13 @@ func TestWorkerHotResizeTaskOverrideAndGlobalDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(global.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), global.ID, DeleteTaskOptions{})
 	defer e.StopTask(global.ID)
 	override, err := m.CreateTask("explicit resize fixture", "fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(override.ID, DeleteTaskOptions{})
+	defer m.DeleteTask(context.Background(), override.ID, DeleteTaskOptions{})
 	defer e.StopTask(override.ID)
 	count := 3
 	if _, err := m.UpdateTaskMetadata(override.ID, db.TaskPatch{WorkerCount: &count}); err != nil {

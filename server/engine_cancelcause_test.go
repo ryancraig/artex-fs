@@ -216,7 +216,7 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 	s := &Server{engine: e, ctx: ctx}
 	e.Pause(task.ID, agent.AbortPausedByUser)
 
-	s.startAdmittedTask(task, "bootstrap")
+	s.startAdmittedTask(ctx, task, "bootstrap")
 	if e.IsPaused(task.ID) {
 		t.Fatal("bootstrap admission left the queued task behind the pause barrier")
 	}

@@ -475,9 +475,9 @@ func (s *Server) setFindingCaseSetting(key string) {
 
 // seedFindingCaseTools fails the review runs that a restart stopped, and puts
 // the finding case tools and their reporter binding in the database.
-func (s *Server) seedFindingCaseTools() {
-	assert.That(s != nil && s.m != nil && s.ctx != nil, "server manager and context must not be nil")
-	ctx := context.WithoutCancel(s.ctx)
+func (s *Server) seedFindingCaseTools(ctx context.Context) {
+	assert.That(s != nil && s.m != nil && ctx != nil, "server manager and context must not be nil")
+	ctx = context.WithoutCancel(ctx)
 	if _, err := s.m.pg.ExecContext(ctx, `UPDATE finding_case_review_runs SET state='failed',error='interrupted by a service restart; submit the review again' WHERE state IN ('queued','running')`); err != nil {
 		log.Printf("[finding-cases] fail interrupted review runs failed: %v", err)
 	}

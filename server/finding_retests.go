@@ -202,13 +202,13 @@ const (
 	retesterAgentDescription = "Started manually from the finding details; reads the original evidence and saves an independent retest verdict."
 )
 
-func (s *Server) seedFindingRetester() error {
+func (s *Server) seedFindingRetester(ctx context.Context) error {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	if err := s.seedFindingRetestTools(); err != nil {
 		return err
 	}
 	const flag = "finding_retester_seed_v1"
-	ctx := context.WithoutCancel(s.ctx)
+	ctx = context.WithoutCancel(ctx)
 	tx, err := s.m.pg.BeginTx(ctx, nil)
 	if err != nil {
 		return err

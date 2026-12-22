@@ -29,7 +29,7 @@ type goalSpec struct {
 //
 // The function is asynchronous (a goroutine), so the caller returns at once and the two paths do the same thing.
 // The task is there at once, and the split of the goal occurs in the background.
-func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
+func (s *Server) launchTask(ctx context.Context, t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
@@ -38,13 +38,15 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 		s.seedFirstIntent(t)
 	}
 	s.engine.decInflight(t.ID)
-	if _, err := s.admitTask(t, "bootstrap"); err != nil {
+	if _, err := s.admitTask(ctx, t, "bootstrap"); err != nil {
 		log.Printf("[concurrency] task %s failed to start: %v", t.ID, err)
 	}
 }
 
-func (s *Server) startTaskEngine(t *Task) {
-	ctx := s.engine.execContextFor(s.ctx, t.ID)
+func (s *Server) startTaskEngine(ctx context.Context, t *Task) {
+	// The engine outlives the request that starts it, so it runs on the server context.
+	run := s.runParentContext(ctx)
+	ctx = s.engine.execContextFor(run, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
@@ -64,7 +66,7 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
-	s.engine.Run(s.ctx, t)
+	s.engine.Run(run, t)
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
@@ -98,15 +100,15 @@ func (s *Server) runningTaskCount(excludeID string) int {
 // admitTask is the single path that admits new, resumed, rerun and follow-up
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a new task and resume otherwise.
-func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false)
+func (s *Server) admitTask(ctx context.Context, t *Task, mode string) (queued bool, err error) {
+	return s.admitTaskWhen(ctx, t, mode, false)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (bool, error) {
-	return s.admitTaskWhenScheduled(t, mode, requirePaused, false)
+func (s *Server) admitTaskWhen(ctx context.Context, t *Task, mode string, requirePaused bool) (bool, error) {
+	return s.admitTaskWhenScheduled(ctx, t, mode, requirePaused, false)
 }
-func (s *Server) admitTaskWhenScheduled(t *Task, mode string, requirePaused, scheduled bool) (queued bool, err error) {
-	return s.admitTaskWhenScheduledWithReason(t, mode, requirePaused, scheduled, "", false)
+func (s *Server) admitTaskWhenScheduled(ctx context.Context, t *Task, mode string, requirePaused, scheduled bool) (queued bool, err error) {
+	return s.admitTaskWhenScheduledWithReason(ctx, t, mode, requirePaused, scheduled, "", false)
 }
 
 // admitTaskWhenScheduledWithReason is the shared gate that admits a task.
@@ -114,8 +116,8 @@ func (s *Server) admitTaskWhenScheduled(t *Task, mode string, requirePaused, sch
 // terminal checks. So the proxy recovery cannot revive a task that a user paused again
 // while the probe was in flight. preserveSchedule keeps the calendar state
 // and never makes schedule_manual_until (the proxy recovery uses it).
-func (s *Server) admitTaskWhenScheduledWithReason(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool) (queued bool, err error) {
-	return s.admitTaskWhenScheduledWithGenerationChecked(t, mode, requirePaused, scheduled, requiredReason, preserveSchedule, 0, false)
+func (s *Server) admitTaskWhenScheduledWithReason(ctx context.Context, t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool) (queued bool, err error) {
+	return s.admitTaskWhenScheduledWithGenerationChecked(ctx, t, mode, requirePaused, scheduled, requiredReason, preserveSchedule, 0, false)
 }
 
 // admissionRequest holds the conditions of one admit call.
@@ -141,7 +143,7 @@ type admissionState struct {
 	ready           bool
 }
 
-func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool, requiredGeneration uint64, checkGeneration bool) (queued bool, err error) {
+func (s *Server) admitTaskWhenScheduledWithGenerationChecked(ctx context.Context, t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool, requiredGeneration uint64, checkGeneration bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -173,13 +175,13 @@ func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode strin
 	if scopeErr := s.requireTaskScope(t.scope.Load()); scopeErr != nil {
 		return false, scopeErr
 	}
-	return s.admitLockedTask(t, req, manualSchedule)
+	return s.admitLockedTask(ctx, t, req, manualSchedule)
 }
 
 // admitLockedTask admits t while the caller holds concMu and an operation of the task.
-func (s *Server) admitLockedTask(t *Task, req admissionRequest, manualSchedule bool) (bool, error) {
+func (s *Server) admitLockedTask(ctx context.Context, t *Task, req admissionRequest, manualSchedule bool) (bool, error) {
 	lifecycle := t.lifecycleSnapshot()
-	mode, err := s.checkAdmission(t, lifecycle, req)
+	mode, err := s.checkAdmission(ctx, t, lifecycle, req)
 	if err != nil {
 		return false, err
 	}
@@ -209,17 +211,17 @@ func (s *Server) admitLockedTask(t *Task, req admissionRequest, manualSchedule b
 		if applyErr := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); applyErr != nil {
 			return false, applyErr
 		}
-		s.startAdmittedTask(t, "resume")
+		s.startAdmittedTask(ctx, t, "resume")
 		return false, nil
 	}
-	return s.commitAdmission(t, queuedAdmissionMode(s, t, st, mode), st, manualUntil, req.preserveSchedule)
+	return s.commitAdmission(ctx, t, queuedAdmissionMode(s, t, st, mode), st, manualUntil, req.preserveSchedule)
 }
 
 // checkAdmission checks the conditions of req on the task and returns the mode to use.
-func (s *Server) checkAdmission(t *Task, lifecycle taskLifecycleState, req admissionRequest) (string, error) {
+func (s *Server) checkAdmission(ctx context.Context, t *Task, lifecycle taskLifecycleState, req admissionRequest) (string, error) {
 	if req.scheduled {
 		var managed bool
-		if err := s.m.pg.QueryRowContext(s.scheduleQueryContext(), `SELECT schedule_paused FROM tasks WHERE id=$1`, t.ID).Scan(&managed); err != nil {
+		if err := s.m.pg.QueryRowContext(context.WithoutCancel(ctx), `SELECT schedule_paused FROM tasks WHERE id=$1`, t.ID).Scan(&managed); err != nil {
 			return "", err
 		}
 		if !managed {
@@ -260,7 +262,7 @@ func queuedAdmissionMode(s *Server, t *Task, st admissionState, mode string) str
 }
 
 // commitAdmission stores the admit decision, and then either queues the task or starts it.
-func (s *Server) commitAdmission(t *Task, mode string, st admissionState, manualUntil *time.Time, preserveSchedule bool) (bool, error) {
+func (s *Server) commitAdmission(ctx context.Context, t *Task, mode string, st admissionState, manualUntil *time.Time, preserveSchedule bool) (bool, error) {
 	readyBacklog := st.enabled && s.hasReadyQueuedTask(t.ID)
 	atCapacity := st.enabled && s.runningTaskCount(t.ID) >= st.limit
 	shouldQueue := st.enabled && (!st.ready || readyBacklog || atCapacity)
@@ -299,7 +301,7 @@ func (s *Server) commitAdmission(t *Task, mode string, st admissionState, manual
 		}
 		return true, nil
 	}
-	s.startAdmittedTask(t, mode)
+	s.startAdmittedTask(ctx, t, mode)
 	return false, nil
 }
 
@@ -325,7 +327,7 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	return false
 }
 
-func (s *Server) startAdmittedTask(t *Task, mode string) {
+func (s *Server) startAdmittedTask(ctx context.Context, t *Task, mode string) {
 	if s.engine.ReadyFor(t) {
 		if err := s.m.StartTaskRunSegment(t.ID); err != nil {
 			log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
@@ -344,16 +346,16 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		}
 		go func() {
 			defer s.engine.decInflight(t.ID)
-			s.startTaskEngine(t)
+			s.startTaskEngine(ctx, t)
 		}()
 		return
 	}
-	s.engine.Run(s.ctx, t)
+	s.engine.Run(s.runParentContext(ctx), t)
 	s.engine.Resume(t)
 	// Run returns early for a task that started before. So make sure that a timeout
 	// coordinator is there after the resume. resetTimeoutRevival cleared the marker of the
 	// completed coordinator, and the next real call puts a new deadline on it.
-	s.engine.startDeadlineCoordinator(s.ctx, t)
+	s.engine.startDeadlineCoordinator(s.runParentContext(ctx), t)
 }
 
 // queuedTask is a task in the FIFO queue and its state.
@@ -362,7 +364,7 @@ type queuedTask struct {
 	lifecycle taskLifecycleState
 }
 
-func (s *Server) reconcileConcurrency() {
+func (s *Server) reconcileConcurrency(ctx context.Context) {
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
 	enabled, limit := s.m.ConcurrencyLimit()
@@ -374,7 +376,7 @@ func (s *Server) reconcileConcurrency() {
 	if enabled {
 		slots = limit - s.runningTaskCount("")
 	}
-	s.startQueuedTasks(queued, enabled, slots)
+	s.startQueuedTasks(ctx, queued, enabled, slots)
 }
 
 // queueUnavailableTasks puts the running tasks that have no available provider chain into the queue.
@@ -438,7 +440,7 @@ func queuedTaskBefore(left, right queuedTask) bool {
 }
 
 // startQueuedTasks starts the queued tasks in FIFO order, up to slots tasks.
-func (s *Server) startQueuedTasks(queued []queuedTask, enabled bool, slots int) {
+func (s *Server) startQueuedTasks(ctx context.Context, queued []queuedTask, enabled bool, slots int) {
 	for _, entry := range queued {
 		if slots <= 0 {
 			break
@@ -465,7 +467,7 @@ func (s *Server) startQueuedTasks(queued []queuedTask, enabled bool, slots int) 
 			s.engine.decInflight(task.ID)
 			continue
 		}
-		s.startAdmittedTask(task, mode)
+		s.startAdmittedTask(ctx, task, mode)
 		s.engine.decInflight(task.ID)
 		slots--
 	}
@@ -479,11 +481,11 @@ func (s *Server) startQueuedTasks(queued []queuedTask, enabled bool, slots int) 
 // The revival must be explicit. The terminal-state gate of the planner and worker loops (engine.go)
 // ignores the usual wake calls. A change of the graph and a Wake alone cannot wake a task that the engine
 // marked complete. After a restart, the goroutines of a terminal task can also be gone, so Run is necessary too.
-func (s *Server) reviveTask(t *Task) {
+func (s *Server) reviveTask(ctx context.Context, t *Task) {
 	if t == nil {
 		return
 	}
-	if _, err := s.admitTask(t, "resume"); err != nil {
+	if _, err := s.admitTask(ctx, t, "resume"); err != nil {
 		log.Printf("[revive] task %s failed to revive: %v", t.ID, err)
 	}
 }

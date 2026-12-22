@@ -133,7 +133,7 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 
 // discoverEmptyMCPsOnStartup fills the tool cache for each enabled MCP server
 // that has no cached tools. It runs one server at a time and logs errors.
-func (s *Server) discoverEmptyMCPsOnStartup() {
+func (s *Server) discoverEmptyMCPsOnStartup(ctx context.Context) {
 	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
@@ -144,8 +144,8 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		if !m.Enabled || len(m.Tools) > 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
-		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
+		discoverCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		if err := s.discoverAndCacheMCP(discoverCtx, m); err != nil {
 			log.Printf("[mcp] startup auto-discovery of %s failed: %v", m.Name, err)
 		}
 		cancel()

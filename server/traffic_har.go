@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -33,7 +34,7 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "failed to read HAR body: "+err.Error())
 		return
 	}
-	res, err := tr.ImportHAR(raw)
+	res, err := tr.ImportHAR(context.WithoutCancel(r.Context()), raw)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -111,7 +112,7 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
 		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
 	}
-	exp, err := tr.ExportHAR(pageQuery)
+	exp, err := tr.ExportHAR(r.Context(), pageQuery)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

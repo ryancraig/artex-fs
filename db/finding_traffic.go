@@ -214,12 +214,6 @@ func lockFindingEvidenceTxCtx(ctx context.Context, tx *sql.Tx, findingID int64, 
 	return nil
 }
 
-// InsertEvidenceSnapshotTx inserts one verified traffic evidence snapshot idempotently.
-func InsertEvidenceSnapshotTx(tx *sql.Tx, s TrafficEvidenceSnapshot) error {
-	assert.That(tx != nil, "transaction must not be nil")
-	return insertEvidenceSnapshotTxCtx(context.Background(), tx, s)
-}
-
 func insertEvidenceSnapshotTxCtx(ctx context.Context, tx *sql.Tx, s TrafficEvidenceSnapshot) error {
 	assert.That(ctx != nil, "context must not be nil")
 	assert.That(tx != nil, "transaction must not be nil")

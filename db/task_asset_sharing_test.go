@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -65,11 +66,11 @@ func TestTaskAssetSharingLegacyArchiveDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rollbackTx(tx)
-	if err := restoreTaskStub(tx, row, task.ID, 0); err != nil {
+	if err := restoreTaskStub(context.Background(), tx, row, task.ID, 0); err != nil {
 		t.Fatal(err)
 	}
 	var enabled bool
-	if err := txQueryRowBG(tx, `SELECT share_global_assets FROM tasks WHERE id=$1`, task.ID).Scan(&enabled); err != nil {
+	if err := queryRowTx(context.Background(), tx, `SELECT share_global_assets FROM tasks WHERE id=$1`, task.ID).Scan(&enabled); err != nil {
 		t.Fatal(err)
 	}
 	if enabled {

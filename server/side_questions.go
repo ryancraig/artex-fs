@@ -903,7 +903,7 @@ func (s *Server) startSideRequest(w http.ResponseWriter, r *http.Request, p side
 		return
 	}
 	if created {
-		s.launchSideRun(*e, p, provider, *snap, in.agentQuestion)
+		s.launchSideRun(r.Context(), *e, p, provider, *snap, in.agentQuestion)
 	}
 	writeJSON(w, 202, e)
 }
@@ -911,12 +911,13 @@ func (s *Server) startSideRequest(w http.ResponseWriter, r *http.Request, p side
 // launchSideRun registers and starts the run of the request e. The run belongs
 // to the server, not to the HTTP request. It goes on after the 202 answer, and
 // stops at server shutdown or after 120 seconds.
-func (s *Server) launchSideRun(e sidequestion.Exchange, p sidequestion.Parent, provider llm.Provider, snap sidequestion.Snapshot, agentQuestion string) {
-	ctx, cancel := context.WithTimeout(s.ctx, 120*time.Second)
+func (s *Server) launchSideRun(ctx context.Context, e sidequestion.Exchange, p sidequestion.Parent, provider llm.Provider, snap sidequestion.Snapshot, agentQuestion string) {
+	// The side run outlives the request that starts it.
+	runCtx, cancel := context.WithTimeout(s.runParentContext(ctx), 120*time.Second)
 	s.side.mu.Lock()
 	s.side.runs[e.ID] = sideRun{key: p.Key(), parent: p, cancel: cancel, done: make(chan struct{})}
 	s.side.mu.Unlock()
-	go s.runSide(ctx, cancel, e, p, provider, snap, agentQuestion)
+	go s.runSide(runCtx, cancel, e, p, provider, snap, agentQuestion)
 }
 
 func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sidequestion.Exchange, parent sidequestion.Parent, provider llm.Provider, snapshot sidequestion.Snapshot, agentQuestion string) {
