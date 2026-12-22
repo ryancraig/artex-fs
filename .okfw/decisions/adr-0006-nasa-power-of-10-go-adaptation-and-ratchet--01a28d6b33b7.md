@@ -37,10 +37,12 @@ A review removed 51 of these. The real average of the clean paths then was 1.87.
 - An assertion checks a condition that only a fault in the code can break. It never checks external input. For external input, the code returns or logs an error.
 - In Go, `if err != nil { return ... }` does the recovery part of rule 5. A function reports the bad condition to its caller.
 - semscope accepts only a whole number as the minimum. So `scripts/lint-semscope.sh` runs rule 5 with a minimum of 1.
-- The same script fails when the average of the clean paths falls below the floor in `.assert-floor`. The first floor is 1.86.
-- A commit can raise the floor when it adds real assertions. No commit lowers the floor.
+- `.assert-floor` has a floor for each Go path in `.lint-clean`. `scripts/assert-floors.sh check` fails when a path falls below its own floor, or when a path has no floor.
+- When a path joins `.lint-clean`, `scripts/assert-floors.sh add` writes its floor: its average at that time, cut to two decimals. A path that joins does not change the floor of another path.
+- A commit can raise a floor when it adds real assertions. No commit lowers a floor.
 
 ## Consequences
 
 - New code never adds Power of 10 debt, and cleaned packages never regress.
-- The assertion count shows real checks. A new file that joins `.lint-clean` must not take the average below the floor.
+- The assertion count shows real checks, and the checks in a clean path cannot decrease.
+- A path with few assertions can join the gates. Its floor then shows where the code still needs real checks.

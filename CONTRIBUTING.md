@@ -22,6 +22,7 @@
 ## Clean a file of a large package
 
 The gates check each path in `.lint-clean`. A `.go` file can join before the rest of its package: `scripts/lint-go.sh` lints the package and counts only the listed files.
+When you add a Go path to `.lint-clean`, run `scripts/assert-floors.sh add` to write its assertion floor in `.assert-floor` (ADR-0006).
 
 ## Run the store tests
 
