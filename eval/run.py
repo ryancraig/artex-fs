@@ -156,7 +156,14 @@ def main():
     p.add_argument('--minutes', type=int, default=30)
     p.add_argument('--label', default='baseline')
     p.add_argument('--report-model', default='',
-                   help='a model for the finding reports, through the agents entry of the model routing')
+                   help='a lower-cost model for the slots of --low-cost-routes, through the model routing')
+    p.add_argument('--low-cost-routes', default='reporter',
+                   help='comma list of the routing slots that go to --report-model: reporter (the agent '
+                        'of the finding reports), recon, exploit, verify (intent tiers), compaction, titles')
+    p.add_argument('--scoped-overview', action='store_true',
+                   help='set LANTERN_WORKER_SCOPED_OVERVIEW, so a worker sees only its own part of the task')
+    p.add_argument('--tool-output-chars', type=int, default=0,
+                   help='tool_output_chars of a LANTERN_RUN_BUDGET file; 0 means no budget file')
     p.add_argument('--base-url', default='', help='a fake API for a dry run; empty means Anthropic')
     args = p.parse_args()
 
@@ -182,10 +189,37 @@ def main():
     data = tempfile.mkdtemp(prefix='lantern-eval-data-')
     env = dict(os.environ, LANTERN_PG_DSN=PG_DSN.format(db=args.db), NORMA_RIPGREP_NO_INSTALL='1',
                ANTHROPIC_API_KEY=key, LANTERN_LLM_MODEL=args.model, LANTERN_LLM_BASE_URL=args.base_url)
-    if args.report_model:
+    routes = sorted(r.strip() for r in args.low_cost_routes.split(',') if r.strip()) if args.report_model else []
+    if routes:
+        unknown = set(routes) - {'reporter', 'recon', 'exploit', 'verify', 'compaction', 'titles'}
+        if unknown:
+            raise SystemExit(f'unknown routing slots: {sorted(unknown)}')
+        spec = {}
+        if 'reporter' in routes:
+            spec['agents'] = {'reporter': REPORT_PROFILE}
+        tiers = {t: REPORT_PROFILE for t in ('recon', 'exploit', 'verify') if t in routes}
+        if tiers:
+            spec['tiers'] = tiers
+        for slot in ('compaction', 'titles'):
+            if slot in routes:
+                spec[slot] = REPORT_PROFILE
         routing = pathlib.Path(data) / 'routing.json'
-        routing.write_text(json.dumps({'agents': {'reporter': REPORT_PROFILE}}))
+        routing.write_text(json.dumps(spec))
         env['LANTERN_MODEL_ROUTING'] = str(routing)
+    if args.scoped_overview:
+        env['LANTERN_WORKER_SCOPED_OVERVIEW'] = '1'
+    else:
+        env.pop('LANTERN_WORKER_SCOPED_OVERVIEW', None)
+    if args.tool_output_chars:
+        budget = pathlib.Path(data) / 'budget.json'
+        # A budget file also sets max_turns_per_intent, which is 30 by default, while a
+        # worker with no budget file has no turn limit. 200 is the schema maximum, so
+        # only the tool output limit changes.
+        budget.write_text(json.dumps({'tool_output_chars': args.tool_output_chars,
+                                      'max_turns_per_intent': 200}))
+        env['LANTERN_RUN_BUDGET'] = str(budget)
+    else:
+        env.pop('LANTERN_RUN_BUDGET', None)
     log = open(results / f'lantern-{args.db}.log', 'w')
     lantern = subprocess.Popen([os.path.abspath(args.binary), '-addr', f'127.0.0.1:{lport}',
                                 '-proxy', f'127.0.0.1:{pport}', '-data', data],
@@ -259,7 +293,8 @@ def main():
         'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
         'label': args.label, 'variant': args.variant, 'model': args.model, 'effort': args.effort,
         'thinking': args.thinking, 'workers': args.workers, 'db': args.db, 'stop': stop_reason,
-        'report_model': args.report_model,
+        'report_model': args.report_model, 'low_cost_routes': routes,
+        'scoped_overview': args.scoped_overview, 'tool_output_chars': args.tool_output_chars,
         'seconds': int(time.time() - start), 'usage': u,
         'found': sorted(k for k in found if k in expected), 'missed': sorted(set(expected) - set(found)),
         'matched': found, 'other_findings': other, 'findings_total': len(findings),
