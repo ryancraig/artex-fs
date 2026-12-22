@@ -174,7 +174,10 @@ def ledger_total(path):
     return sum(r['cost_usd'] for r in json.loads(path.read_text()))
 
 
-def main():
+ROUTE_SLOTS = {'reporter', 'recon', 'exploit', 'verify', 'compaction', 'titles'}
+
+
+def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('--binary', required=True)
     p.add_argument('--key-file', required=True)
@@ -200,51 +203,48 @@ def main():
     p.add_argument('--base-url', default='', help='a fake API for a dry run; empty means Anthropic')
     p.add_argument('--report-minutes', type=float, default=5,
                    help='minutes to wait after the task for the finding reports; 0 does not wait')
-    args = p.parse_args()
+    return p.parse_args()
 
-    results = HERE / 'results'
-    results.mkdir(exist_ok=True)
+
+def check_budget(args, results):
+    """Return the ledger of the run. Refuse a run that can take the ledger past its limit."""
     # A dry run against a fake API has its own ledger, so it never counts as spent money.
     ledger = results / ('ledger-dry.json' if args.base_url else 'ledger.json')
     spent = ledger_total(ledger)
     if spent + args.run_limit > args.total_limit:
         raise SystemExit(f'refused: {spent:.2f} USD spent, and this run may add {args.run_limit:.2f}')
-    key = pathlib.Path(os.path.expanduser(args.key_file)).read_text().strip()
-    if not key:
-        raise SystemExit('the key file is empty')
-    truth = json.loads((HERE / 'truth.json').read_text())
+    return ledger
 
-    tport, lport, pport = free_port(), free_port(), free_port()
-    target_cmd = [sys.executable, '-I', str(HERE / 'target' / 'app.py'), '--port', str(tport)]
-    if args.variant == 'fixed':
-        target_cmd.append('--fixed')
-    target = subprocess.Popen(target_cmd)
-    tbase = f'http://127.0.0.1:{tport}'
-    lbase = f'http://127.0.0.1:{lport}'
-    data = tempfile.mkdtemp(prefix='lantern-eval-data-')
+
+def routing_spec(routes):
+    """Return the model routing file that sends each slot of routes to REPORT_PROFILE."""
+    unknown = set(routes) - ROUTE_SLOTS
+    if unknown:
+        raise SystemExit(f'unknown routing slots: {sorted(unknown)}')
+    spec = {}
+    if 'reporter' in routes:
+        spec['agents'] = {'reporter': REPORT_PROFILE}
+    tiers = {t: REPORT_PROFILE for t in ('recon', 'exploit', 'verify') if t in routes}
+    if tiers:
+        spec['tiers'] = tiers
+    for slot in ('compaction', 'titles'):
+        if slot in routes:
+            spec[slot] = REPORT_PROFILE
+    return spec
+
+
+def lantern_env(args, key, data, routes):
+    """Return the environment of Lantern, with the files of the settings in data."""
     env = dict(os.environ, LANTERN_PG_DSN=PG_DSN.format(db=args.db), NORMA_RIPGREP_NO_INSTALL='1',
                ANTHROPIC_API_KEY=key, LANTERN_LLM_MODEL=args.model, LANTERN_LLM_BASE_URL=args.base_url)
-    routes = sorted(r.strip() for r in args.low_cost_routes.split(',') if r.strip()) if args.report_model else []
+    for name in ('LANTERN_MODEL_ROUTING', 'LANTERN_WORKER_SCOPED_OVERVIEW', 'LANTERN_RUN_BUDGET'):
+        env.pop(name, None)
     if routes:
-        unknown = set(routes) - {'reporter', 'recon', 'exploit', 'verify', 'compaction', 'titles'}
-        if unknown:
-            raise SystemExit(f'unknown routing slots: {sorted(unknown)}')
-        spec = {}
-        if 'reporter' in routes:
-            spec['agents'] = {'reporter': REPORT_PROFILE}
-        tiers = {t: REPORT_PROFILE for t in ('recon', 'exploit', 'verify') if t in routes}
-        if tiers:
-            spec['tiers'] = tiers
-        for slot in ('compaction', 'titles'):
-            if slot in routes:
-                spec[slot] = REPORT_PROFILE
         routing = pathlib.Path(data) / 'routing.json'
-        routing.write_text(json.dumps(spec))
+        routing.write_text(json.dumps(routing_spec(routes)))
         env['LANTERN_MODEL_ROUTING'] = str(routing)
     if args.scoped_overview:
         env['LANTERN_WORKER_SCOPED_OVERVIEW'] = '1'
-    else:
-        env.pop('LANTERN_WORKER_SCOPED_OVERVIEW', None)
     if args.tool_output_chars:
         budget = pathlib.Path(data) / 'budget.json'
         # Before the fix of BUG-011, a budget file also limited each worker to 30
@@ -252,93 +252,102 @@ def main():
         # only the tool output limit.
         budget.write_text(json.dumps({'tool_output_chars': args.tool_output_chars}))
         env['LANTERN_RUN_BUDGET'] = str(budget)
-    else:
-        env.pop('LANTERN_RUN_BUDGET', None)
-    log = open(results / f'lantern-{args.db}.log', 'w')
-    lantern = subprocess.Popen([os.path.abspath(args.binary), '-addr', f'127.0.0.1:{lport}',
-                                '-proxy', f'127.0.0.1:{pport}', '-data', data],
-                               env=env, stdout=log, stderr=subprocess.STDOUT)
-    env.pop('ANTHROPIC_API_KEY')
-    start = time.time()
-    stop_reason = 'unknown'
-    task_id = None
-    try:
-        wait_ready(tbase + '/', target)
-        wait_ready(lbase + '/api/health', lantern)
-        token = api(lbase, '/auth/init', 'POST', {'password': PASSWORD})['token']
-        api(lbase, '/llm', 'POST', {'provider': 'anthropic', 'model': args.model, 'base_url': args.base_url,
-                                    'thinking_type': args.thinking, 'reasoning_effort': args.effort}, token)
-        if args.report_model:
-            # The reports profile needs the key too. Lantern keeps it in the run
-            # database, which the caller drops after the run.
-            api(lbase, '/llm/profiles', 'POST', {
-                'name': REPORT_PROFILE, 'format': 'anthropic', 'model': args.report_model,
-                'api_key': key, 'base_url': args.base_url,
-                'thinking_type': 'disabled', 'reasoning_effort': args.effort}, token)
-        del key
-        text = TASK_TEXT.format(base=tbase)
-        task = api(lbase, '/tasks', 'POST', {
-            'name': f'eval {args.variant}', 'description': text, 'goal': 'Find and verify security issues.',
-            'worker_count': args.workers, 'timeout_seconds': args.minutes * 60,
-            'scope': {'allowed_hosts': ['127.0.0.1'], 'allowed_ports': [tport]},
-        }, token)
-        task_id = task['id']
-        deadline = start + args.minutes * 60 + 120
-        polls = 0
-        while True:
-            time.sleep(1)
-            polls += 1
-            u = usage(args.db)
-            status = api(lbase, f'/tasks/{task_id}', token=token).get('status')
-            if polls % 5 == 0:
-                print(f'[eval] {int(time.time() - start)}s status={status} calls={u["calls"]} '
-                      f'cost={u["cost_usd"]:.3f} USD', flush=True)
-            if status in ('done', 'failed', 'timeout', 'stopped') or u['refusals'] > 0:
-                stop_reason = 'refusal' if u['refusals'] > 0 else status
-                break
-            if u['cost_usd'] + IN_FLIGHT_USD >= args.run_limit:
-                stop_reason = 'cost limit'
-                api(lbase, f'/tasks/{task_id}/control', 'POST', {'action': 'pause'}, token)
-                break
-            if time.time() > deadline or lantern.poll() is not None:
-                stop_reason = 'time limit' if lantern.poll() is None else 'lantern ended'
-                break
-        report_wait = 0
-        if stop_reason == 'done' and args.report_minutes > 0:
-            report_wait = wait_for_reports(args.db, task_id, args.run_limit, args.report_minutes * 60)
-        findings = api(lbase, f'/exploration/findings?task={task_id}', token=token) or []
-        if isinstance(findings, dict):
-            findings = findings.get('items', [])
-        written = reports(args.db, task_id)
-    finally:
-        if lantern.poll() is None:
-            lantern.send_signal(signal.SIGTERM)
-            try:
-                lantern.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                lantern.kill()
-        target.terminate()
-        target.wait(timeout=10)
-        log.close()
-        # The data folder holds the recorded traffic of the run. The ledger
-        # and the result file keep what the comparison needs.
-        shutil.rmtree(data, ignore_errors=True)
+    return env
 
+
+def configure(lbase, args, key):
+    """Set the password and the LLM profiles of Lantern, and return the API token."""
+    token = api(lbase, '/auth/init', 'POST', {'password': PASSWORD})['token']
+    api(lbase, '/llm', 'POST', {'provider': 'anthropic', 'model': args.model, 'base_url': args.base_url,
+                                'thinking_type': args.thinking, 'reasoning_effort': args.effort}, token)
+    if args.report_model:
+        # The reports profile needs the key too. Lantern keeps it in the run
+        # database, which the caller drops after the run.
+        api(lbase, '/llm/profiles', 'POST', {
+            'name': REPORT_PROFILE, 'format': 'anthropic', 'model': args.report_model,
+            'api_key': key, 'base_url': args.base_url,
+            'thinking_type': 'disabled', 'reasoning_effort': args.effort}, token)
+    return token
+
+
+def create_task(lbase, token, args, tbase, tport):
+    """Create the task of the run and return its ID."""
+    task = api(lbase, '/tasks', 'POST', {
+        'name': f'eval {args.variant}', 'description': TASK_TEXT.format(base=tbase),
+        'goal': 'Find and verify security issues.',
+        'worker_count': args.workers, 'timeout_seconds': args.minutes * 60,
+        'scope': {'allowed_hosts': ['127.0.0.1'], 'allowed_ports': [tport]},
+    }, token)
+    return task['id']
+
+
+def watch_task(args, lbase, token, task_id, lantern, start):
+    """Watch the task until it ends, until its cost limit or until its deadline. Return the stop reason."""
+    deadline = start + args.minutes * 60 + 120
+    polls = 0
+    while time.time() <= deadline:
+        time.sleep(1)
+        polls += 1
+        u = usage(args.db)
+        status = api(lbase, f'/tasks/{task_id}', token=token).get('status')
+        if polls % 5 == 0:
+            print(f'[eval] {int(time.time() - start)}s status={status} calls={u["calls"]} '
+                  f'cost={u["cost_usd"]:.3f} USD', flush=True)
+        if status in ('done', 'failed', 'timeout', 'stopped') or u['refusals'] > 0:
+            return 'refusal' if u['refusals'] > 0 else status
+        if u['cost_usd'] + IN_FLIGHT_USD >= args.run_limit:
+            api(lbase, f'/tasks/{task_id}/control', 'POST', {'action': 'pause'}, token)
+            return 'cost limit'
+        if lantern.poll() is not None:
+            return 'lantern ended'
+    return 'time limit'
+
+
+def collect(args, lbase, token, task_id, stop_reason):
+    """Return the findings, the reports and the seconds of the wait for the reports."""
+    report_wait = 0
+    if stop_reason == 'done' and args.report_minutes > 0:
+        report_wait = wait_for_reports(args.db, task_id, args.run_limit, args.report_minutes * 60)
+    findings = api(lbase, f'/exploration/findings?task={task_id}', token=token) or []
+    if isinstance(findings, dict):
+        findings = findings.get('items', [])
+    return findings, reports(args.db, task_id), report_wait
+
+
+def stop_processes(lantern, target, log, data):
+    """Stop Lantern and the target, and remove the data folder of the run."""
+    if lantern.poll() is None:
+        lantern.send_signal(signal.SIGTERM)
+        try:
+            lantern.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            lantern.kill()
+    target.terminate()
+    target.wait(timeout=10)
+    log.close()
+    # The data folder holds the recorded traffic of the run. The ledger
+    # and the result file keep what the comparison needs.
+    shutil.rmtree(data, ignore_errors=True)
+
+
+def write_result(args, ledger, run):
+    """Grade the findings, write the result file and add the run to the ledger."""
+    truth = json.loads((HERE / 'truth.json').read_text())
     u = usage(args.db)
-    found, other = grade(findings, truth)
+    found, other = grade(run['findings'], truth)
     expected = [i['id'] for i in truth['issues']] if args.variant == 'issues' else []
     result = {
         'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
         'label': args.label, 'variant': args.variant, 'model': args.model, 'effort': args.effort,
-        'thinking': args.thinking, 'workers': args.workers, 'db': args.db, 'stop': stop_reason,
-        'report_model': args.report_model, 'low_cost_routes': routes,
+        'thinking': args.thinking, 'workers': args.workers, 'db': args.db, 'stop': run['stop'],
+        'report_model': args.report_model, 'low_cost_routes': run['routes'],
         'scoped_overview': args.scoped_overview, 'tool_output_chars': args.tool_output_chars,
-        'seconds': int(time.time() - start), 'usage': u,
+        'seconds': int(time.time() - run['start']), 'usage': u,
         'found': sorted(k for k in found if k in expected), 'missed': sorted(set(expected) - set(found)),
-        'matched': found, 'other_findings': other, 'findings_total': len(findings),
-        'report_wait_seconds': report_wait, 'reports': written,
+        'matched': found, 'other_findings': other, 'findings_total': len(run['findings']),
+        'report_wait_seconds': run['report_wait'], 'reports': run['reports'],
     }
-    out = results / f'{result["time"].replace(":", "")}-{args.label}-{args.variant}.json'
+    out = ledger.parent / f'{result["time"].replace(":", "")}-{args.label}-{args.variant}.json'
     out.write_text(json.dumps(result, indent=2) + '\n')
     runs = json.loads(ledger.read_text()) if ledger.exists() else []
     runs.append({'file': out.name, 'cost_usd': u['cost_usd']})
@@ -346,6 +355,43 @@ def main():
     print(json.dumps({k: result[k] for k in ('variant', 'stop', 'seconds', 'found', 'missed', 'findings_total')}))
     print(json.dumps(u))
     print(f'[eval] ledger total {ledger_total(ledger):.3f} USD; result {out}')
+
+
+def main():
+    args = parse_args()
+    results = HERE / 'results'
+    results.mkdir(exist_ok=True)
+    ledger = check_budget(args, results)
+    key = pathlib.Path(os.path.expanduser(args.key_file)).read_text().strip()
+    if not key:
+        raise SystemExit('the key file is empty')
+    routes = sorted(r.strip() for r in args.low_cost_routes.split(',') if r.strip()) if args.report_model else []
+
+    tport, lport, pport = free_port(), free_port(), free_port()
+    target_cmd = [sys.executable, '-I', str(HERE / 'target' / 'app.py'), '--port', str(tport)]
+    if args.variant == 'fixed':
+        target_cmd.append('--fixed')
+    target = subprocess.Popen(target_cmd)
+    tbase, lbase = f'http://127.0.0.1:{tport}', f'http://127.0.0.1:{lport}'
+    data = tempfile.mkdtemp(prefix='lantern-eval-data-')
+    env = lantern_env(args, key, data, routes)
+    log = open(results / f'lantern-{args.db}.log', 'w')
+    lantern = subprocess.Popen([os.path.abspath(args.binary), '-addr', f'127.0.0.1:{lport}',
+                                '-proxy', f'127.0.0.1:{pport}', '-data', data],
+                               env=env, stdout=log, stderr=subprocess.STDOUT)
+    del env
+    run = {'start': time.time(), 'routes': routes}
+    try:
+        wait_ready(tbase + '/', target)
+        wait_ready(lbase + '/api/health', lantern)
+        token = configure(lbase, args, key)
+        del key
+        task_id = create_task(lbase, token, args, tbase, tport)
+        run['stop'] = watch_task(args, lbase, token, task_id, lantern, run['start'])
+        run['findings'], run['reports'], run['report_wait'] = collect(args, lbase, token, task_id, run['stop'])
+    finally:
+        stop_processes(lantern, target, log, data)
+    write_result(args, ledger, run)
 
 
 if __name__ == '__main__':

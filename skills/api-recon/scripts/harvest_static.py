@@ -159,6 +159,95 @@ def extract_routes(js_text):
     return r
 
 # ---- main -------------------------------------------------------------------
+def read_text(path):
+    """Return the text of a downloaded file, or "" when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read()
+    except OSError as err:
+        print(f"[!] cannot read {path}: {err}", file=sys.stderr)
+        return ""
+
+
+def make_downloader(jsdir, ua, have):
+    """Return a function that downloads one JS URL into jsdir and records it in have."""
+    def dl(url):
+        fn = os.path.basename(urllib.parse.urlparse(url).path)
+        if not fn.endswith(".js"): return None
+        lp = os.path.join(jsdir, fn)
+        if url in have: return have[url]
+        data, st = fetch(url, binary=True, user_agent_value=ua)
+        if st == 200 and data and not data[:15].lstrip().startswith(b"<"):
+            open(lp, "wb").write(data); have[url] = lp; return lp
+        return None
+    return dl
+
+
+def seed_scripts(base, html):
+    """Return the absolute URLs of the scripts that the HTML references."""
+    srcs = set(re.findall(r'<script[^>]+src="([^"]+\.js[^"]*)"', html))
+    srcs |= set(re.findall(r'(?:src|href)="([^"]*\.js)"', html))
+    return {s if s.startswith("http") else urllib.parse.urljoin(base, s) for s in srcs}
+
+
+def expand_chunks(base, have, dl):
+    """Download the chunks that the manifests reference, for up to 6 rounds."""
+    seen_urls = set(have.keys()); frontier = list(have.values())
+    for rounds in range(1, 7):
+        if not frontier:
+            return
+        new_urls = set()
+        for lp in frontier:
+            for cu in chunk_urls(base, read_text(lp)):
+                if cu not in seen_urls: new_urls.add(cu)
+        seen_urls |= new_urls
+        if not new_urls:
+            return
+        print(f"[*] round {rounds}: {len(new_urls)} new chunk urls from manifest")
+        before = set(have.values())
+        with ThreadPoolExecutor(max_workers=24) as ex:
+            list(ex.map(dl, new_urls))
+        frontier = [p for p in have.values() if p not in before]
+
+
+def retry_missing(base, have, dl):
+    """Download once more each manifest chunk that failed, and return all manifest chunks."""
+    all_manifest = set()
+    for lp in list(have.values()):
+        all_manifest |= chunk_urls(base, read_text(lp))
+    missing = [u for u in all_manifest if u not in have]
+    if missing:
+        with ThreadPoolExecutor(max_workers=24) as ex:
+            list(ex.map(dl, missing))
+        still = [u for u in all_manifest if u not in have]
+        print(f"[*] manifest chunks: {len(all_manifest)} | downloaded {len(have)} | "
+              f"unreachable {len(still)} (CSS-only / undeployed)")
+    return all_manifest
+
+
+def write_results(outdir, have, all_manifest):
+    """Extract the endpoints and routes from each downloaded file and write the lists."""
+    api, other, routes = set(), set(), set()
+    for lp in have.values():
+        txt = read_text(lp)
+        if not txt:
+            continue
+        a, o = extract_endpoints(txt); api |= a; other |= o
+        routes |= extract_routes(txt)
+
+    def dump(name, items):
+        path = os.path.join(outdir, name)
+        open(path, "w").write("\n".join(sorted(items)))
+        return path
+    dump("api_static.txt", api)
+    dump("paths_other.txt", other)
+    dump("routes.txt", routes)
+    dump("chunkmap.txt", sorted(os.path.basename(u) for u in all_manifest))
+    print(f"[+] api endpoints: {len(api)}  (api_static.txt)")
+    print(f"[+] other paths:   {len(other)} (paths_other.txt)")
+    print(f"[+] route paths:   {len(routes)} (routes.txt)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("base"); ap.add_argument("outdir")
@@ -172,84 +261,17 @@ def main():
     print(f"[*] entry: {base}")
     html, status = fetch(base, user_agent_value=ua)
     open(os.path.join(outdir, "index.html"), "w").write(html)
-    origin = origin_of(base)
-
-    # initial scripts from HTML
-    srcs = set(re.findall(r'<script[^>]+src="([^"]+\.js[^"]*)"', html))
-    srcs |= set(re.findall(r'(?:src|href)="([^"]*\.js)"', html))
-    seed = set()
-    for s in srcs:
-        seed.add(s if s.startswith("http") else urllib.parse.urljoin(base, s))
+    seed = seed_scripts(base, html)
     print(f"[*] {len(seed)} scripts referenced in HTML")
 
     have = {}  # url -> local path
-    def dl(url):
-        fn = os.path.basename(urllib.parse.urlparse(url).path)
-        if not fn.endswith(".js"): return None
-        lp = os.path.join(jsdir, fn)
-        if url in have: return have[url]
-        data, st = fetch(url, binary=True, user_agent_value=ua)
-        if st == 200 and data and not data[:15].lstrip().startswith(b"<"):
-            open(lp, "wb").write(data); have[url] = lp; return lp
-        return None
-
+    dl = make_downloader(jsdir, ua, have)
     with ThreadPoolExecutor(max_workers=20) as ex:
         list(ex.map(dl, seed))
-
-    # iteratively expand via chunk manifests (chunks reference more chunks)
-    seen_urls = set(have.keys()); frontier = list(have.values())
-    rounds = 0
-    while frontier and rounds < 6:
-        rounds += 1
-        new_urls = set()
-        for lp in frontier:
-            try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-            except: continue
-            for cu in chunk_urls(base, txt):
-                if cu not in seen_urls: new_urls.add(cu)
-        seen_urls |= new_urls
-        if not new_urls: break
-        print(f"[*] round {rounds}: {len(new_urls)} new chunk urls from manifest")
-        before = set(have.values())
-        with ThreadPoolExecutor(max_workers=24) as ex:
-            list(ex.map(dl, new_urls))
-        frontier = [p for p in have.values() if p not in before]
-
-    # retry-once any manifest chunk that 404'd (transient failures are real)
-    all_manifest = set()
-    for lp in list(have.values()):
-        try: all_manifest |= chunk_urls(base, open(lp, encoding="utf-8", errors="ignore").read())
-        except: pass
-    missing = [u for u in all_manifest if u not in have]
-    if missing:
-        with ThreadPoolExecutor(max_workers=24) as ex:
-            list(ex.map(dl, missing))
-        still = [u for u in all_manifest if u not in have]
-        print(f"[*] manifest chunks: {len(all_manifest)} | downloaded {len(have)} | "
-              f"unreachable {len(still)} (CSS-only / undeployed)")
-
+    expand_chunks(base, have, dl)
+    all_manifest = retry_missing(base, have, dl)
     print(f"[+] total JS downloaded: {len(have)}")
-
-    # extract from everything
-    api, other, routes = set(), set(), set()
-    for lp in have.values():
-        try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-        except: continue
-        a, o = extract_endpoints(txt); api |= a; other |= o
-        routes |= extract_routes(txt)
-
-    def dump(name, items):
-        path = os.path.join(outdir, name)
-        open(path, "w").write("\n".join(sorted(items)))
-        return path
-    dump("api_static.txt", api)
-    dump("paths_other.txt", other)
-    dump("routes.txt", routes)
-    dump("chunkmap.txt", sorted(os.path.basename(u) for u in all_manifest))
-
-    print(f"[+] api endpoints: {len(api)}  (api_static.txt)")
-    print(f"[+] other paths:   {len(other)} (paths_other.txt)")
-    print(f"[+] route paths:   {len(routes)} (routes.txt)")
+    write_results(outdir, have, all_manifest)
     print(f"[+] outdir: {outdir}")
     print("\n[next] reverse the 3 gate facts (see reference.md), fill config.json, "
           "then: node runtime_harvest.js config.json")

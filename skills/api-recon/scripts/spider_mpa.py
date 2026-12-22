@@ -138,7 +138,8 @@ def main():
         if not html: continue
         p = Page()
         try: p.feed(html)
-        except Exception: pass
+        except Exception as err:  # a malformed page keeps the links that the parser read before the error
+            print(f"[!] cannot parse {url}: {err}", file=sys.stderr)
         links.add(url.replace(origin, "") or "/")
         for f in p.forms:
             act = urllib.parse.urljoin(url, f["action"] or url)
