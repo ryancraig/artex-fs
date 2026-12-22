@@ -15,6 +15,7 @@ import (
 
 	"github.com/infrashift/lantern/agent"
 	pgdb "github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/traffic"
 )
 
@@ -58,23 +59,45 @@ func (s *Server) startTaskArchiveWorker() {
 		return
 	}
 	s.archiveWG.Add(1)
-	go func() {
-		defer s.archiveWG.Done()
-		ticker := time.NewTicker(taskArchivePollInterval)
-		defer ticker.Stop()
-		for {
-			if err := s.runOneTaskArchiveJob(); err != nil {
-				log.Printf("[task-archive] worker: %v", err)
-			}
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-s.archiveWake:
-			case <-ticker.C:
-			}
-		}
-	}()
+	go s.runTaskArchiveWorker()
 	s.notifyTaskArchiveWorker()
+}
+
+// runTaskArchiveWorker runs archive jobs until the server context ends. It
+// runs one job, then waits for a wake signal or the next poll tick.
+func (s *Server) runTaskArchiveWorker() {
+	defer s.archiveWG.Done()
+	ticker := time.NewTicker(taskArchivePollInterval)
+	defer ticker.Stop()
+	for running := true; running; {
+		if err := s.runOneTaskArchiveJob(); err != nil {
+			log.Printf("[task-archive] worker: %v", err)
+		}
+		select {
+		case <-s.ctx.Done():
+			running = false
+		case <-s.archiveWake:
+		case <-ticker.C:
+		}
+	}
+}
+
+// archiveProgress saves the step and the percent of an archive job. A
+// failed write goes to the log, because the job can continue without it.
+func (s *Server) archiveProgress(jobID int64, step string, percent int) {
+	assert.That(step != "" && percent >= 0 && percent <= 100, "archive progress needs a step and a percent in 0..100")
+	if err := s.m.pg.UpdateTaskArchiveProgress(jobID, step, percent); err != nil {
+		log.Printf("[task-archive] job %d: save progress %s: %v", jobID, step, err)
+	}
+}
+
+// archiveWarning logs a warning of a completed archive and adds it to the
+// archive row.
+func (s *Server) archiveWarning(jobID int64, taskID, warning string) {
+	log.Printf("[task-archive] task %s: %s", taskID, warning)
+	if err := s.m.pg.AppendTaskArchiveWarning(jobID, warning); err != nil {
+		log.Printf("[task-archive] job %d: save warning: %v", jobID, err)
+	}
 }
 
 func (s *Server) notifyTaskArchiveWorker() {
@@ -109,11 +132,14 @@ func (s *Server) runOneTaskArchiveJob() error {
 		}
 		return fmt.Errorf("archive job %d (%s): %w", job.ID, job.State, runErr)
 	}
-	// Drain another queued item without waiting for the periodic poll.
+	// Run the next queued item now. Do not wait for the next poll.
 	s.notifyTaskArchiveWorker()
 	return nil
 }
 
+// archiveTask moves a task into a cold archive package. A failure can occur
+// before the commit. Then the deferred steps put back the traffic, the
+// package file, the staged files, and the delete barrier, in that order.
 func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	taskID := strconv.FormatInt(job.TaskID, 10)
 	if !s.beginTaskDelete(taskID) {
@@ -125,23 +151,11 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			s.abortTaskDelete(taskID)
 		}
 	}()
-	s.cancelTaskChat(taskID, agent.AbortTaskDeleted)
-	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
-	defer cancel()
-	if err := s.waitTaskQuiescent(drainCtx, taskID); err != nil {
-		return errors.New("task still has running agents; pause it first and retry the archive")
-	}
-	if err := s.drainTaskSideQuestions(drainCtx, taskID); err != nil {
-		return err
-	}
-	task, err := s.m.pg.GetTask(job.TaskID)
+	task, err := s.quiesceTaskForArchive(job, taskID)
 	if err != nil {
 		return err
 	}
-	if task == nil {
-		return pgdb.ErrTaskArchiveNotFound
-	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
+	s.archiveProgress(job.ID, "stage_files", 10)
 	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
 	if err != nil {
 		return err
@@ -151,112 +165,145 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			runErr = errors.Join(runErr, fileStage.rollback())
 		}
 	}()
-	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
-	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
-		return err
-	}
-	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
+	snapshot, err := s.snapshotTaskArchive(job, task, fileStage.payload)
 	if err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
+	archivePath := taskArchivePath(s.m.dir, job.ID, taskID)
+	s.archiveProgress(job.ID, "compress", 50)
+	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if !committed {
+			removeArchiveFile(archivePath)
+		}
+	}()
+	trafficStage, err := s.stageArchiveTraffic(job, snapshot)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if !committed && trafficStage != nil {
+			runErr = errors.Join(runErr, trafficStage.Rollback())
+		}
+	}()
+	s.archiveProgress(job.ID, "compact_database", 78)
+	if completeErr := s.m.pg.CompleteTaskArchive(job.ID, snapshot, archivePath, checksum, originalSize, compressedSize); completeErr != nil {
+		return completeErr
+	}
+	committed = true
+	s.finishTaskArchive(job, taskID, trafficStage, fileStage)
+	return nil
+}
+
+// quiesceTaskForArchive stops the chat and waits until no agent of the task
+// runs. It gives the task row.
+func (s *Server) quiesceTaskForArchive(job *pgdb.TaskArchive, taskID string) (*pgdb.Task, error) {
+	s.cancelTaskChat(taskID, agent.AbortTaskDeleted)
+	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
+	defer cancel()
+	if err := s.waitTaskQuiescent(drainCtx, taskID); err != nil {
+		return nil, errors.New("task still has running agents; pause it first and retry the archive")
+	}
+	if err := s.drainTaskSideQuestions(drainCtx, taskID); err != nil {
+		return nil, err
+	}
+	task, err := s.m.pg.GetTask(job.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	if task == nil {
+		return nil, pgdb.ErrTaskArchiveNotFound
+	}
+	return task, nil
+}
+
+// snapshotTaskArchive writes the database rows, the LLM records, the
+// traffic, and the evidence of the task into payload. It gives the snapshot.
+func (s *Server) snapshotTaskArchive(job *pgdb.TaskArchive, task *pgdb.Task, payload string) (*pgdb.TaskArchiveSnapshot, error) {
+	streamPath := filepath.Join(payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
+	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
+		return nil, err
+	}
+	streamFile, err := os.OpenFile(filepath.Clean(streamPath), os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
+	if err != nil {
+		return nil, err
+	}
+	s.archiveProgress(job.ID, "snapshot_database", 20)
 	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamFile)
 	var syncErr error
 	if snapshotErr == nil {
 		syncErr = streamFile.Sync()
 	}
-	closeErr := streamFile.Close()
-	if err := errors.Join(snapshotErr, syncErr, closeErr); err != nil {
-		return err
+	if writeErr := errors.Join(snapshotErr, syncErr, streamFile.Close()); writeErr != nil {
+		return nil, writeErr
 	}
 	if snapshot.ExplorationID != task.ExplorationID {
-		return errors.New("task exploration record changed during the archive snapshot")
+		return nil, errors.New("task exploration record changed during the archive snapshot")
 	}
 	if s.m.traffic != nil && len(snapshot.Hosts) > 0 {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_traffic", 38)
-		trafficCount, err := s.m.traffic.ExportHosts(snapshot.Hosts, filepath.Join(fileStage.payload, "traffic"))
-		if err != nil {
-			return err
+		s.archiveProgress(job.ID, "snapshot_traffic", 38)
+		trafficCount, exportErr := s.m.traffic.ExportHosts(snapshot.Hosts, filepath.Join(payload, "traffic"))
+		if exportErr != nil {
+			return nil, exportErr
 		}
 		snapshot.DataCounts["traffic"] = trafficCount
 	}
-	archivePath := taskArchivePath(s.m.dir, job.ID, taskID)
 	evidenceSnapshots, err := pgdb.ArchiveEvidenceSnapshots(snapshot)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err = s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(fileStage.payload, "evidence")); err != nil {
-		return err
+	if copyErr := s.evidenceStore().CopySnapshots(s.ctx, evidenceSnapshots, filepath.Join(payload, "evidence")); copyErr != nil {
+		return nil, copyErr
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
-	if err != nil {
-		return err
+	return snapshot, nil
+}
+
+// stageArchiveTraffic stages the delete of the traffic hosts that only this
+// task uses. It gives nil when there is nothing to delete.
+func (s *Server) stageArchiveTraffic(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot) (*traffic.HostDeleteStage, error) {
+	if s.m.traffic == nil || len(snapshot.ExclusiveHosts) == 0 {
+		return nil, nil
 	}
-	removePackage := true
-	defer func() {
-		if removePackage {
-			_ = os.Remove(archivePath)
-		}
-	}()
-	var trafficStage *traffic.HostDeleteStage
-	if s.m.traffic != nil && len(snapshot.ExclusiveHosts) > 0 {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_traffic", 68)
-		trafficStage, err = s.m.traffic.StageDeleteHostsExactForArchive(snapshot.ExclusiveHosts, job.ID, job.TaskID)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if !committed {
-				runErr = errors.Join(runErr, trafficStage.Rollback())
-			}
-		}()
-	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
-	if err := s.m.pg.CompleteTaskArchive(job.ID, snapshot, archivePath, checksum, originalSize, compressedSize); err != nil {
-		return err
-	}
-	committed = true
-	removePackage = false
+	s.archiveProgress(job.ID, "compact_traffic", 68)
+	return s.m.traffic.StageDeleteHostsExactForArchive(snapshot.ExclusiveHosts, job.ID, job.TaskID)
+}
+
+// finishTaskArchive cleans the stages after the commit of an archive and
+// removes the task from memory. A failed clean only adds a warning.
+func (s *Server) finishTaskArchive(job *pgdb.TaskArchive, taskID string, trafficStage *traffic.HostDeleteStage, fileStage *taskArchiveFileStage) {
 	if trafficStage != nil {
 		if err := trafficStage.Commit(); err != nil {
-			warning := "Archive completed, but cleaning up the exclusive traffic hot storage failed (the archive package can still be restored): " + err.Error()
-			log.Printf("[task-archive] task %s: %s", taskID, warning)
-			_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
+			s.archiveWarning(job.ID, taskID, "Archive completed, but cleaning up the exclusive traffic hot storage failed (the archive package can still be restored): "+err.Error())
 		}
 	}
 	if err := fileStage.commit(); err != nil {
-		warning := "Archive completed, but cleaning up the staging directory failed: " + err.Error()
-		log.Printf("[task-archive] task %s: %s", taskID, warning)
-		_ = s.m.pg.AppendTaskArchiveWarning(job.ID, warning)
+		s.archiveWarning(job.ID, taskID, "Archive completed, but cleaning up the staging directory failed: "+err.Error())
 	}
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
-	return nil
 }
 
+// restoreTaskArchive unpacks the package of a cold archive and restores the
+// task from it.
 func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err := validateArchivePath(s.m.dir, job.ArchivePath); err != nil {
 		return err
 	}
-	// A prior attempt may have committed PostgreSQL and files, then failed only
-	// while consuming the package. Finish that cleanup without replaying rows.
+	// A previous try can commit PostgreSQL and the files, and then fail only
+	// when it uses up the package. Finish that clean step, and do not write
+	// the rows again.
 	if restored, err := s.m.pg.IsTaskArchiveRestored(job.ID); err != nil {
 		return err
 	} else if restored {
-		if err := os.Remove(job.ArchivePath); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
-			return err
-		}
-		s.loadRestoredTask(job.TaskID)
-		return nil
+		return s.completeTaskArchiveRestore(job)
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "verify_package", 10)
+	s.archiveProgress(job.ID, "verify_package", 10)
 	restoreParent := filepath.Join(taskArchiveRoot(s.m.dir), ".restore")
 	if err := os.MkdirAll(restoreParent, archiveDirMode); err != nil {
 		return err
@@ -265,17 +312,21 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(extracted) }()
-	if err := extractTaskArchivePackage(job.ArchivePath, job.SHA256, extracted); err != nil {
-		return err
+	defer func() {
+		if removeErr := os.RemoveAll(extracted); removeErr != nil {
+			log.Printf("[task-archive] job %d: remove extract folder: %v", job.ID, removeErr)
+		}
+	}()
+	if extractErr := extractTaskArchivePackage(job.ArchivePath, job.SHA256, extracted); extractErr != nil {
+		return extractErr
 	}
-	manifestRaw, err := os.ReadFile(filepath.Join(extracted, "manifest.json"))
+	manifestRaw, err := os.ReadFile(filepath.Clean(filepath.Join(extracted, "manifest.json")))
 	if err != nil {
 		return err
 	}
 	var snapshot pgdb.TaskArchiveSnapshot
-	if err := json.Unmarshal(manifestRaw, &snapshot); err != nil {
-		return err
+	if decodeErr := json.Unmarshal(manifestRaw, &snapshot); decodeErr != nil {
+		return decodeErr
 	}
 	if snapshot.TaskID != job.TaskID || !pgdb.IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return pgdb.ErrTaskArchiveFormatMismatch
@@ -292,6 +343,19 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	})
 }
 
+// completeTaskArchiveRestore removes the used package, marks the restore as
+// complete, and loads the restored task.
+func (s *Server) completeTaskArchiveRestore(job *pgdb.TaskArchive) error {
+	if err := os.Remove(job.ArchivePath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
+		return err
+	}
+	s.loadRestoredTask(job.TaskID)
+	return nil
+}
+
 type taskArchiveRestoreHook struct {
 	server    *Server
 	job       *pgdb.TaskArchive
@@ -303,33 +367,25 @@ func (h taskArchiveRestoreHook) AfterInstall() error {
 	return h.server.restoreTaskArchivePayload(h.job, h.snapshot, h.extracted)
 }
 
+// restoreTaskArchivePayload restores the traffic, the files, and the rows of
+// an extracted package. If the rows fail, the files go back.
 func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {
-	var err error
-	var llmRecordsFile *os.File
-	relative, hasStreamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if len(snapshot.StreamedTables) > 0 &&
-		(snapshot.FormatVersion < 2 || !hasStreamedLLMRecords || len(snapshot.StreamedTables) != 1 ||
-			relative != pgdb.TaskArchiveLLMRecordsPath) {
-		return pgdb.ErrTaskArchiveFormatMismatch
+	llmRecordsFile, err := openArchiveLLMRecords(snapshot, extracted)
+	if err != nil {
+		return err
 	}
-	if hasStreamedLLMRecords {
-		llmRecordsFile, err = os.Open(filepath.Join(extracted, filepath.FromSlash(relative)))
-		if err != nil {
-			return err
+	defer func() {
+		if llmRecordsFile != nil {
+			runErr = errors.Join(runErr, llmRecordsFile.Close())
 		}
-		defer func() {
-			if llmRecordsFile != nil {
-				_ = llmRecordsFile.Close()
-			}
-		}()
-	}
+	}()
 	if s.m.traffic != nil {
-		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_traffic", 35)
-		if _, err := s.m.traffic.ImportArchive(filepath.Join(extracted, "traffic")); err != nil {
-			return err
+		s.archiveProgress(job.ID, "restore_traffic", 35)
+		if _, importErr := s.m.traffic.ImportArchive(filepath.Join(extracted, "traffic")); importErr != nil {
+			return importErr
 		}
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_files", 55)
+	s.archiveProgress(job.ID, "restore_files", 55)
 	files, err := installTaskArchiveFiles(s.m.dir, extracted, strconv.FormatInt(job.TaskID, 10), job.ID)
 	if err != nil {
 		return err
@@ -340,44 +396,62 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 			runErr = errors.Join(runErr, files.rollback())
 		}
 	}()
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)
-	var warnings []string
-	if llmRecordsFile != nil {
-		warnings, err = s.m.pg.RestoreTaskArchiveWithLLMRecords(
-			job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile,
-		)
-		closeErr := llmRecordsFile.Close()
-		llmRecordsFile = nil
-		err = errors.Join(err, closeErr)
-	} else {
-		warnings, err = s.m.pg.RestoreTaskArchive(job.ID, snapshot, job.RemainingTimeoutSeconds)
-	}
+	s.archiveProgress(job.ID, "restore_database", 70)
+	warnings, err := s.restoreArchiveRows(job, snapshot, llmRecordsFile)
+	llmRecordsFile = nil // restoreArchiveRows closed it
 	if err != nil {
 		return err
 	}
+	s.recordRestoreWarnings(job, snapshot, warnings)
+	databaseRestored = true
+	if commitErr := files.commit(); commitErr != nil {
+		return commitErr
+	}
+	s.archiveProgress(job.ID, "consume_package", 95)
+	return s.completeTaskArchiveRestore(job)
+}
+
+// openArchiveLLMRecords checks the streamed tables of snapshot and opens the
+// streamed LLM records file. It gives nil when the package has no such file.
+func openArchiveLLMRecords(snapshot *pgdb.TaskArchiveSnapshot, extracted string) (*os.File, error) {
+	relative, hasStreamedLLMRecords := snapshot.StreamedTables["llm_records"]
+	if len(snapshot.StreamedTables) > 0 &&
+		(snapshot.FormatVersion < 2 || !hasStreamedLLMRecords || len(snapshot.StreamedTables) != 1 ||
+			relative != pgdb.TaskArchiveLLMRecordsPath) {
+		return nil, pgdb.ErrTaskArchiveFormatMismatch
+	}
+	if !hasStreamedLLMRecords {
+		return nil, nil
+	}
+	return os.Open(filepath.Clean(filepath.Join(extracted, filepath.FromSlash(relative))))
+}
+
+// restoreArchiveRows restores the database rows of snapshot. When
+// llmRecordsFile is not nil, it reads the LLM records from it and closes it.
+func (s *Server) restoreArchiveRows(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, llmRecordsFile *os.File) ([]string, error) {
+	if llmRecordsFile == nil {
+		return s.m.pg.RestoreTaskArchive(job.ID, snapshot, job.RemainingTimeoutSeconds)
+	}
+	warnings, err := s.m.pg.RestoreTaskArchiveWithLLMRecords(
+		job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile,
+	)
+	return warnings, errors.Join(err, llmRecordsFile.Close())
+}
+
+// recordRestoreWarnings logs the warnings of a restore and saves them as one
+// activity of the exploration.
+func (s *Server) recordRestoreWarnings(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, warnings []string) {
 	for _, warning := range warnings {
 		log.Printf("[task-archive] restored task %d with warning: %s", job.TaskID, warning)
 	}
-	if len(warnings) > 0 {
-		if _, err := s.m.pg.Exploration(snapshot.ExplorationID).AppendActivity(pgdb.Activity{
-			Worker: "system", Kind: "system", Summary: "Task restore completed, but some links were downgraded", Detail: strings.Join(warnings, "\n"),
-		}); err != nil {
-			log.Printf("[task-archive] persist restore warnings for task %d: %v", job.TaskID, err)
-		}
+	if len(warnings) == 0 {
+		return
 	}
-	databaseRestored = true
-	if err := files.commit(); err != nil {
-		return err
+	if _, err := s.m.pg.Exploration(snapshot.ExplorationID).AppendActivity(pgdb.Activity{
+		Worker: "system", Kind: "system", Summary: "Task restore completed, but some links were downgraded", Detail: strings.Join(warnings, "\n"),
+	}); err != nil {
+		log.Printf("[task-archive] persist restore warnings for task %d: %v", job.TaskID, err)
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "consume_package", 95)
-	if err := os.Remove(job.ArchivePath); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
-		return err
-	}
-	s.loadRestoredTask(job.TaskID)
-	return nil
 }
 
 func (s *Server) loadRestoredTask(taskID int64) {
@@ -410,15 +484,15 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) error {
 	if err := validateArchivePath(s.m.dir, job.ArchivePath); err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_package_delete", 35)
+	s.archiveProgress(job.ID, "stage_package_delete", 35)
 	staged, moved, err := stageTaskArchivePackageDelete(job.ArchivePath, job.ID)
 	if err != nil {
 		return err
 	}
-	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "delete_metadata", 70)
-	if err := s.m.pg.DeleteTaskArchiveStub(job.ID); err != nil {
+	s.archiveProgress(job.ID, "delete_metadata", 70)
+	if err = s.m.pg.DeleteTaskArchiveStub(job.ID); err != nil {
 		if moved {
-			_ = os.Rename(staged, job.ArchivePath)
+			s.unstageTaskArchivePackageDelete(job, staged)
 		}
 		return err
 	}
@@ -428,6 +502,15 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) error {
 		}
 	}
 	return nil
+}
+
+// unstageTaskArchivePackageDelete puts a staged package file back after a
+// failed delete. A failure goes to the log, and the recovery at the next start
+// tries again.
+func (s *Server) unstageTaskArchivePackageDelete(job *pgdb.TaskArchive, staged string) {
+	if err := os.Rename(staged, job.ArchivePath); err != nil {
+		log.Printf("[task-archive] archive %d: put back the package after a failed delete: %v", job.ID, err)
+	}
 }
 
 func validateArchivePath(dataDir, candidate string) error {
@@ -450,8 +533,8 @@ func validateArchivePath(dataDir, candidate string) error {
 }
 
 func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+	page := atoiDefault(r.URL.Query().Get("page"), 0)
+	size := atoiDefault(r.URL.Query().Get("size"), 0)
 	result, err := s.m.pg.ListTaskArchives(r.URL.Query().Get("q"), r.URL.Query().Get("state"), page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -484,8 +567,7 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid task id")
 		return
 	}
-	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchive(numeric)
+	item, err := s.m.pg.QueueTaskArchive(parseInt64Default(id, 0))
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -550,8 +632,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 	}
 	ids = s.orderLiveTaskArchiveBatch(ids)
 	for _, id := range ids {
-		numeric, _ := strconv.ParseInt(id, 10, 64)
-		archive, err := s.m.pg.QueueTaskArchive(numeric)
+		archive, err := s.m.pg.QueueTaskArchive(parseInt64Default(id, 0))
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()
@@ -669,32 +750,12 @@ func (s *Server) orderColdTaskArchiveBatch(ids []int64, restore bool) []int64 {
 	return ordered
 }
 
-// topoTaskIDs orders source->dependent for restore and dependent->source for
-// archive/delete. Cycles are impossible at creation, but stable fallback keeps a
-// damaged database operable.
+// topoTaskIDs puts ids in order: source before dependent for a restore, and
+// dependent before source for an archive or a delete. A create cannot make a
+// cycle. If a damaged database has one, the ids of the cycle go to the end in
+// their input order, so the batch still runs.
 func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []string {
-	set := map[string]bool{}
-	for _, id := range ids {
-		set[id] = true
-	}
-	adjacency := map[string][]string{}
-	indegree := map[string]int{}
-	for id := range set {
-		indegree[id] = 0
-	}
-	for dependent, sourceIDs := range sources {
-		for _, source := range sourceIDs {
-			if !set[dependent] || !set[source] {
-				continue
-			}
-			from, to := dependent, source
-			if restore {
-				from, to = source, dependent
-			}
-			adjacency[from] = append(adjacency[from], to)
-			indegree[to]++
-		}
-	}
+	adjacency, indegree := taskDependencyGraph(ids, sources, restore)
 	queue := []string{}
 	for _, id := range ids {
 		if indegree[id] == 0 {
@@ -714,14 +775,49 @@ func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []stri
 		}
 	}
 	if len(ordered) != len(ids) {
-		seen := map[string]bool{}
-		for _, id := range ordered {
-			seen[id] = true
-		}
-		for _, id := range ids {
-			if !seen[id] {
-				ordered = append(ordered, id)
+		ordered = appendMissingTaskIDs(ordered, ids)
+	}
+	return ordered
+}
+
+// taskDependencyGraph gives the edges and the in-degrees of the source links
+// between ids. The edge direction follows the order that restore selects.
+func taskDependencyGraph(ids []string, sources map[string][]string, restore bool) (adjacency map[string][]string, indegree map[string]int) {
+	set := map[string]bool{}
+	for _, id := range ids {
+		set[id] = true
+	}
+	adjacency = map[string][]string{}
+	indegree = map[string]int{}
+	for id := range set {
+		indegree[id] = 0
+	}
+	for dependent, sourceIDs := range sources {
+		for _, source := range sourceIDs {
+			if !set[dependent] || !set[source] {
+				continue
 			}
+			from, to := dependent, source
+			if restore {
+				from, to = source, dependent
+			}
+			adjacency[from] = append(adjacency[from], to)
+			indegree[to]++
+		}
+	}
+	return adjacency, indegree
+}
+
+// appendMissingTaskIDs adds to ordered each id of ids that it does not have,
+// in the order of ids.
+func appendMissingTaskIDs(ordered, ids []string) []string {
+	seen := map[string]bool{}
+	for _, id := range ordered {
+		seen[id] = true
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			ordered = append(ordered, id)
 		}
 	}
 	return ordered
