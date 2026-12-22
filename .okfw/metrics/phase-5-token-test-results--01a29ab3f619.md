@@ -86,3 +86,53 @@ Haiku 5.5 wrote each report with all the sections that the reporter prompt asks 
 
 In both runs, the planner judged the goal met before 10 intents ended with no new finding. So no live run started the new stop. A run against the fake API, where no intent finds anything, started it after 12 intents. That task ended as `done` with the stop reason `no_new_findings`.
 
+
+## The three settings that stay off
+
+On 2026-12-22, eight runs on `claude-sonnet-5-5` measured the settings that ADR-0014 keeps off. Each setting had one run on each app, next to a new baseline on the same binary (`a1a4b0c`). The options of `eval/run.py` are `--scoped-overview`, `--tool-output-chars` and `--low-cost-routes`.
+
+- **Scoped overview:** `LANTERN_WORKER_SCOPED_OVERVIEW=1`.
+- **Tool output 10k:** a budget file with `tool_output_chars` 10000. The file also sets `max_turns_per_intent` to 200. A worker with no budget file has no turn limit, but a budget file sets a limit of 30 turns by default.
+- **Routing:** `claude-haiku-5-5` for the reporter agent, the `recon` tier, compaction and titles. The planner, the safety judge and the `exploit` and `verify` tiers stay on Sonnet.
+
+| Run | App | Stop | Seconds | Planted issues found | Other findings | Cache-read share | Cache-write tokens | Worker cost (USD) | Cost (USD) |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| Baseline | issues | task done | 67 | 4 of 4 | 1, real | 78% | 230,534 | 0.300 | 0.844 |
+| Baseline | fixed | task done | 102 | none (no false positive) | 1, real | 86% | 127,678 | 0.353 | 0.559 |
+| Scoped overview | issues | task done | 64 | 4 of 4 | 1, real | 83% | 177,919 | 0.209 | 0.719 |
+| Scoped overview | fixed | task done | 97 | none (no false positive) | 1, real | 89% | 104,837 | 0.281 | 0.530 |
+| Tool output 10k | issues | task done | 66 | 4 of 4 | none | 78% | 189,377 | 0.274 | 0.693 |
+| Tool output 10k | fixed | task done | 74 | none (no false positive) | 1, real | 89% | 87,337 | 0.226 | 0.424 |
+| Routing | issues | task done | 69 | 4 of 4 | 1, real | 80% | 240,484 | 0.228 | 0.422 |
+| Routing | fixed | timeout | 1810 | none (no false positive) | none | 84% | 273,136 | 0.595 | 1.016 |
+
+The "other" finding is the login form with no lockout, as in the earlier runs.
+
+| Measure | Scoped overview | Tool output 10k | Routing |
+| --- | ---: | ---: | ---: |
+| Cost against the baseline, app with issues | -15% | -18% | -50% |
+| Cost against the baseline, fixed app | -5% | -24% | +82% |
+| Planted issues found | same | same | same |
+| False positives | same | same | same |
+
+- **Scoped overview:** the worker cost fell by 30% on the app with issues and by 20% on the fixed app. The run cost fell less, because the planner and the reports did not change.
+- **Tool output 10k:** both runs cost less. The run with issues did not report the login with no lockout. That issue is not one of the planted issues.
+- **Routing:** on the app with issues, the reports cost 0.023 USD on Haiku against 0.366 USD on Sonnet. Each run had one `recon` intent, and its worker made 6 and 9 calls on Haiku for less than 0.01 USD. No run compacted a conversation, so the compaction route did not run.
+- **The routing run on the fixed app** found nothing and ran until the 30-minute limit. Its planner judged the app clean three times, but it did not mark the goal met and it did not add an intent. Each time, the task waited about 10 minutes for the heartbeat of the planner. Only 9 intents ended with no new finding, so the stop after 10 did not start. The planner ran on Sonnet, the same as in the other runs. So the routing is probably not the cause, but one run cannot show that.
+
+In each run, the planner gave a `tier` to each intent with no change of its prompt: one `recon` intent and the others `exploit`.
+
+Two baselines on the same configuration differ by about 5% (0.80 and 0.84 USD, 0.50 and 0.56 USD). One run of each setting shows only large differences. The scoped overview and the lower tool output limit kept the issues found and the false positives the same. ADR-0014 requires this for a change of the default. Their savings are near the noise.
+
+## Routing again, after the fix of stalled planner rounds
+
+After a round that stalls the task, the engine now plans again at once. A second such round wraps up the task (BUG-010). One more routing run on the fixed app used this fix. Its planner prompt also describes `tier`.
+
+| Run | App | Stop | Seconds | Planted issues found | Other findings | Cache-read share | Cache-write tokens | Cost (USD) |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| Routing, before the fix | fixed | timeout | 1810 | none (no false positive) | none | 84% | 273,136 | 1.016 |
+| Routing, after the fix | fixed | task done | 119 | none (no false positive) | 2, real | 85% | 172,840 | 0.533 |
+
+The planner marked the goal met after 6 intents, so no round stalled and the new rule did not start. This run does not test the fix. The tests of `server` test it. The two other findings are the login with no lockout and a session token that never expires. Both are true of the test app.
+
+Against the baseline on the fixed app (0.559 USD), the routing cost 5% less. On the app with issues, it cost 50% less, because the reports went to Haiku.
