@@ -135,6 +135,39 @@ IN_FLIGHT_USD = 0.15
 REPORT_PROFILE = 'eval reports'
 
 
+def wait_for_reports(db, task_id, run_limit, seconds):
+    """Wait until each finding of the task has a report and no model call is new.
+
+    The reporter agent writes a report after each finding, and its calls can
+    still run when the task ends. Lantern stops them when it stops. So the
+    script waits up to seconds, while the cost stays under the run limit, and
+    returns the number of seconds it waited.
+    """
+    start = time.time()
+    last_id, last_change = None, start
+    while time.time() - start < seconds:
+        row = psql(db, f"SELECT COUNT(*) FILTER (WHERE report = ''), COUNT(*) FROM findings WHERE task_id = {int(task_id)}")
+        missing, total = (int(v) for v in row.split('|'))
+        newest = psql(db, 'SELECT COALESCE(MAX(id), 0) FROM llm_usage')
+        if newest != last_id:
+            last_id, last_change = newest, time.time()
+        quiet = time.time() - last_change
+        if (missing == 0 and quiet >= 15) or quiet >= 60:
+            break
+        if usage(db)['cost_usd'] + IN_FLIGHT_USD >= run_limit:
+            break
+        time.sleep(2)
+    return int(time.time() - start)
+
+
+def reports(db, task_id):
+    """Return each finding of the task with its report."""
+    raw = psql(db, "SELECT COALESCE(json_agg(json_build_object('id', id, 'name', name, 'vulnclass', vulnclass, "
+                   "'severity', severity, 'summary', summary, 'evidence', evidence, 'report', report) ORDER BY id), "
+                   f"'[]') FROM findings WHERE task_id = {int(task_id)}")
+    return json.loads(raw)
+
+
 def ledger_total(path):
     if not path.exists():
         return 0.0
@@ -165,6 +198,8 @@ def main():
     p.add_argument('--tool-output-chars', type=int, default=0,
                    help='tool_output_chars of a LANTERN_RUN_BUDGET file; 0 means no budget file')
     p.add_argument('--base-url', default='', help='a fake API for a dry run; empty means Anthropic')
+    p.add_argument('--report-minutes', type=float, default=5,
+                   help='minutes to wait after the task for the finding reports; 0 does not wait')
     args = p.parse_args()
 
     results = HERE / 'results'
@@ -269,9 +304,13 @@ def main():
             if time.time() > deadline or lantern.poll() is not None:
                 stop_reason = 'time limit' if lantern.poll() is None else 'lantern ended'
                 break
+        report_wait = 0
+        if stop_reason == 'done' and args.report_minutes > 0:
+            report_wait = wait_for_reports(args.db, task_id, args.run_limit, args.report_minutes * 60)
         findings = api(lbase, f'/exploration/findings?task={task_id}', token=token) or []
         if isinstance(findings, dict):
             findings = findings.get('items', [])
+        written = reports(args.db, task_id)
     finally:
         if lantern.poll() is None:
             lantern.send_signal(signal.SIGTERM)
@@ -298,6 +337,7 @@ def main():
         'seconds': int(time.time() - start), 'usage': u,
         'found': sorted(k for k in found if k in expected), 'missed': sorted(set(expected) - set(found)),
         'matched': found, 'other_findings': other, 'findings_total': len(findings),
+        'report_wait_seconds': report_wait, 'reports': written,
     }
     out = results / f'{result["time"].replace(":", "")}-{args.label}-{args.variant}.json'
     out.write_text(json.dumps(result, indent=2) + '\n')
