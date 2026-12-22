@@ -68,7 +68,15 @@ func claudeRulesFor(model, effort string) claudeRules {
 }
 
 // thinking returns the thinking type to send for t.
+//
+// Only Claude Sonnet 5.5, at effort high or below, accepts "between_tools".
+// A profile can name it and then change to another model. For that model,
+// "between_tools" means the same as "disabled": the turn starts with no
+// thinking. Other models return status 400 for it.
 func (r claudeRules) thinking(t string) string {
+	if t == "between_tools" && r.thinkingOff != "between_tools" {
+		t = "disabled"
+	}
 	switch {
 	case t == "disabled" && r.rewriteOff:
 		return r.thinkingOff

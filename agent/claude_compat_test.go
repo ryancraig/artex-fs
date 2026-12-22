@@ -31,6 +31,12 @@ func TestClaudeRules(t *testing.T) {
 		{"claude-opus-4-6", "high", "disabled", "disabled", false},
 		{"claude-sonnet-4-6", "", "enabled", "enabled", false},
 		{"gpt-5", "", "disabled", "disabled", false},
+		// Only Sonnet 5.5 below effort xhigh accepts between_tools.
+		{"claude-sonnet-5-5", "medium", "between_tools", "between_tools", true},
+		{"claude-sonnet-5-5", "max", "between_tools", "", true},
+		{"claude-opus-5-5", "medium", "between_tools", "", true},
+		{"claude-opus-5", "high", "between_tools", "disabled", true},
+		{"claude-opus-4-6", "high", "between_tools", "disabled", false},
 	}
 	for _, c := range cases {
 		r := claudeRulesFor(c.model, c.effort)
