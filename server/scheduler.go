@@ -13,13 +13,16 @@ import (
 	"github.com/infrashift/lantern/db"
 )
 
-// Scheduler drives P3 triggers: on each tick it fires due interval triggers and
-// scans for new findings / newly-met goals (any task) to fire event triggers.
-// Each fire enqueues a NEW conversation on the agent's per-agent trigger queue
-// (StartTriggeredRun): fires for the same agent run one at a time in FIFO order,
-// distinct agents still run concurrently. State is persisted (per-trigger last_fire
-// + finding watermark + fired-goal set) so a restart resumes without double-firing.
-// Triggers only attach to CUSTOM agents.
+// Scheduler runs the P3 triggers. At each tick it fires the interval triggers
+// that are due. It also looks for new findings and new met goals of all tasks,
+// and fires the event triggers for them.
+//
+// Each fire puts a NEW conversation on the trigger queue of the agent
+// (StartTriggeredRun). The fires of one agent run one at a time, in FIFO order.
+// Different agents still run at the same time. The scheduler saves its state:
+// last_fire of each trigger, the finding watermark and the set of fired goals.
+// So after a restart, it does not fire an event two times.
+// Triggers attach only to CUSTOM agents.
 type Scheduler struct {
 	s         *Server
 	pg        *db.DB
@@ -39,7 +42,8 @@ func newScheduler(s *Server) *Scheduler {
 	return &Scheduler{s: s, pg: s.m.pg, tick: 5 * time.Second, startedAt: time.Now()}
 }
 
-// Run loops until ctx is done, ticking the scheduler. Started once from server New.
+// Run does a scheduler step at each tick until ctx stops. The server New
+// starts it one time.
 func (sc *Scheduler) Run(ctx context.Context) {
 	if sc.pg == nil {
 		return
@@ -47,7 +51,7 @@ func (sc *Scheduler) Run(ctx context.Context) {
 	sc.init()
 	t := time.NewTicker(sc.tick)
 	defer t.Stop()
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
@@ -58,62 +62,56 @@ func (sc *Scheduler) Run(ctx context.Context) {
 	}
 }
 
-// init seeds the watermarks on first run so pre-existing findings/goals don't all
-// fire at once — only events created AFTER the scheduler first starts count.
+// init sets the watermarks on the first run. So the old findings and goals
+// do not all fire at the same time. Only events that come AFTER the first
+// start of the scheduler count.
 func (sc *Scheduler) init() {
 	if sc.mustState(schedKeyLastFinding) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewFindingsSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-		}
-		_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
+		evs, err := sc.pg.NewFindingsSince(0)
+		sc.seedWatermark(schedKeyLastFinding, evs, err)
 	}
 	if sc.mustState(schedKeyFiredGoals) == "" {
 		set := map[int64]bool{}
-		if evs, err := sc.pg.MetGoals(); err == nil {
-			for _, e := range evs {
-				set[e.NodeID] = true
-			}
+		evs, err := sc.pg.MetGoals()
+		if err != nil {
+			log.Printf("[scheduler] load met goals: %v", err)
+		}
+		for _, e := range evs {
+			set[e.NodeID] = true
 		}
 		sc.saveFiredGoalSet(set)
 	}
 	if sc.mustState(schedKeyLastTimeout) == "" {
-		var maxID int64
-		if evs, err := sc.pg.TimedOutTasksSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-		}
-		_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+		evs, err := sc.pg.TimedOutTasksSince(0)
+		sc.seedWatermark(schedKeyLastTimeout, evs, err)
 	}
 	if sc.mustState(schedKeyLastToolCall) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewToolCallsSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-		}
-		_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+		evs, err := sc.pg.NewToolCallsSince(0)
+		sc.seedWatermark(schedKeyLastToolCall, evs, err)
 	}
 	if sc.mustState(schedKeyLastTaskCreate) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewTasksSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-		}
-		_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
+		evs, err := sc.pg.NewTasksSince(0)
+		sc.seedWatermark(schedKeyLastTaskCreate, evs, err)
 	}
+}
+
+// seedWatermark saves the highest node id of evs as the watermark key. When the
+// events did not load, it saves 0.
+func (sc *Scheduler) seedWatermark(key string, evs []db.TaskEvent, loadErr error) {
+	if loadErr != nil {
+		log.Printf("[scheduler] load events for %s: %v", key, loadErr)
+		evs = nil
+	}
+	sc.setState(key, maxEventID(0, evs))
+}
+
+// maxEventID returns the highest node id of evs, or last when it is higher.
+func maxEventID(last int64, evs []db.TaskEvent) int64 {
+	maxID := last
+	for _, e := range evs {
+		maxID = max(maxID, e.NodeID)
+	}
+	return maxID
 }
 
 func (sc *Scheduler) step() {
@@ -144,14 +142,17 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 		if !due {
 			continue
 		}
-		_ = sc.pg.TouchTriggerFire(tr.ID)
+		if err := sc.pg.TouchTriggerFire(tr.ID); err != nil {
+			log.Printf("[scheduler] save fire time of trigger %d: %v", tr.ID, err)
+		}
 		ctx := "\n\n[This run was triggered on schedule]" + now.Format(" 2006-01-02 15:04:05 MST")
 		sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Scheduled trigger · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "")
 	}
 }
 
-// fireFindings fires on_finding triggers for findings above the persisted
-// watermark (monotonic node id → no double-fire across restarts).
+// fireFindings fires the on_finding triggers for findings above the saved
+// watermark. The node id only goes up, so a restart does not fire a finding
+// two times.
 func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -159,14 +160,14 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastFinding), 10, 64)
+	last := sc.watermark(schedKeyLastFinding)
 	events, err := sc.pg.NewFindingsSince(last)
 	if err != nil || len(events) == 0 {
 		return
 	}
-	// Advance the watermark whether or not any on_finding trigger is active: a
-	// finding fires only for triggers live at the moment it appears. Otherwise a
-	// trigger enabled later would replay the entire historical backlog at once.
+	// Move the watermark also when no on_finding trigger is active. A finding
+	// fires only for the triggers that are active when it comes. If not, a
+	// trigger that a user turns on later fires for all old findings at once.
 	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
@@ -181,7 +182,7 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Finding trigger · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
+	sc.setState(schedKeyLastFinding, maxID)
 }
 
 // fireGoals fires on_goal_met triggers for met goals not yet in the fired set.
@@ -196,8 +197,8 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	if err != nil || len(events) == 0 {
 		return
 	}
-	// Mark goals as consumed whether or not a trigger is active, so enabling an
-	// on_goal_met trigger later doesn't replay every already-met goal.
+	// Mark the goals as used also when no trigger is active. So an on_goal_met
+	// trigger that a user turns on later does not fire for all old met goals.
 	fired := sc.firedGoalSet()
 	changed := false
 	for _, e := range events {
@@ -219,8 +220,9 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	}
 }
 
-// fireTaskTimeouts fires on_task_timeout triggers for tasks that newly reached
-// status='timeout' above the persisted watermark (task id → no double-fire).
+// fireTaskTimeouts fires the on_task_timeout triggers for tasks above the saved
+// watermark that now have status='timeout'. The task id makes sure that a
+// task fires one time only.
 func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -228,12 +230,12 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
+	last := sc.watermark(schedKeyLastTimeout)
 	events, err := sc.pg.TimedOutTasksSince(last)
 	if err != nil || len(events) == 0 {
 		return
 	}
-	// Advance the watermark even with no active trigger — see fireFindings.
+	// Move the watermark also with no active trigger. See fireFindings.
 	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
@@ -247,11 +249,12 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Timeout trigger · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+	sc.setState(schedKeyLastTimeout, maxID)
 }
 
-// fireTaskCreates fires on_task_create triggers for tasks newly created above the
-// persisted watermark (task id → no double-fire across restarts).
+// fireTaskCreates fires the on_task_create triggers for new tasks above the
+// saved watermark. The task id makes sure that a restart does not fire a task
+// two times.
 func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -259,12 +262,12 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTaskCreate), 10, 64)
+	last := sc.watermark(schedKeyLastTaskCreate)
 	events, err := sc.pg.NewTasksSince(last)
 	if err != nil || len(events) == 0 {
 		return
 	}
-	// Advance the watermark even with no active trigger — see fireFindings.
+	// Move the watermark also with no active trigger. See fireFindings.
 	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
@@ -278,12 +281,13 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Task-created trigger · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
+	sc.setState(schedKeyLastTaskCreate, maxID)
 }
 
-// fireToolCalls fires on_tool_call triggers for tool calls (tool_result rows) above
-// the persisted watermark whose tool name is in the trigger's selected set. The fire
-// message carries the task id/desc/goal + tool name + (truncated) input & output.
+// fireToolCalls fires the on_tool_call triggers for tool calls (tool_result
+// rows) above the saved watermark, when the tool name is in the set of the
+// trigger. The fire message has the task id, description and goal, the tool
+// name, and the input and output, which it cuts to a maximum length.
 func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -291,42 +295,45 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastToolCall), 10, 64)
+	last := sc.watermark(schedKeyLastToolCall)
 	events, err := sc.pg.NewToolCallsSince(last)
 	if err != nil || len(events) == 0 {
 		return
 	}
-	// Advance the watermark even with no active trigger — see fireFindings.
+	// Move the watermark also with no active trigger. See fireFindings.
 	maxID := last
 	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
-		}
+		maxID = max(maxID, e.NodeID)
 		if len(want) == 0 {
 			continue
 		}
-		// A failed finding write has no committed finding to report. Keep other
-		// tool-error triggers available for user-defined automation.
+		// A failed finding write has no saved finding to report. Keep other
+		// tool-error triggers available for the custom triggers of a user.
 		if e.ToolIsErr && e.Tool == "report_finding" {
 			continue
 		}
-		errTag := ""
-		if e.ToolIsErr {
-			errTag = "[error] "
-		}
-		msgCtx := fmt.Sprintf("\n\n[This run was triggered by a tool call]\nTool: %s\nInput: %s\nOutput: %s%s",
-			e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
-		for _, tr := range want {
-			if !containsFold(tr.ToolNames, e.Tool) {
-				continue
-			}
-			if tr.AgentKey == "reporter" && e.Tool == "report_finding" && !shouldTriggerReporterForInput(e.ToolInput) {
-				continue
-			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
-		}
+		sc.fireToolCall(want, e)
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+	sc.setState(schedKeyLastToolCall, maxID)
+}
+
+// fireToolCall starts a run of each trigger in want that selects the tool of e.
+func (sc *Scheduler) fireToolCall(want []*db.AgentTrigger, e db.TaskEvent) {
+	errTag := ""
+	if e.ToolIsErr {
+		errTag = "[error] "
+	}
+	msgCtx := fmt.Sprintf("\n\n[This run was triggered by a tool call]\nTool: %s\nInput: %s\nOutput: %s%s",
+		e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
+	for _, tr := range want {
+		if !containsFold(tr.ToolNames, e.Tool) {
+			continue
+		}
+		if tr.AgentKey == "reporter" && e.Tool == "report_finding" && !shouldTriggerReporterForInput(e.ToolInput) {
+			continue
+		}
+		sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+	}
 }
 
 func shouldTriggerReporterForInput(toolInput string) bool {
@@ -377,18 +384,46 @@ func containsFold(set []string, name string) bool {
 	return false
 }
 
-// trunc caps s to max runes, appending an ellipsis + original length when cut.
-func trunc(s string, max int) string {
+// trunc cuts s to limit runes. When it cuts s, it adds an ellipsis and the
+// length of s.
+func trunc(s string, limit int) string {
 	r := []rune(s)
-	if len(r) <= max {
+	if len(r) <= limit {
 		return s
 	}
-	return string(r[:max]) + fmt.Sprintf("…(truncated, %d characters in total)", len(r))
+	return string(r[:limit]) + fmt.Sprintf("…(truncated, %d characters in total)", len(r))
 }
 
+// mustState returns the scheduler state of key. It returns "" when the state is
+// not there or does not load.
 func (sc *Scheduler) mustState(key string) string {
-	v, _ := sc.pg.GetSchedState(key)
+	v, err := sc.pg.GetSchedState(key)
+	if err != nil {
+		log.Printf("[scheduler] load state %s: %v", key, err)
+		return ""
+	}
 	return v
+}
+
+// watermark returns the watermark of key, or 0 when it is not set.
+func (sc *Scheduler) watermark(key string) int64 {
+	raw := sc.mustState(key)
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		log.Printf("[scheduler] bad watermark %s=%q: %v", key, raw, err)
+		return 0
+	}
+	return v
+}
+
+// setState saves the watermark of key and logs a failure.
+func (sc *Scheduler) setState(key string, id int64) {
+	if err := sc.pg.SetSchedState(key, strconv.FormatInt(id, 10)); err != nil {
+		log.Printf("[scheduler] save state %s: %v", key, err)
+	}
 }
 
 func (sc *Scheduler) firedGoalSet() map[int64]bool {
@@ -411,7 +446,11 @@ func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
 	for id := range set {
 		ids = append(ids, id)
 	}
-	b, _ := json.Marshal(ids)
+	b, err := json.Marshal(ids)
+	if err != nil {
+		log.Printf("[scheduler] encode fired goals: %v", err)
+		return
+	}
 	if err := sc.pg.SetSchedState(schedKeyFiredGoals, string(b)); err != nil {
 		log.Printf("[scheduler] save fired goals failed: %v", err)
 	}
