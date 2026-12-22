@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"encoding/pem"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,10 +19,10 @@ import (
 )
 
 // fakeIPServer starts a fake IP echo service. It uses documentation-only ranges to avoid confusion with real addresses.
-func fakeIPServer(ip string) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func fakeIPServer(t testing.TB, ip string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ip":"` + ip + `"}`))
+		writeTestBody(t, w, `{"ip":"`+ip+`"}`)
 	}))
 }
 
@@ -37,7 +36,7 @@ func TestProbeOneUserAgent(t *testing.T) {
 				} else if ua != "" && got != ua {
 					t.Errorf("User-Agent = %q, want %q", got, ua)
 				}
-				fmt.Fprint(w, `{"ip":"203.0.113.7"}`)
+				writeTestBody(t, w, `{"ip":"203.0.113.7"}`)
 			}))
 			defer server.Close()
 			ip, err := probeOne(context.Background(), server.Client(), server.URL)
@@ -51,31 +50,23 @@ func TestProbeOneUserAgent(t *testing.T) {
 // TestProbeEgress covers the input/response shapes of probeEgress: success, invalid scheme, dead proxy, bad response, fallback.
 // Each case brings its own server and assertions; on failure the t.Run name says which one it was.
 func TestProbeEgress(t *testing.T) {
-	okSrv := fakeIPServer("203.0.113.7")
+	okSrv := fakeIPServer(t, "203.0.113.7")
 	defer okSrv.Close()
-	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("<html><body>access denied</body></html>"))
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, "<html><body>access denied</body></html>")
 	}))
 	defer htmlSrv.Close()
-	deniedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	deniedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "nope", http.StatusForbidden)
 	}))
 	defer deniedSrv.Close()
-	fallbackSrv := fakeIPServer("203.0.113.42")
+	fallbackSrv := fakeIPServer(t, "203.0.113.42")
 	defer fallbackSrv.Close()
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Host {
-		case strings.TrimPrefix(okSrv.URL, "http://"):
-			_, _ = w.Write([]byte(`{"ip":"203.0.113.7"}`))
-		case strings.TrimPrefix(htmlSrv.URL, "http://"):
-			_, _ = w.Write([]byte("<html><body>access denied</body></html>"))
-		case strings.TrimPrefix(deniedSrv.URL, "http://"):
-			http.Error(w, "nope", http.StatusForbidden)
-		case strings.TrimPrefix(fallbackSrv.URL, "http://"):
-			_, _ = w.Write([]byte(`{"ip":"203.0.113.42"}`))
-		default:
-			http.Error(w, "unknown target", http.StatusBadGateway)
-		}
+	proxy := httptest.NewServer(g2EgressProxyHandler(t, map[string]string{
+		strings.TrimPrefix(okSrv.URL, "http://"):       `{"ip":"203.0.113.7"}`,
+		strings.TrimPrefix(htmlSrv.URL, "http://"):     "<html><body>access denied</body></html>",
+		strings.TrimPrefix(deniedSrv.URL, "http://"):   "",
+		strings.TrimPrefix(fallbackSrv.URL, "http://"): `{"ip":"203.0.113.42"}`,
 	}))
 	defer proxy.Close()
 
@@ -88,60 +79,27 @@ func TestProbeEgress(t *testing.T) {
 	}{
 		{
 			name: "gets the IP through the proxy", proxy: proxy.URL, probes: []string{okSrv.URL}, timeout: 5 * time.Second,
-			check: func(t *testing.T, res egressProbeResult) {
-				if !res.OK || res.ExitIP != "203.0.113.7" || res.Via != "http" {
-					t.Fatalf("got %+v, want success with via=http and IP=203.0.113.7", res)
-				}
-			},
+			check: g2CheckProbeThroughProxy,
 		},
 		{
 			// The latency assertion confirms it never actually touched the network.
 			name: "invalid scheme is rejected locally", proxy: "ftp://127.0.0.1:21", probes: nil, timeout: time.Second,
-			check: func(t *testing.T, res egressProbeResult) {
-				if res.OK || res.Error == "" {
-					t.Fatalf("an invalid scheme should fail and return a reason, got %+v", res)
-				}
-				if res.LatencyMS > 500 {
-					t.Fatalf("format validation should finish locally; %dms is too slow", res.LatencyMS)
-				}
-				// A nil slice serializes to JSON null and crashes the frontend, which treats it as an array.
-				if res.Probes == nil {
-					t.Fatal("probes must not be nil (it would serialize to null)")
-				}
-			},
+			check: g2CheckProbeInvalidScheme,
 		},
 		{
 			// The core regression for this feature: a well-formed address with a closed port must be detected.
 			name: "dead proxy returns a reason", proxy: "socks5://127.0.0.1:1",
 			probes: []string{"http://example.invalid"}, timeout: 2 * time.Second,
-			check: func(t *testing.T, res egressProbeResult) {
-				if res.OK {
-					t.Fatal("a dead proxy must not succeed")
-				}
-				if len(res.Probes) == 0 || res.Probes[0].Error == "" {
-					t.Fatalf("should try at least once and return a reason, got %+v", res.Probes)
-				}
-			},
+			check: g2CheckProbeDeadProxy,
 		},
 		{
 			name: "HTML is not taken for an IP", proxy: proxy.URL, probes: []string{htmlSrv.URL}, timeout: 5 * time.Second,
-			check: func(t *testing.T, res egressProbeResult) {
-				if res.OK {
-					t.Fatalf("an anti-bot/error page must not be taken for an IP, got exit_ip=%q", res.ExitIP)
-				}
-			},
+			check: g2CheckProbeHTMLIsNotIP,
 		},
 		{
 			name: "falls back to the next address when the first fails", proxy: proxy.URL,
 			probes: []string{deniedSrv.URL, fallbackSrv.URL}, timeout: 5 * time.Second,
-			check: func(t *testing.T, res egressProbeResult) {
-				if !res.OK || res.ExitIP != "203.0.113.42" {
-					t.Fatalf("should fall back to the second address and succeed, got %+v", res)
-				}
-				if len(res.Probes) != 2 {
-					t.Fatalf("should record two attempts, got %d", len(res.Probes))
-				}
-			},
+			check: g2CheckProbeFallback,
 		},
 	}
 
@@ -159,9 +117,9 @@ func TestProbeEgress(t *testing.T) {
 // The fake proxy here does not forward; it answers with an IP. For plain HTTP through a proxy, Go sends it the absolute URI.
 func TestProbeEgressThroughProxy(t *testing.T) {
 	var proxied int32
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&proxied, 1)
-		_, _ = w.Write([]byte(`{"ip":"198.51.100.9"}`))
+		writeTestBody(t, w, `{"ip":"198.51.100.9"}`)
 	}))
 	defer proxy.Close()
 
@@ -183,8 +141,8 @@ func TestProbeEgressThroughProxy(t *testing.T) {
 // TestProbeEgressTrustsCustomCA simulates the key "through MITM" path:
 // without the CA it must fail (proving the trust step is required); with it, it succeeds.
 func TestProbeEgressTrustsCustomCA(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ip":"192.0.2.5"}`))
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, `{"ip":"192.0.2.5"}`)
 	}))
 	defer srv.Close()
 
@@ -202,24 +160,27 @@ func TestProbeEgressTrustsCustomCA(t *testing.T) {
 			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
 			return
 		}
-		upstream, err := net.Dial("tcp", r.Host)
+		upstream, err := (&net.Dialer{}).DialContext(r.Context(), "tcp", r.Host) //nolint:gosec // G704: this test proxy dials the CONNECT target by design
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
 		client, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
-			_ = upstream.Close()
+			g2Close(t, "upstream conn", upstream)
 			return
 		}
-		_, _ = fmt.Fprint(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
-		_ = rw.Flush()
+		g2WriteAndFlush(t, rw.Writer, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		// The relay can run after the end of the test, so it logs errors with
+		// logProxyErr and not with t.
 		go func() {
-			_, _ = io.Copy(upstream, client)
-			_ = upstream.Close()
+			_, copyErr := io.Copy(upstream, client)
+			logProxyErr("test relay to upstream", copyErr)
+			logProxyErr("test close upstream", upstream.Close())
 		}()
-		_, _ = io.Copy(client, upstream)
-		_ = client.Close()
+		_, copyErr := io.Copy(client, upstream)
+		logProxyErr("test relay to client", copyErr)
+		logProxyErr("test close client", client.Close())
 	}))
 	defer proxy.Close()
 	res := probeEgress(context.Background(), proxy.URL, caPath, []string{srv.URL}, 5*time.Second)
@@ -468,28 +429,31 @@ func TestValidateProbeURL(t *testing.T) {
 func TestProbeCheckRedirect(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "")
 
-	via := []*http.Request{httptest.NewRequest(http.MethodGet, "https://api.ipify.org", nil)}
-	if err := probeCheckRedirect(httptest.NewRequest(http.MethodGet, "https://api.ipify.org/ip", nil), via); err != nil {
+	via := []*http.Request{newTestRequest(t, http.MethodGet, "https://api.ipify.org", http.NoBody)}
+	if err := probeCheckRedirect(newTestRequest(t, http.MethodGet, "https://api.ipify.org/ip", http.NoBody), via); err != nil {
 		t.Fatalf("a same-host redirect should be allowed, got %v", err)
 	}
-	if err := probeCheckRedirect(httptest.NewRequest(http.MethodGet, "https://ifconfig.me/ip", nil), via); err == nil {
+	if err := probeCheckRedirect(newTestRequest(t, http.MethodGet, "https://ifconfig.me/ip", http.NoBody), via); err == nil {
 		t.Fatal("a redirect across public hosts must be refused")
 	}
-	if err := probeCheckRedirect(httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/settings", nil), via); err == nil {
+	if err := probeCheckRedirect(newTestRequest(t, http.MethodGet, "http://127.0.0.1:8787/api/settings", http.NoBody), via); err == nil {
 		t.Fatal("a redirect to the local machine must be refused")
 	}
-	if err := probeCheckRedirect(httptest.NewRequest(http.MethodGet, "https://api.ipify.org", nil),
+	if err := probeCheckRedirect(newTestRequest(t, http.MethodGet, "https://api.ipify.org", http.NoBody),
 		[]*http.Request{via[0], via[0], via[0]}); err == nil {
 		t.Fatal("more than 3 hops must be refused")
 	}
 
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"ip":"203.0.113.9"}`))
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, `{"ip":"203.0.113.9"}`)
 	}))
 	defer target.Close()
 	redirector := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
 	defer redirector.Close()
-	_, err := (&http.Client{CheckRedirect: probeCheckRedirect}).Get(redirector.URL)
+	resp, err := g2Get(t, &http.Client{CheckRedirect: probeCheckRedirect}, redirector.URL)
+	if err == nil {
+		defer g2Close(t, "response body", resp.Body)
+	}
 	if err == nil || !strings.Contains(err.Error(), "refusing cross-host redirect") {
 		t.Fatalf("an httptest cross-host 302 should fail, got %v", err)
 	}
@@ -499,7 +463,8 @@ func TestProbeCheckRedirect(t *testing.T) {
 // guarding against names that only resolve to 127.0.0.1 afterwards).
 func TestProbeEgressBlocksLoopback(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
-	srv := fakeIPServer("203.0.113.7")
+	srv := fakeIPServer(t, "203.0.113.7")
+
 	defer srv.Close()
 
 	res := probeEgress(context.Background(), "", "", []string{srv.URL}, 2*time.Second)
@@ -516,7 +481,7 @@ func TestProbeEgressBlocksLoopback(t *testing.T) {
 
 // TestMaskSecrets confirms credentials do not leak into the UI with the results.
 func TestMaskSecrets(t *testing.T) {
-	cases := map[string]string{
+	cases := map[string]string{ //nolint:gosec // G101: fake credentials that the mask must hide
 		"http://user:pass@192.168.1.5:8080": "http://***@192.168.1.5:8080",
 		"http://192.168.1.5:8080":           "http://192.168.1.5:8080",
 		`socks5://u:p@h:1080: dial tcp`:     "socks5://***@h:1080: dial tcp",
@@ -525,5 +490,75 @@ func TestMaskSecrets(t *testing.T) {
 		if got := maskSecrets(in); got != want {
 			t.Fatalf("maskSecrets(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// g2EgressProxyHandler returns a fake plain HTTP proxy. It answers each
+// target host in bodies with its body. An empty body gives 403, and an
+// unknown host gives 502.
+func g2EgressProxyHandler(t *testing.T, bodies map[string]string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, ok := bodies[r.URL.Host]
+		switch {
+		case !ok:
+			http.Error(w, "unknown target", http.StatusBadGateway)
+		case body == "":
+			http.Error(w, "nope", http.StatusForbidden)
+		default:
+			writeTestBody(t, w, body)
+		}
+	}
+}
+
+// g2CheckProbeThroughProxy checks a probe that gets the IP through the proxy.
+func g2CheckProbeThroughProxy(t *testing.T, res egressProbeResult) {
+	t.Helper()
+	if !res.OK || res.ExitIP != "203.0.113.7" || res.Via != "http" {
+		t.Fatalf("got %+v, want success with via=http and IP=203.0.113.7", res)
+	}
+}
+
+// g2CheckProbeInvalidScheme checks that an invalid proxy scheme fails locally and fast.
+func g2CheckProbeInvalidScheme(t *testing.T, res egressProbeResult) {
+	t.Helper()
+	if res.OK || res.Error == "" {
+		t.Fatalf("an invalid scheme should fail and return a reason, got %+v", res)
+	}
+	if res.LatencyMS > 500 {
+		t.Fatalf("format validation should finish locally; %dms is too slow", res.LatencyMS)
+	}
+	// A nil slice serializes to JSON null and crashes the frontend, which treats it as an array.
+	if res.Probes == nil {
+		t.Fatal("probes must not be nil (it would serialize to null)")
+	}
+}
+
+// g2CheckProbeDeadProxy checks that a dead proxy fails with a reason.
+func g2CheckProbeDeadProxy(t *testing.T, res egressProbeResult) {
+	t.Helper()
+	if res.OK {
+		t.Fatal("a dead proxy must not succeed")
+	}
+	if len(res.Probes) == 0 || res.Probes[0].Error == "" {
+		t.Fatalf("should try at least once and return a reason, got %+v", res.Probes)
+	}
+}
+
+// g2CheckProbeHTMLIsNotIP checks that an HTML page is not taken for an IP.
+func g2CheckProbeHTMLIsNotIP(t *testing.T, res egressProbeResult) {
+	t.Helper()
+	if res.OK {
+		t.Fatalf("an anti-bot/error page must not be taken for an IP, got exit_ip=%q", res.ExitIP)
+	}
+}
+
+// g2CheckProbeFallback checks that the probe falls back to the second address.
+func g2CheckProbeFallback(t *testing.T, res egressProbeResult) {
+	t.Helper()
+	if !res.OK || res.ExitIP != "203.0.113.42" {
+		t.Fatalf("should fall back to the second address and succeed, got %+v", res)
+	}
+	if len(res.Probes) != 2 {
+		t.Fatalf("should record two attempts, got %d", len(res.Probes))
 	}
 }

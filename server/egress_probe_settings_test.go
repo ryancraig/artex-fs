@@ -22,7 +22,7 @@ func preserveEgressProbeSetting(t *testing.T, m *Manager) {
 			if err := m.pg.SetSetting(settingEgressProbeURL, old); err != nil {
 				t.Error(err)
 			}
-		} else if _, err := m.pg.Exec("DELETE FROM settings WHERE key=$1", settingEgressProbeURL); err != nil {
+		} else if _, err := m.pg.ExecContext(context.Background(), "DELETE FROM settings WHERE key=$1", settingEgressProbeURL); err != nil {
 			t.Error(err)
 		}
 	})
@@ -31,7 +31,7 @@ func preserveEgressProbeSetting(t *testing.T, m *Manager) {
 func TestEgressProbeSettingsPersistence(t *testing.T) {
 	m := proxyTestManager(t)
 	preserveEgressProbeSetting(t, m)
-	if _, err := m.pg.Exec("DELETE FROM settings WHERE key=$1", settingEgressProbeURL); err != nil {
+	if _, err := m.pg.ExecContext(t.Context(), "DELETE FROM settings WHERE key=$1", settingEgressProbeURL); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
@@ -46,7 +46,7 @@ func TestEgressProbeSettingsPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := func(method, body string, authenticated bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "/api/settings", strings.NewReader(body))
+		req := newTestRequest(t, method, "/api/settings", strings.NewReader(body))
 		if authenticated {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -84,7 +84,7 @@ func TestEgressProbeSettingsPersistence(t *testing.T) {
 	assertResponse(http.MethodPut, `{}`, custom)
 	assertResponse(http.MethodPut, `{"egress_probe_url":null}`, custom)
 	for _, invalid := range []string{"ftp://example.com/ip", "/relative", "http://127.0.0.1:8787", "http://169.254.169.254/latest", "http://[::1]/"} {
-		body, _ := json.Marshal(map[string]string{settingEgressProbeURL: invalid})
+		body := mustMarshal(t, map[string]string{settingEgressProbeURL: invalid})
 		if w := request(http.MethodPut, string(body), true); w.Code != http.StatusBadRequest {
 			t.Fatalf("invalid URL %q accepted: %d %s", invalid, w.Code, w.Body.String())
 		}
@@ -131,7 +131,7 @@ func TestEgressProbeSavedAndTemporaryURLs(t *testing.T) {
 				return egressProbeResult{OK: true, ExitIP: "203.0.113.7", Probes: []egressAttempt{}}
 			}
 			w := httptest.NewRecorder()
-			s.testEgressProxy(w, httptest.NewRequest(http.MethodPost, "/api/settings/proxy/test", strings.NewReader(tc.body)))
+			s.testEgressProxy(w, newTestRequest(t, http.MethodPost, "/api/settings/proxy/test", strings.NewReader(tc.body)))
 			wantCalls := 1
 			if strings.Contains(tc.body, "global_proxy") {
 				wantCalls = 2
@@ -149,7 +149,7 @@ func TestEgressProbeSavedAndTemporaryURLs(t *testing.T) {
 		return egressProbeResult{}
 	}
 	w := httptest.NewRecorder()
-	s.testEgressProxy(w, httptest.NewRequest(http.MethodPost, "/api/settings/proxy/test", strings.NewReader(`{"probe_url":"http://127.0.0.1"}`)))
+	s.testEgressProxy(w, newTestRequest(t, http.MethodPost, "/api/settings/proxy/test", strings.NewReader(`{"probe_url":"http://127.0.0.1"}`)))
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid probe status=%d", w.Code)
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -34,15 +35,16 @@ func scratchDSN(t *testing.T, base, name string) string {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
-		_, _ = conn.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
+		defer g2Close(t, "admin connection", conn)
+		_, err = conn.ExecContext(context.Background(), `DROP DATABASE IF EXISTS "`+name+`" WITH (FORCE)`)
+		checkCleanup(t, "drop scratch database "+name, err)
 	})
 	return u.String()
 }
 
 func writeTestFile(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -59,22 +61,89 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	sourceDSN := scratchDSN(t, base, "lantern_backup_src_"+suffix)
 	targetDSN := scratchDSN(t, base, "lantern_backup_dst_"+suffix)
 
+	exported, taskID := g2ExportBackupSource(t, sourceDSN)
+
+	targetDir, targetSkills := t.TempDir(), t.TempDir()
+	firstID, upload2 := g2StageBackupUploads(t, targetDSN, targetDir, targetSkills, exported)
+	if upload2.Code != 202 {
+		t.Fatalf("second upload status=%d body=%s", upload2.Code, upload2.Body.String())
+	}
+	var uploadResp2 struct {
+		RestoreID string `json:"restore_id"`
+	}
+	if decodeErr := json.Unmarshal(upload2.Body.Bytes(), &uploadResp2); decodeErr != nil || uploadResp2.RestoreID == "" || uploadResp2.RestoreID == firstID {
+		t.Fatalf("unexpected second restore_id: %s (first=%q err=%v)", upload2.Body.String(), firstID, decodeErr)
+	}
+	g2CheckNoUploadDirs(t, targetDir, "staging left upload/old dir behind")
+
+	result, err := ApplyPendingRestore(targetDir, targetSkills)
+	if err != nil || result == nil || !result.Applied || result.ID != uploadResp2.RestoreID {
+		t.Fatalf("restore not applied: result=%+v err=%v wantID=%q", result, err, uploadResp2.RestoreID)
+	}
+	if again, againErr := ApplyPendingRestore(targetDir, targetSkills); againErr != nil || again != nil {
+		t.Fatalf("pending restore applied twice: result=%+v err=%v", again, againErr)
+	}
+	restored, err := pgdb.Open(targetDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g2Close(t, "restored database", restored)
+	g2CheckRestoredDatabase(t, restored, taskID, targetDir)
+
+	g2CheckRestoredFiles(t, map[string]string{
+		filepath.Join(targetDir, "tasks", fmt.Sprint(taskID), "note.txt"): "task workspace",
+		filepath.Join(targetDir, "archives", "tasks", "task-1.tar.zst"):   "archive package",
+		filepath.Join(targetSkills, "custom-skill", "SKILL.md"):           "---\nname: custom-skill\n---\n",
+		filepath.Join(targetSkills, "shipped", "SKILL.md"):                "new copy",
+	})
+	if _, statErr := os.Stat(filepath.Join(targetDir, "traffic", "_index", "index.sqlite")); statErr != nil {
+		t.Fatalf("traffic index snapshot not restored: %v", statErr)
+	}
+	for _, gone := range []string{
+		filepath.Join(targetDir, "tasks", "999"),
+		filepath.Join(targetDir, ".restore-failed"),
+		filepath.Join(targetDir, backupPendingDir),
+		filepath.Join(targetDir, backupPreviousDir),
+	} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("%s should not exist after restore: %v", gone, statErr)
+		}
+	}
+
+	// A load that fails midway must leave the database exactly as it was.
+	broken := []pgdb.RestoreTable{{
+		BackupTable: pgdb.BackupTable{Name: "settings", Columns: []string{"key", "value"}, Rows: 2},
+		Opener:      testBytesTableOpener{data: []byte("only\tone\n")},
+	}}
+	if restoreErr := restored.RestoreTables(context.Background(), broken, pgdb.PathPrefixMove{}); restoreErr == nil {
+		t.Fatal("row-count mismatch was accepted")
+	}
+	if got, getErr := restored.GetTask(taskID); getErr != nil || got == nil {
+		t.Fatalf("failed restore lost data: task=%+v err=%v", got, getErr)
+	}
+}
+
+// g2ExportBackupSource fills a source database at sourceDSN and exports a
+// backup of it. It returns the backup and the ID of the source task.
+func g2ExportBackupSource(t *testing.T, sourceDSN string) (exported *bytes.Buffer, taskID int64) {
+	t.Helper()
 	sourceDir, sourceSkills := t.TempDir(), t.TempDir()
 	t.Setenv("LANTERN_PG_DSN", sourceDSN)
 	source, err := NewManager(sourceDir, "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
+	defer closeManagerForTest(t, source)
 	task, err := source.pg.CreateTask("backup source", "migrate me", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := source.pg.SetSetting("backup.marker", "from-source"); err != nil {
-		t.Fatal(err)
+	if setErr := source.pg.SetSetting("backup.marker", "from-source"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	archivePath := filepath.Join(sourceDir, "archives", "tasks", "task-1.tar.zst")
-	if _, err := source.pg.Exec(`INSERT INTO task_archives(task_id, state, archive_path) VALUES ($1, 'ready', $2)`, task.ID, archivePath); err != nil {
-		t.Fatal(err)
+	if _, execErr := source.pg.ExecContext(t.Context(), `INSERT INTO task_archives(task_id, state, archive_path) VALUES ($1, 'ready', $2)`, task.ID, archivePath); execErr != nil {
+		t.Fatal(execErr)
 	}
 	writeTestFile(t, filepath.Join(sourceDir, "tasks", fmt.Sprint(task.ID), "note.txt"), "task workspace")
 	writeTestFile(t, archivePath, "archive package")
@@ -87,108 +156,87 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	// Exporting while an active (non-terminal, non-paused) task exists must be refused.
 	for _, method := range []string{"HEAD", "GET"} {
 		blocked := httptest.NewRecorder()
-		exporter.backupExport(blocked, httptest.NewRequest(method, "/api/system/backup/export", nil))
+		exporter.backupExport(blocked, newTestRequest(t, method, "/api/system/backup/export", http.NoBody))
 		if blocked.Code != 409 || blocked.Header().Get("X-Lantern-Error-Code") != "backup_active_tasks" {
 			t.Fatalf("%s with active task: status=%d header=%q body=%s", method, blocked.Code, blocked.Header().Get("X-Lantern-Error-Code"), blocked.Body.String())
 		}
 	}
-	if _, err := source.pg.Exec(`UPDATE tasks SET paused=true, pause_reason='paused_by_user' WHERE id=$1`, task.ID); err != nil {
-		t.Fatal(err)
+	if _, execErr := source.pg.ExecContext(t.Context(), `UPDATE tasks SET paused=true, pause_reason='paused_by_user' WHERE id=$1`, task.ID); execErr != nil {
+		t.Fatal(execErr)
 	}
 
 	// Force small chunk size so multi-part COPY streaming is exercised end-to-end.
 	exporter.backupChunkBytes = 128
 
-	exported := httptest.NewRecorder()
-	exporter.backupExport(exported, httptest.NewRequest("GET", "/api/system/backup/export", nil))
-	source.Close()
-	if exported.Code != 200 || exported.Body.Len() == 0 {
-		t.Fatalf("export status=%d size=%d", exported.Code, exported.Body.Len())
+	recorder := httptest.NewRecorder()
+	exporter.backupExport(recorder, newTestRequest(t, "GET", "/api/system/backup/export", http.NoBody))
+	if recorder.Code != 200 || recorder.Body.Len() == 0 {
+		t.Fatalf("export status=%d size=%d", recorder.Code, recorder.Body.Len())
 	}
+	return recorder.Body, task.ID
+}
 
-	targetDir, targetSkills := t.TempDir(), t.TempDir()
+// g2StageBackupUploads uploads the backup two times to a target server at
+// targetDSN, with a corrupt upload between them. It returns the restore ID
+// of the first upload and the answer to the second upload.
+func g2StageBackupUploads(t *testing.T, targetDSN, targetDir, targetSkills string, exported *bytes.Buffer) (string, *httptest.ResponseRecorder) {
+	t.Helper()
 	t.Setenv("LANTERN_PG_DSN", targetDSN)
 	target, err := NewManager(targetDir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := target.pg.SetSetting("backup.stale", "replaced"); err != nil {
-		t.Fatal(err)
+	defer closeManagerForTest(t, target)
+	if setErr := target.pg.SetSetting("backup.stale", "replaced"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	writeTestFile(t, filepath.Join(targetDir, "tasks", "999", "old.txt"), "stale workspace")
 	writeTestFile(t, filepath.Join(targetSkills, "shipped", "SKILL.md"), "new copy")
 
 	restorer := &Server{m: target, skillDir: targetSkills}
 	upload := httptest.NewRecorder()
-	restorer.backupRestore(upload, httptest.NewRequest("POST", "/api/system/backup/restore", bytes.NewReader(exported.Body.Bytes())))
+	restorer.backupRestore(upload, newTestRequest(t, "POST", "/api/system/backup/restore", bytes.NewReader(exported.Bytes())))
 	if upload.Code != 202 {
-		target.Close()
 		t.Fatalf("restore upload status=%d body=%s", upload.Code, upload.Body.String())
 	}
 	var uploadResp struct {
 		RestoreID string `json:"restore_id"`
 	}
-	if err := json.Unmarshal(upload.Body.Bytes(), &uploadResp); err != nil || uploadResp.RestoreID == "" {
-		target.Close()
-		t.Fatalf("missing restore_id in 202 response: %s (err=%v)", upload.Body.String(), err)
+	if decodeErr := json.Unmarshal(upload.Body.Bytes(), &uploadResp); decodeErr != nil || uploadResp.RestoreID == "" {
+		t.Fatalf("missing restore_id in 202 response: %s (err=%v)", upload.Body.String(), decodeErr)
 	}
 
 	// A failed subsequent upload must leave the already-staged pending backup intact.
 	badUpload := httptest.NewRecorder()
-	restorer.backupRestore(badUpload, httptest.NewRequest("POST", "/api/system/backup/restore", strings.NewReader("corrupt")))
+	restorer.backupRestore(badUpload, newTestRequest(t, "POST", "/api/system/backup/restore", strings.NewReader("corrupt")))
 	if badUpload.Code != 400 {
-		target.Close()
 		t.Fatalf("corrupt upload status=%d body=%s", badUpload.Code, badUpload.Body.String())
 	}
-	if rawID, err := os.ReadFile(filepath.Join(targetDir, backupPendingDir, backupRestoreIDFile)); err != nil || strings.TrimSpace(string(rawID)) != uploadResp.RestoreID {
-		target.Close()
-		t.Fatalf("corrupt upload clobbered pending restore_id: got=%q err=%v want=%q", string(rawID), err, uploadResp.RestoreID)
+	if rawID, readErr := g2ReadFile(filepath.Join(targetDir, backupPendingDir, backupRestoreIDFile)); readErr != nil || strings.TrimSpace(string(rawID)) != uploadResp.RestoreID {
+		t.Fatalf("corrupt upload clobbered pending restore_id: got=%q err=%v want=%q", string(rawID), readErr, uploadResp.RestoreID)
 	}
 
 	// Uploading a second valid backup atomically replaces pending without leaving -old dirs.
 	upload2 := httptest.NewRecorder()
-	restorer.backupRestore(upload2, httptest.NewRequest("POST", "/api/system/backup/restore", bytes.NewReader(exported.Body.Bytes())))
-	target.Close()
-	if upload2.Code != 202 {
-		t.Fatalf("second upload status=%d body=%s", upload2.Code, upload2.Body.String())
-	}
-	var uploadResp2 struct {
-		RestoreID string `json:"restore_id"`
-	}
-	if err := json.Unmarshal(upload2.Body.Bytes(), &uploadResp2); err != nil || uploadResp2.RestoreID == "" || uploadResp2.RestoreID == uploadResp.RestoreID {
-		t.Fatalf("unexpected second restore_id: %s (first=%q err=%v)", upload2.Body.String(), uploadResp.RestoreID, err)
-	}
-	if entries, err := os.ReadDir(targetDir); err == nil {
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), backupUploadPrefix) {
-				t.Fatalf("staging left upload/old dir behind: %s", entry.Name())
-			}
-		}
-	}
+	restorer.backupRestore(upload2, newTestRequest(t, "POST", "/api/system/backup/restore", bytes.NewReader(exported.Bytes())))
+	return uploadResp.RestoreID, upload2
+}
 
-	result, err := ApplyPendingRestore(targetDir, targetSkills)
-	if err != nil || result == nil || !result.Applied || result.ID != uploadResp2.RestoreID {
-		t.Fatalf("restore not applied: result=%+v err=%v wantID=%q", result, err, uploadResp2.RestoreID)
-	}
-	if again, err := ApplyPendingRestore(targetDir, targetSkills); err != nil || again != nil {
-		t.Fatalf("pending restore applied twice: result=%+v err=%v", again, err)
-	}
-	restored, err := pgdb.Open(targetDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restored.Close()
-	if got, err := restored.GetTask(task.ID); err != nil || got == nil || got.Goal != "migrate me" {
+// g2CheckRestoredDatabase checks the rows of the restored database: the task,
+// the settings, the archive path and the task ID sequence.
+func g2CheckRestoredDatabase(t *testing.T, restored *pgdb.DB, taskID int64, targetDir string) {
+	t.Helper()
+	if got, err := restored.GetTask(taskID); err != nil || got == nil || got.Goal != "migrate me" {
 		t.Fatalf("restored task=%+v err=%v", got, err)
 	}
-	if value, ok, _ := restored.GetSetting("backup.marker"); !ok || value != "from-source" {
-		t.Fatalf("restored setting=%q ok=%v", value, ok)
+	if value, ok, err := restored.GetSetting("backup.marker"); err != nil || !ok || value != "from-source" {
+		t.Fatalf("restored setting=%q ok=%v err=%v", value, ok, err)
 	}
-	if _, ok, _ := restored.GetSetting("backup.stale"); ok {
-		t.Fatal("target-only setting survived the restore")
+	if _, ok, err := restored.GetSetting("backup.stale"); err != nil || ok {
+		t.Fatalf("target-only setting survived the restore: ok=%v err=%v", ok, err)
 	}
 	var restoredArchivePath string
-	if err := restored.QueryRow(`SELECT archive_path FROM task_archives WHERE task_id=$1`, task.ID).Scan(&restoredArchivePath); err != nil {
+	if err := restored.QueryRowContext(t.Context(), `SELECT archive_path FROM task_archives WHERE task_id=$1`, taskID).Scan(&restoredArchivePath); err != nil {
 		t.Fatal(err)
 	}
 	if want := filepath.Join(targetDir, "archives", "tasks", "task-1.tar.zst"); restoredArchivePath != want {
@@ -198,44 +246,23 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert after restore (sequence not reset?): %v", err)
 	}
-	if next.ID <= task.ID {
-		t.Fatalf("new task id %d does not follow restored id %d", next.ID, task.ID)
+	if next.ID <= taskID {
+		t.Fatalf("new task id %d does not follow restored id %d", next.ID, taskID)
 	}
+}
 
-	for path, want := range map[string]string{
-		filepath.Join(targetDir, "tasks", fmt.Sprint(task.ID), "note.txt"): "task workspace",
-		filepath.Join(targetDir, "archives", "tasks", "task-1.tar.zst"):    "archive package",
-		filepath.Join(targetSkills, "custom-skill", "SKILL.md"):            "---\nname: custom-skill\n---\n",
-		filepath.Join(targetSkills, "shipped", "SKILL.md"):                 "new copy",
-	} {
-		if got, err := os.ReadFile(path); err != nil || string(got) != want {
-			t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+// g2CheckNoUploadDirs fails the test when dir holds an entry whose name
+// starts with backupUploadPrefix. The text what starts the failure message.
+func g2CheckNoUploadDirs(t *testing.T, dir, what string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), backupUploadPrefix) {
+			t.Fatalf("%s: %s", what, entry.Name())
 		}
-	}
-	if _, err := os.Stat(filepath.Join(targetDir, "traffic", "_index", "index.sqlite")); err != nil {
-		t.Fatalf("traffic index snapshot not restored: %v", err)
-	}
-	for _, gone := range []string{
-		filepath.Join(targetDir, "tasks", "999"),
-		filepath.Join(targetDir, ".restore-failed"),
-		filepath.Join(targetDir, backupPendingDir),
-		filepath.Join(targetDir, backupPreviousDir),
-	} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("%s should not exist after restore: %v", gone, err)
-		}
-	}
-
-	// A load that fails midway must leave the database exactly as it was.
-	broken := []pgdb.RestoreTable{{
-		BackupTable: pgdb.BackupTable{Name: "settings", Columns: []string{"key", "value"}, Rows: 2},
-		Opener:      testBytesTableOpener{data: []byte("only\tone\n")},
-	}}
-	if err := restored.RestoreTables(context.Background(), broken, pgdb.PathPrefixMove{}); err == nil {
-		t.Fatal("row-count mismatch was accepted")
-	}
-	if got, err := restored.GetTask(task.ID); err != nil || got == nil {
-		t.Fatalf("failed restore lost data: task=%+v err=%v", got, err)
 	}
 }
 
@@ -248,22 +275,17 @@ func TestBackupRestoreRejectsForeignPackage(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
-	s.backupRestore(w, httptest.NewRequest("POST", "/api/system/backup/restore", strings.NewReader("not a backup")))
+	s.backupRestore(w, newTestRequest(t, "POST", "/api/system/backup/restore", strings.NewReader("not a backup")))
 	if w.Code != 400 {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, backupPendingDir)); !os.IsNotExist(err) {
 		t.Fatalf("invalid upload left a pending restore: %v", err)
 	}
-	entries, _ := os.ReadDir(dataDir)
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), backupUploadPrefix) {
-			t.Fatalf("invalid upload left staging dir %s", entry.Name())
-		}
-	}
+	g2CheckNoUploadDirs(t, dataDir, "invalid upload left staging dir")
 }
 
 func TestBackupRestoreWindowsPathsAndPausesUnpausedTasks(t *testing.T) {
@@ -279,40 +301,8 @@ func TestBackupRestoreWindowsPathsAndPausesUnpausedTasks(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer src.Close()
-	activeTask, err := src.CreateTask("active", "running goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := src.Exec(`UPDATE tasks SET status='running', paused=false, queued=true, schedule_paused=true WHERE id=$1`, activeTask.ID); err != nil {
-		t.Fatal(err)
-	}
-	doneTask, err := src.CreateTask("done", "finished goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := src.Exec(`UPDATE tasks SET status='done', paused=false WHERE id=$1`, doneTask.ID); err != nil {
-		t.Fatal(err)
-	}
-	otherTask, err := src.CreateTask("other", "linux path goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := src.Exec(`UPDATE tasks SET status='done', paused=false WHERE id=$1`, otherTask.ID); err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range []struct {
-		id   int64
-		path string
-	}{
-		{activeTask.ID, `C:\lantern\data\archives\tasks\win-1.tar.zst`},
-		{doneTask.ID, `C:\lantern\data-old\archives\tasks\prefix-collision.tar.zst`},
-		{otherTask.ID, `/app/data/archives/tasks/already-linux.tar.zst`},
-	} {
-		if _, err := src.Exec(`INSERT INTO task_archives(task_id, state, archive_path) VALUES ($1, 'ready', $2)`, row.id, row.path); err != nil {
-			t.Fatal(err)
-		}
-	}
+	defer g2Close(t, "source database", src)
+	activeID, doneID, otherID := g2SeedWindowsPathTasks(t, src)
 
 	collector := &testBackupCollector{}
 	err = src.DumpTables(context.Background(), collector)
@@ -325,40 +315,80 @@ func TestBackupRestoreWindowsPathsAndPausesUnpausedTasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dst.Close()
+	defer g2Close(t, "target database", dst)
 	move := pgdb.PathPrefixMove{From: `C:\lantern\data`, FromSeparator: `\`, To: `/app/data`, ToSeparator: `/`}
-	if err := dst.RestoreTables(context.Background(), dumped, move); err != nil {
-		t.Fatal(err)
+	if restoreErr := dst.RestoreTables(context.Background(), dumped, move); restoreErr != nil {
+		t.Fatal(restoreErr)
 	}
 
 	var paused, queued, schedulePaused bool
 	var pauseReason string
-	if err := dst.QueryRow(`SELECT paused, pause_reason, queued, schedule_paused FROM tasks WHERE id=$1`, activeTask.ID).
-		Scan(&paused, &pauseReason, &queued, &schedulePaused); err != nil {
-		t.Fatal(err)
+	if scanErr := dst.QueryRowContext(t.Context(), `SELECT paused, pause_reason, queued, schedule_paused FROM tasks WHERE id=$1`, activeID).
+		Scan(&paused, &pauseReason, &queued, &schedulePaused); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if !paused || pauseReason != "paused_by_user" || queued || schedulePaused {
 		t.Fatalf("restored active task not safely paused: paused=%v reason=%q queued=%v schedule_paused=%v", paused, pauseReason, queued, schedulePaused)
 	}
-	if err := dst.QueryRow(`SELECT paused FROM tasks WHERE id=$1`, doneTask.ID).Scan(&paused); err != nil {
-		t.Fatal(err)
+	if scanErr := dst.QueryRowContext(t.Context(), `SELECT paused FROM tasks WHERE id=$1`, doneID).Scan(&paused); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if paused {
 		t.Fatal("terminal done task should not be flipped to paused")
 	}
 	for id, want := range map[int64]string{
-		activeTask.ID: `/app/data/archives/tasks/win-1.tar.zst`,
-		doneTask.ID:   `C:\lantern\data-old\archives\tasks\prefix-collision.tar.zst`,
-		otherTask.ID:  `/app/data/archives/tasks/already-linux.tar.zst`,
+		activeID: `/app/data/archives/tasks/win-1.tar.zst`,
+		doneID:   `C:\lantern\data-old\archives\tasks\prefix-collision.tar.zst`,
+		otherID:  `/app/data/archives/tasks/already-linux.tar.zst`,
 	} {
 		var got string
-		if err := dst.QueryRow(`SELECT archive_path FROM task_archives WHERE task_id=$1`, id).Scan(&got); err != nil {
-			t.Fatal(err)
+		if scanErr := dst.QueryRowContext(t.Context(), `SELECT archive_path FROM task_archives WHERE task_id=$1`, id).Scan(&got); scanErr != nil {
+			t.Fatal(scanErr)
 		}
 		if got != want {
 			t.Fatalf("task %d archive_path = %q, want %q", id, got, want)
 		}
 	}
+}
+
+// g2SeedWindowsPathTasks makes an active task, a done task and a third task
+// in src, each with an archive path. It returns the three task IDs.
+func g2SeedWindowsPathTasks(t *testing.T, src *pgdb.DB) (activeID, doneID, otherID int64) {
+	t.Helper()
+	activeTask, err := src.CreateTask("active", "running goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, execErr := src.ExecContext(t.Context(), `UPDATE tasks SET status='running', paused=false, queued=true, schedule_paused=true WHERE id=$1`, activeTask.ID); execErr != nil {
+		t.Fatal(execErr)
+	}
+	doneTask, err := src.CreateTask("done", "finished goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, execErr := src.ExecContext(t.Context(), `UPDATE tasks SET status='done', paused=false WHERE id=$1`, doneTask.ID); execErr != nil {
+		t.Fatal(execErr)
+	}
+	otherTask, err := src.CreateTask("other", "linux path goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, execErr := src.ExecContext(t.Context(), `UPDATE tasks SET status='done', paused=false WHERE id=$1`, otherTask.ID); execErr != nil {
+		t.Fatal(execErr)
+	}
+	for _, row := range []struct {
+		id   int64
+		path string
+	}{
+		{activeTask.ID, `C:\lantern\data\archives\tasks\win-1.tar.zst`},
+		{doneTask.ID, `C:\lantern\data-old\archives\tasks\prefix-collision.tar.zst`},
+		{otherTask.ID, `/app/data/archives/tasks/already-linux.tar.zst`},
+	} {
+		if _, execErr := src.ExecContext(t.Context(), `INSERT INTO task_archives(task_id, state, archive_path) VALUES ($1, 'ready', $2)`, row.id, row.path); execErr != nil {
+			t.Fatal(execErr)
+		}
+	}
+	return activeTask.ID, doneTask.ID, otherTask.ID
 }
 
 func TestApplyPendingRestoreFailsFastOnFileInstallError(t *testing.T) {
@@ -404,11 +434,12 @@ func TestApplyPendingRestoreFailsFastOnFileInstallError(t *testing.T) {
 	if err != nil || res == nil || !res.Applied || res.ID != "rid-file-fail" {
 		t.Fatalf("resume after file install failure failed: result=%+v err=%v", res, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(dataDir, "tasks", "1", "note.txt")); err != nil || string(got) != "restored note" {
-		t.Fatalf("tasks note=%q err=%v", got, err)
+	if got, readErr := g2ReadFile(filepath.Join(dataDir, "tasks", "1", "note.txt")); readErr != nil || string(got) != "restored note" {
+		t.Fatalf("tasks note=%q err=%v", got, readErr)
 	}
-	if got, err := os.ReadFile(filepath.Join(realSkillDir, "custom-skill", "SKILL.md")); err != nil || string(got) != "skill body" {
-		t.Fatalf("skill=%q err=%v", got, err)
+	if got, readErr := g2ReadFile(filepath.Join(realSkillDir, "custom-skill", "SKILL.md")); readErr != nil || string(got) != "skill body" {
+		t.Fatalf("skill=%q err=%v", got, readErr)
+
 	}
 	if _, statErr := os.Stat(pending); !os.IsNotExist(statErr) {
 		t.Fatalf("pending dir should be removed after completion: %v", statErr)

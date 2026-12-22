@@ -92,21 +92,21 @@ func TestFindingCaseReviewCompletionRequiresReadsNotFreshReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	conv := runs[0].ConversationID
-	defer s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, conv)
-	if _, err := s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='running' WHERE conversation_id=$1`, conv); err != nil {
-		t.Fatal(err)
+	defer g2CleanupExec(t, s.m.pg, `DELETE FROM conversations WHERE id=$1`, conv)
+	if _, execErr := s.m.pg.ExecContext(t.Context(), `UPDATE finding_case_review_runs SET state='running' WHERE conversation_id=$1`, conv); execErr != nil {
+		t.Fatal(execErr)
 	}
 	ctx := intercept.WithConvID(context.Background(), conv)
 	a := findingReviewConclusion{Summary: "Judged from concrete evidence of the object-level authorization check"}
 	for _, id := range ids {
 		a.Decisions = append(a.Decisions, findingReviewDecision{FindingID: id, Verdict: "merged", Reason: "same handler", RootCauseEvidence: "the baseline/proof of each record points to the same missing object-owner check"})
 	}
-	if err := s.saveFindingReviewConclusion(ctx, conv, a); err == nil {
+	if saveErr := s.saveFindingReviewConclusion(ctx, conv, a); saveErr == nil {
 		t.Fatal("unread findings accepted")
 	}
 	for _, id := range ids {
-		if _, err := s.performFindingCaseTool(ctx, "get_finding_record", findingCaseRequest{FindingID: json.RawMessage(fmt.Sprint(id))}); err != nil {
-			t.Fatal(err)
+		if _, readErr := s.performFindingCaseTool(ctx, "get_finding_record", findingCaseRequest{FindingID: json.RawMessage(fmt.Sprint(id))}); readErr != nil {
+			t.Fatal(readErr)
 		}
 	}
 	cid, err := s.m.pg.MergeFindingCase(ctx, task, ids, "orders", "same concrete check", "reporter")
@@ -122,7 +122,7 @@ func TestFindingCaseReviewCompletionRequiresReadsNotFreshReport(t *testing.T) {
 	if err := s.checkCaseReviewScope(ctx, "update_finding_case_report", findingCaseRequest{CaseID: json.RawMessage(fmt.Sprint(cid))}); err == nil {
 		t.Fatal("sealed review can still mutate")
 	}
-	if _, err := s.m.pg.Exec(`UPDATE findings SET evidence='new proof' WHERE id=$1`, ids[0]); err != nil {
+	if _, err := s.m.pg.ExecContext(t.Context(), `UPDATE findings SET evidence='new proof' WHERE id=$1`, ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.validateFindingReviewCompletion(ctx, conv); err != nil {
@@ -141,13 +141,16 @@ func TestFindingCaseReviewProtectsOriginalToolWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	conv := runs[0].ConversationID
-	defer s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, conv)
+	defer g2CleanupExec(t, s.m.pg, `DELETE FROM conversations WHERE id=$1`, conv)
 	ctx := intercept.WithConvID(context.Background(), conv)
 	workflowCall(t, ctx, s.toolUpdateFindingReport(), map[string]any{"finding_id": f.NodeID, "report": "OVERWRITE", "evidence_version": original.EvidenceVersion}, true)
-	if err := s.agentFindingTrafficAccess(ctx, f.FindingID, true); err == nil {
+	if accessErr := s.agentFindingTrafficAccess(ctx, f.FindingID, true); accessErr == nil {
 		t.Fatal("historical review can change evidence")
 	}
-	after, _ := s.m.pg.GetFinding(original.ID)
+	after, err := s.m.pg.GetFinding(original.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if after.Report != original.Report || after.EvidenceVersion != original.EvidenceVersion || after.Status != original.Status || after.Severity != original.Severity {
 		t.Fatal("original changed")
 	}
@@ -162,12 +165,16 @@ func TestFindingCaseReviewRejectsSuggestedVerdict(t *testing.T) {
 		t.Fatal(err)
 	}
 	conv := runs[0].ConversationID
-	defer s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, conv)
-	s.m.pg.Exec(`UPDATE finding_case_review_runs SET state='running' WHERE conversation_id=$1`, conv)
+	defer g2CleanupExec(t, s.m.pg, `DELETE FROM conversations WHERE id=$1`, conv)
+	if _, execErr := s.m.pg.ExecContext(t.Context(), `UPDATE finding_case_review_runs SET state='running' WHERE conversation_id=$1`, conv); execErr != nil {
+		t.Fatal(execErr)
+	}
 	ctx := intercept.WithConvID(context.Background(), conv)
 	a := findingReviewConclusion{Summary: "attempt to submit the retired suggested verdict"}
 	for _, id := range ids[:2] {
-		s.performFindingCaseTool(ctx, "get_finding_record", findingCaseRequest{FindingID: json.RawMessage(fmt.Sprint(id))})
+		if _, readErr := s.performFindingCaseTool(ctx, "get_finding_record", findingCaseRequest{FindingID: json.RawMessage(fmt.Sprint(id))}); readErr != nil {
+			t.Fatal(readErr)
+		}
 		a.Decisions = append(a.Decisions, findingReviewDecision{FindingID: id, Verdict: "suggested", Reason: "suspected duplicate", RootCauseEvidence: "root-cause evidence missing"})
 	}
 	if err := s.saveFindingReviewConclusion(ctx, conv, a); err == nil {
@@ -185,18 +192,33 @@ func TestFindingCaseReviewCandidatesStayWithinSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	conv := runs[0].ConversationID
-	defer s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, conv)
+	defer g2CleanupExec(t, s.m.pg, `DELETE FROM conversations WHERE id=$1`, conv)
 	ctx := intercept.WithConvID(context.Background(), conv)
 	a := findingCaseRequest{FindingID: json.RawMessage(fmt.Sprint(ids[0]))}
 	v, err := s.performFindingCaseTool(ctx, "search_finding_duplicates", a)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.(map[string]any)["total"].(int) != 1 {
+	if g2DuplicateTotal(t, v) != 1 {
 		t.Fatal("unselected candidates leaked", v)
 	}
 	v, err = s.performFindingCaseTool(context.Background(), "search_finding_duplicates", a)
-	if err != nil || v.(map[string]any)["total"].(int) != 2 {
+	if err != nil || g2DuplicateTotal(t, v) != 2 {
 		t.Fatal("normal candidate search changed", v, err)
 	}
+}
+
+// g2DuplicateTotal returns the "total" number of a duplicate search answer,
+// or stops the test when the answer has another shape.
+func g2DuplicateTotal(t *testing.T, v any) int {
+	t.Helper()
+	answer, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("search answer is %T, want map", v)
+	}
+	total, ok := answer["total"].(int)
+	if !ok {
+		t.Fatalf("search total is %T, want int", answer["total"])
+	}
+	return total
 }
