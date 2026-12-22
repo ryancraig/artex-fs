@@ -32,7 +32,7 @@ func newScopeFixture(t *testing.T, dir string) *scopeFixture {
 		t.Skipf("postgres unavailable: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); m.Close() })
+	t.Cleanup(func() { cancel(); closeManagerForTest(t, m) })
 	s := New(ctx, m, dir, dir, dir, BuildInfo{})
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -41,13 +41,12 @@ func newScopeFixture(t *testing.T, dir string) *scopeFixture {
 	return &scopeFixture{t: t, m: m, s: s, h: s.Handler(), k: token}
 }
 
-func (f *scopeFixture) call(method, path, body string) (int, map[string]any) {
+func (f *scopeFixture) call(method, path, body string) (code int, out map[string]any) {
 	f.t.Helper()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req := newTestRequest(f.t, method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+f.k)
 	rec := httptest.NewRecorder()
 	f.h.ServeHTTP(rec, req)
-	var out map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		f.t.Fatalf("%s %s: status=%d body=%q", method, path, rec.Code, rec.Body.String())
 	}
@@ -60,7 +59,10 @@ func (f *scopeFixture) create(scope string) *Task {
 	if code != http.StatusCreated {
 		f.t.Fatalf("create: status=%d body=%v", code, out)
 	}
-	id, _ := out["id"].(string)
+	id, isString := out["id"].(string)
+	if !isString {
+		f.t.Fatalf("create: id is %T, want string: %v", out["id"], out)
+	}
 	task, ok := f.m.Task(id)
 	if !ok {
 		f.t.Fatalf("task %q not found", id)

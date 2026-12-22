@@ -134,7 +134,7 @@ func TestAPIDoesNotAcceptACPTokens(t *testing.T) {
 	s, _, _ := acpTestServer(t, "list_tasks")
 	h := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	for _, path := range []string{"/api/tasks", "/api/exploration/findings/export"} {
-		req := httptest.NewRequest(http.MethodGet, path, http.NoBody)
+		req := newTestRequest(t, http.MethodGet, path, http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+acpTestJWT)
 		req.Header.Set("X-Lantern-Target", "example.com")
 		w := httptest.NewRecorder()
@@ -200,14 +200,14 @@ func TestMCPACPRecordsTheAgentOnATask(t *testing.T) {
 		}
 	})
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
-		t.Fatal(err)
+	if concErr := m.SetConcurrency(false, defaultConcurrencyLimit); concErr != nil {
+		t.Fatal(concErr)
 	}
 	restoreMCPSettings(t, m)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
-	if err := s.basicAuth.load(m.pg); err != nil {
-		t.Fatal(err)
+	if loadErr := s.basicAuth.load(m.pg); loadErr != nil {
+		t.Fatal(loadErr)
 	}
 	s.mcpACP = &fakeACP{allow: map[string]bool{"spawn_task": true, "export_task_envelope": true}}
 	srv := httptest.NewServer(s.Handler())
@@ -227,8 +227,8 @@ func TestMCPACPRecordsTheAgentOnATask(t *testing.T) {
 		TaskID string `json:"task_id"`
 	}
 	args := map[string]any{"description": "acp " + suffix, "goal": "test https://app." + root, "company_ids": []int64{company.ID}}
-	if _, err := mcpCallTool(t, c, "spawn_task", args, &spawned); err != nil {
-		t.Fatal(err)
+	if _, callErr := mcpCallTool(t, c, "spawn_task", args, &spawned); callErr != nil {
+		t.Fatal(callErr)
 	}
 	defer func() {
 		if _, derr := m.DeleteTask(context.Background(), spawned.TaskID, DeleteTaskOptions{}); derr != nil {
@@ -285,7 +285,7 @@ func assertACPAudit(t *testing.T, pg *db.DB) {
 			t.Errorf("no ACP audit row for %s in %v", want, tools)
 		}
 	}
-	if _, err := pg.Exec(`DELETE FROM mcp_audit_log WHERE agent='scanner-1'`); err != nil {
+	if _, err := pg.ExecContext(t.Context(), `DELETE FROM mcp_audit_log WHERE agent='scanner-1'`); err != nil {
 		t.Error(err)
 	}
 }
@@ -304,7 +304,7 @@ func restoreMCPSettings(t *testing.T, m *Manager) {
 			if exists {
 				rerr = m.pg.SetSetting(key, old)
 			} else {
-				_, rerr = m.pg.Exec("DELETE FROM settings WHERE key=$1", key)
+				_, rerr = m.pg.ExecContext(context.Background(), "DELETE FROM settings WHERE key=$1", key)
 			}
 			if rerr != nil {
 				t.Errorf("restore %s: %v", key, rerr)

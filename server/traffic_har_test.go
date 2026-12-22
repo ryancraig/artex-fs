@@ -16,13 +16,13 @@ func TestTrafficHARHandlersImportAndExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tr.Close() })
+	t.Cleanup(func() { checkCleanup(t, "close traffic store", tr.Close()) })
 
 	s := &Server{m: &Manager{traffic: tr}}
 	har := `{"log":{"version":"1.2","entries":[{"startedDateTime":"2026-12-09T11:00:00Z","request":{"method":"GET","url":"https://api.example.com/v1/profile","httpVersion":"HTTP/1.1","headers":[{"name":"Authorization","value":"Bearer tok"}]},"response":{"status":200,"headers":[{"name":"Content-Type","value":"application/json"}],"content":{"size":15,"mimeType":"application/json","text":"{\"user\":\"bob\"}"}}}]}}`
 
 	w := httptest.NewRecorder()
-	s.importTrafficHAR(w, httptest.NewRequest(http.MethodPost, "/api/traffic/import/har", strings.NewReader(har)))
+	s.importTrafficHAR(w, newTestRequest(t, http.MethodPost, "/api/traffic/import/har", strings.NewReader(har)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("import status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -32,7 +32,7 @@ func TestTrafficHARHandlersImportAndExport(t *testing.T) {
 	}
 
 	w2 := httptest.NewRecorder()
-	s.exportTrafficHAR(w2, httptest.NewRequest(http.MethodGet, "/api/traffic/export/har?host=api.example.com", nil))
+	s.exportTrafficHAR(w2, newTestRequest(t, http.MethodGet, "/api/traffic/export/har?host=api.example.com", http.NoBody))
 	if w2.Code != http.StatusOK {
 		t.Fatalf("export status=%d body=%s", w2.Code, w2.Body.String())
 	}
@@ -45,7 +45,7 @@ func TestTrafficHARHandlersImportAndExport(t *testing.T) {
 
 	// Alert 4 regression: task_id with nil asset store fails closed (503) instead of exporting global traffic.
 	w3 := httptest.NewRecorder()
-	s.exportTrafficHAR(w3, httptest.NewRequest(http.MethodGet, "/api/traffic/export/har?task_id=42", nil))
+	s.exportTrafficHAR(w3, newTestRequest(t, http.MethodGet, "/api/traffic/export/har?task_id=42", http.NoBody))
 	if w3.Code != http.StatusServiceUnavailable {
 		t.Fatalf("task_id without asset store expected 503, got %d body=%s", w3.Code, w3.Body.String())
 	}

@@ -62,15 +62,21 @@ func TestScalarStr(t *testing.T) {
 func TestEnsureSchema(t *testing.T) {
 	// empty → thin {args:string}
 	m := ensureSchema(nil)
-	props, _ := m["properties"].(map[string]any)
-	if _, ok := props["args"]; !ok {
+	props, ok := m["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("empty schema has no properties map: %v", m)
+	}
+	if _, has := props["args"]; !has {
 		t.Fatalf("empty schema should default to args: %v", m)
 	}
 	// non-empty → passthrough
 	raw := json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"}}}`)
 	m2 := ensureSchema(raw)
-	p2, _ := m2["properties"].(map[string]any)
-	if _, ok := p2["target"]; !ok {
+	p2, ok := m2["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("non-empty schema has no properties map: %v", m2)
+	}
+	if _, has := p2["target"]; !has {
 		t.Fatalf("non-empty schema should pass through: %v", m2)
 	}
 }
@@ -116,14 +122,17 @@ func TestRunHTTPTool(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotAuth = r.Header.Get("Authorization")
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
 		gotBody = string(b)
 		w.WriteHeader(201)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		writeTestBody(t, w, `{"ok":true}`)
 	}))
 	defer srv.Close()
 
-	execRaw, _ := json.Marshal(map[string]any{
+	execRaw := mustMarshal(t, map[string]any{
 		"method":  "POST",
 		"url":     srv.URL + "/submit?flag={flag}",
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
@@ -141,7 +150,9 @@ func TestRunHTTPTool(t *testing.T) {
 		Status int    `json:"status"`
 		Body   string `json:"body"`
 	}
-	_ = json.Unmarshal([]byte(res.Content[0].Text), &out)
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("decode result %q: %v", res.Content[0].Text, err)
+	}
 
 	if gotMethod != "POST" {
 		t.Fatalf("method: %q", gotMethod)
@@ -171,12 +182,12 @@ func TestDetectPython(t *testing.T) {
 // head+tail cut, so a body far past the default cap comes back shortened.
 func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	big := strings.Repeat("x", 40000) // past Capture's 30000 default
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(big))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, big)
 	}))
 	defer srv.Close()
 
-	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
+	execRaw := mustMarshal(t, map[string]any{"method": "GET", "url": srv.URL})
 	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)

@@ -31,7 +31,7 @@ func TestParseProxyBatchValidationAndDedup(t *testing.T) {
 }
 
 func TestProxyPoolSnapshotMasksCredentialsAndDisabledHealth(t *testing.T) {
-	m := &Manager{proxyPool: &proxyPoolState{entries: []proxyPoolEntry{{ProxyPoolEntry: ProxyPoolEntry{ID: "1", Enabled: false, Health: "healthy"}, RawURL: "http://user:secret@host:8080"}}, logs: []ProxySwitchLog{{From: "http://user:secret@host:8080", To: "http://user:secret2@host:8081", Reason: "timed"}}}}
+	m := &Manager{proxyPool: &proxyPoolState{entries: []proxyPoolEntry{{ProxyPoolEntry: ProxyPoolEntry{ID: "1", Enabled: false, Health: "healthy"}, RawURL: "http://user:secret@host:8080"}}, logs: []ProxySwitchLog{{From: "http://user:secret@host:8080", To: "http://user:secret2@host:8081", Reason: "timed"}}}} //nolint:gosec // G101: a fake credential that the mask must hide
 	entries, _, logs := m.ProxyPoolSnapshot()
 	if strings.Contains(entries[0].URL, "secret") || entries[0].Health != "disabled" {
 		t.Fatalf("entry leaked or wrong state: %+v", entries[0])
@@ -53,7 +53,7 @@ func TestProxyPoolEmptyResponseUsesArrays(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Server{m: &Manager{proxyPool: tc.pool}}
 			w := httptest.NewRecorder()
-			s.getProxyPool(w, httptest.NewRequest(http.MethodGet, "/api/settings/proxy-pool", nil))
+			s.getProxyPool(w, newTestRequest(t, http.MethodGet, "/api/settings/proxy-pool", http.NoBody))
 			if w.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 			}
@@ -92,15 +92,21 @@ func TestProxyPoolIntervalLowerBound(t *testing.T) {
 }
 
 func TestProxyPoolPersistenceKeepsRawURL(t *testing.T) {
-	b, err := json.Marshal(proxyPoolPersist{Entries: []proxyPoolEntry{{ProxyPoolEntry: ProxyPoolEntry{ID: "1", URL: "http://***@host:1"}, RawURL: "http://user:pass@host:1"}}})
+	b, err := json.Marshal(proxyPoolPersist{Entries: []proxyPoolEntry{{ProxyPoolEntry: ProxyPoolEntry{ID: "1", URL: "http://***@host:1"}, RawURL: "http://user:pass@host:1"}}}) //nolint:gosec // G101: a fake credential that the store must keep
 	if err != nil || !strings.Contains(string(b), "raw_url") || !strings.Contains(string(b), "pass") {
 		t.Fatalf("bad persistence encoding: %s", b)
 	}
 }
 
 func TestProxyPoolURLKeyNormalizesHostCase(t *testing.T) {
-	a, _ := traffic.ValidateProxyURL("http://user:pass@HOST:8080")
-	b, _ := traffic.ValidateProxyURL("http://user:pass@host:8080")
+	a, err := traffic.ValidateProxyURL("http://user:pass@HOST:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := traffic.ValidateProxyURL("http://user:pass@host:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if proxyURLKey(a) != proxyURLKey(b) {
 		t.Fatalf("keys differ: %q %q", proxyURLKey(a), proxyURLKey(b))
 	}
@@ -134,7 +140,7 @@ func TestProxyPoolUncheckedMemberDoesNotPauseBeforeFailureThreshold(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	m.globalProxy = "http://a"
 	m.proxyPool = &proxyPoolState{active: "a", entries: []proxyPoolEntry{{
 		ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "unknown"}, RawURL: "http://a",
@@ -214,10 +220,8 @@ func TestProxyPoolFailureSwitchRecoversOnlyEligibleTasks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_, _ = m.DeleteTask(context.Background(), eligible.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), exhausted.ID, DeleteTaskOptions{})
-	}()
+	defer deleteTaskForTest(t, m, eligible.ID)
+	defer deleteTaskForTest(t, m, exhausted.ID)
 	for _, task := range []*Task{eligible, exhausted} {
 		if err := m.ApplyProxyPause(task.ID); err != nil {
 			t.Fatal(err)
@@ -264,7 +268,7 @@ func TestProxyPoolReconnectKeepsAttemptsAndDoesNotAutoResumeExhausted(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	if err := m.ApplyProxyPause(task.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +310,7 @@ func TestProxyPoolDisableOrClearActiveRoutesAway(t *testing.T) {
 			{ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "healthy"}, RawURL: "http://a"},
 			{ProxyPoolEntry: ProxyPoolEntry{ID: "b", Enabled: true, Health: "healthy"}, RawURL: "http://b"},
 		})
-		r := httptest.NewRequest(http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"enabled":false}`))
+		r := newTestRequest(t, http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"enabled":false}`))
 		r.SetPathValue("id", "a")
 		w := httptest.NewRecorder()
 		s.updateProxyPool(w, r)
@@ -318,7 +322,7 @@ func TestProxyPoolDisableOrClearActiveRoutesAway(t *testing.T) {
 		s, m := newServer([]proxyPoolEntry{{
 			ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "healthy"}, RawURL: "http://a",
 		}})
-		r := httptest.NewRequest(http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"url":""}`))
+		r := newTestRequest(t, http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"url":""}`))
 		r.SetPathValue("id", "a")
 		w := httptest.NewRecorder()
 		s.updateProxyPool(w, r)
@@ -329,74 +333,83 @@ func TestProxyPoolDisableOrClearActiveRoutesAway(t *testing.T) {
 }
 
 func TestProxyPoolClearOrDeleteLastMemberRecoversOnlyEligibleProxyPauses(t *testing.T) {
-	run := func(t *testing.T, deleteLast bool) {
-		m := proxyTestManager(t)
-		m.globalProxy = "http://a"
-		m.proxyPool = &proxyPoolState{active: "a", entries: []proxyPoolEntry{{
-			ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "healthy"}, RawURL: "http://a",
-		}}}
-		eligible, err := m.CreateTask("eligible", "goal", nil, 0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		exhausted, err := m.CreateTask("exhausted", "goal", nil, 0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		userPaused, err := m.CreateTask("user paused", "goal", nil, 0, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			_, _ = m.DeleteTask(context.Background(), eligible.ID, DeleteTaskOptions{})
-			_, _ = m.DeleteTask(context.Background(), exhausted.ID, DeleteTaskOptions{})
-			_, _ = m.DeleteTask(context.Background(), userPaused.ID, DeleteTaskOptions{})
-		}()
-		for _, task := range []*Task{eligible, exhausted} {
-			if err := m.ApplyProxyPause(task.ID); err != nil {
-				t.Fatal(err)
-			}
-			task.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectGeneration = 7 })
-		}
-		exhausted.updateLifecycle(func(v *taskLifecycleState) {
-			v.ReconnectAttempt, v.ReconnectExhausted = 3, true
-		})
-		if err := m.ApplyTaskPauseOrigin(userPaused.ID, false); err != nil {
-			t.Fatal(err)
-		}
-		s := newAdmissionTestServer(m, nil)
-		for _, task := range []*Task{eligible, exhausted, userPaused} {
-			s.engine.Pause(task.ID, agent.AbortPausedByProxy)
-		}
-		if deleteLast {
-			r := httptest.NewRequest(http.MethodDelete, "/api/settings/proxy-pool/a", nil)
-			r.SetPathValue("id", "a")
-			w := httptest.NewRecorder()
-			s.deleteProxyPool(w, r)
-			if w.Code != http.StatusOK {
-				t.Fatalf("delete status=%d body=%s", w.Code, w.Body.String())
-			}
-		} else {
-			r := httptest.NewRequest(http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"url":""}`))
-			r.SetPathValue("id", "a")
-			w := httptest.NewRecorder()
-			s.updateProxyPool(w, r)
-			if w.Code != http.StatusOK {
-				t.Fatalf("clear status=%d body=%s", w.Code, w.Body.String())
-			}
-		}
-		if got := eligible.lifecycleSnapshot(); got.PauseReason != "" || got.Paused {
-			t.Fatalf("eligible proxy pause was not recovered: %+v", got)
-		}
-		if got := exhausted.lifecycleSnapshot(); got.PauseReason != "paused_by_proxy" || !got.ReconnectExhausted {
-			t.Fatalf("exhausted proxy pause was recovered: %+v", got)
-		}
-		if got := userPaused.lifecycleSnapshot(); got.PauseReason != "paused_by_user" {
-			t.Fatalf("user pause was recovered: %+v", got)
-		}
+	t.Run("clear", func(t *testing.T) { g2ClearOrDeleteLastMemberCase(t, false) })
+	t.Run("delete", func(t *testing.T) { g2ClearOrDeleteLastMemberCase(t, true) })
+}
+
+// g2ClearOrDeleteLastMemberCase removes the last pool member and checks which
+// paused tasks resume. When deleteLast is true, it deletes the member, else it clears the URL.
+func g2ClearOrDeleteLastMemberCase(t *testing.T, deleteLast bool) {
+	m := proxyTestManager(t)
+	m.globalProxy = "http://a"
+	m.proxyPool = &proxyPoolState{active: "a", entries: []proxyPoolEntry{{
+		ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "healthy"}, RawURL: "http://a",
+	}}}
+	eligible, err := m.CreateTask("eligible", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Run("clear", func(t *testing.T) { run(t, false) })
-	t.Run("delete", func(t *testing.T) { run(t, true) })
+	exhausted, err := m.CreateTask("exhausted", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userPaused, err := m.CreateTask("user paused", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		deleteTaskForTest(t, m, eligible.ID)
+		deleteTaskForTest(t, m, exhausted.ID)
+		deleteTaskForTest(t, m, userPaused.ID)
+	}()
+	for _, task := range []*Task{eligible, exhausted} {
+		if err := m.ApplyProxyPause(task.ID); err != nil {
+			t.Fatal(err)
+		}
+		task.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectGeneration = 7 })
+	}
+	exhausted.updateLifecycle(func(v *taskLifecycleState) {
+		v.ReconnectAttempt, v.ReconnectExhausted = 3, true
+	})
+	if err := m.ApplyTaskPauseOrigin(userPaused.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	s := newAdmissionTestServer(m, nil)
+	for _, task := range []*Task{eligible, exhausted, userPaused} {
+		s.engine.Pause(task.ID, agent.AbortPausedByProxy)
+	}
+	g2RemoveLastPoolMember(t, s, deleteLast)
+	if got := eligible.lifecycleSnapshot(); got.PauseReason != "" || got.Paused {
+		t.Fatalf("eligible proxy pause was not recovered: %+v", got)
+	}
+	if got := exhausted.lifecycleSnapshot(); got.PauseReason != "paused_by_proxy" || !got.ReconnectExhausted {
+		t.Fatalf("exhausted proxy pause was recovered: %+v", got)
+	}
+	if got := userPaused.lifecycleSnapshot(); got.PauseReason != "paused_by_user" {
+		t.Fatalf("user pause was recovered: %+v", got)
+	}
+}
+
+// g2RemoveLastPoolMember deletes the pool member "a", or clears its URL, through the API.
+func g2RemoveLastPoolMember(t *testing.T, s *Server, deleteLast bool) {
+	t.Helper()
+	if deleteLast {
+		r := newTestRequest(t, http.MethodDelete, "/api/settings/proxy-pool/a", http.NoBody)
+		r.SetPathValue("id", "a")
+		w := httptest.NewRecorder()
+		s.deleteProxyPool(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("delete status=%d body=%s", w.Code, w.Body.String())
+		}
+		return
+	}
+	r := newTestRequest(t, http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"url":""}`))
+	r.SetPathValue("id", "a")
+	w := httptest.NewRecorder()
+	s.updateProxyPool(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear status=%d body=%s", w.Code, w.Body.String())
+	}
 }
 
 func TestProxyPoolCaptureOffUsesLocalForwarder(t *testing.T) {
@@ -404,7 +417,7 @@ func TestProxyPoolCaptureOffUsesLocalForwarder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fp.Close()
+	defer g2Close(t, "forward proxy", fp)
 	m := &Manager{forwardProxy: fp}
 	m.proxyPoolConfigured.Store(true)
 	got := m.ProxyAddr()
@@ -414,8 +427,8 @@ func TestProxyPoolCaptureOffUsesLocalForwarder(t *testing.T) {
 }
 
 func TestProxyPoolClearedRuntimeForwarderFallsBackToDirect(t *testing.T) {
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "direct-ok")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, "direct-ok")
 	}))
 	defer target.Close()
 	m := proxyTestManager(t)
@@ -427,12 +440,12 @@ func TestProxyPoolClearedRuntimeForwarderFallsBackToDirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
-	resp, err := client.Get(target.URL)
+	resp, err := g2Get(t, client, target.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	defer g2Close(t, "response body", resp.Body)
+	body := g2ReadAll(t, resp.Body)
 	if resp.StatusCode != http.StatusOK || string(body) != "direct-ok" {
 		t.Fatalf("cleared runtime route status=%d body=%q", resp.StatusCode, body)
 	}
@@ -533,19 +546,19 @@ func TestProxyPoolAllMembersUnhealthyKeepsProxyConfigured(t *testing.T) {
 }
 
 func TestProxyPoolMaskedEditHotCutsCoolingActiveMember(t *testing.T) {
-	m := &Manager{globalProxy: "http://old:secret@old.example:8080", proxyPool: &proxyPoolState{active: "a", entries: []proxyPoolEntry{{
+	m := &Manager{globalProxy: "http://old:secret@old.example:8080", proxyPool: &proxyPoolState{active: "a", entries: []proxyPoolEntry{{ //nolint:gosec // G101: a fake credential that the edit must keep
 		ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "unhealthy-cooling", ConsecutiveFailures: 3},
 		RawURL:         "http://old:secret@old.example:8080",
 	}}}}
 	s := &Server{m: m}
-	r := httptest.NewRequest(http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"url":"http://***@new.example:9090"}`))
+	r := newTestRequest(t, http.MethodPatch, "/api/settings/proxy-pool/a", strings.NewReader(`{"url":"http://***@new.example:9090"}`))
 	r.SetPathValue("id", "a")
 	w := httptest.NewRecorder()
 	s.updateProxyPool(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
-	if got := m.GlobalProxy(); got != "http://old:secret@new.example:9090" {
+	if got := m.GlobalProxy(); got != "http://old:secret@new.example:9090" { //nolint:gosec // G101: a fake credential that the edit must keep
 		t.Fatalf("active proxy=%q", got)
 	}
 	if got := m.proxyPool.entries[0].Health; got != "healthy" {
@@ -560,7 +573,7 @@ func TestProxyPoolDeleteNeverRetainsDeletedRuntimeURL(t *testing.T) {
 	}}}
 	s := &Server{m: m}
 	deleteEntry := func(id string) {
-		r := httptest.NewRequest(http.MethodDelete, "/api/settings/proxy-pool/"+id, nil)
+		r := newTestRequest(t, http.MethodDelete, "/api/settings/proxy-pool/"+id, http.NoBody)
 		r.SetPathValue("id", id)
 		w := httptest.NewRecorder()
 		s.deleteProxyPool(w, r)
@@ -600,30 +613,30 @@ func TestProxyPoolEmptyPersistenceDoesNotResurrectLegacyProxy(t *testing.T) {
 		ProxyPoolEntry: ProxyPoolEntry{ID: "a", Enabled: true, Health: "healthy"}, RawURL: "http://deleted.example:8080",
 	}}}
 	m.globalProxy = "http://deleted.example:8080"
-	if err := m.persistProxyPoolLocked(); err != nil {
-		_ = m.Close()
-		t.Fatal(err)
+	if persistErr := m.persistProxyPoolLocked(); persistErr != nil {
+		closeManagerForTest(t, m)
+		t.Fatal(persistErr)
 	}
 	s := &Server{m: m}
-	r := httptest.NewRequest(http.MethodDelete, "/api/settings/proxy-pool/a", nil)
+	r := newTestRequest(t, http.MethodDelete, "/api/settings/proxy-pool/a", http.NoBody)
 	r.SetPathValue("id", "a")
 	w := httptest.NewRecorder()
 	s.deleteProxyPool(w, r)
 	if w.Code != http.StatusOK {
-		_ = m.Close()
+		closeManagerForTest(t, m)
 		t.Fatalf("delete status=%d body=%s", w.Code, w.Body.String())
 	}
 	if got := m.GlobalProxy(); got != "" {
 		t.Fatalf("delete left runtime proxy=%q", got)
 	}
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
+	if closeErr := m.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
 	m2, err := NewManager(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m2.Close()
+	defer closeManagerForTest(t, m2)
 	if got := m2.GlobalProxy(); got != "" || len(m2.proxyPoolEntries()) != 0 {
 		t.Fatalf("empty persisted pool resurrected proxy=%q entries=%d", got, len(m2.proxyPoolEntries()))
 	}
@@ -634,7 +647,7 @@ func TestMergeMaskedProxyURLPreservesOnlyPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "http://old:secret@NEW.example:9090" {
+	if got != "http://old:secret@NEW.example:9090" { //nolint:gosec // G101: a fake credential that the merge must keep
 		t.Fatalf("got %q", got)
 	}
 }
@@ -647,21 +660,21 @@ func TestMergeMaskedProxyURLErrorIsMasked(t *testing.T) {
 }
 
 func TestDynamicForwardProxyUsesCurrentUpstream(t *testing.T) {
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }))
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeTestBody(t, w, "ok") }))
 	defer target.Close()
 	up := ""
 	fp, err := newDynamicForwardProxy(func() string { return up })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fp.Close()
-	pu, _ := url.Parse(fp.Addr())
+	defer g2Close(t, "forward proxy", fp)
+	pu := g2ParseURL(t, fp.Addr())
 	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
-	resp, err := c.Get(target.URL)
+	resp, err := g2Get(t, c, target.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer g2Close(t, "response body", resp.Body)
 	if resp.StatusCode != 200 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -689,30 +702,32 @@ func TestDynamicForwardProxyConnectAuthenticatedUpstreamAndBufferedBytes(t *test
 		if err != nil {
 			return
 		}
-		defer c.Close()
-		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\nupstream-buffer")
-		_ = rw.Flush()
+		defer g2Close(t, "hijacked upstream conn", c)
+		g2WriteAndFlush(t, rw.Writer, "HTTP/1.1 200 Connection Established\r\n\r\nupstream-buffer")
 	}))
 	defer upstream.Close()
-	up, _ := url.Parse(upstream.URL)
+	up := g2ParseURL(t, upstream.URL)
 	up.User = url.UserPassword(user, pass)
 	fp, err := newDynamicForwardProxy(func() string { return up.String() })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fp.Close()
+	defer g2Close(t, "forward proxy", fp)
 
-	c, err := net.Dial("tcp", strings.TrimPrefix(fp.Addr(), "http://"))
+	c, err := g2Dial(t, strings.TrimPrefix(fp.Addr(), "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	_, _ = fmt.Fprintf(c, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
+	defer g2Close(t, "client conn", c)
+	if _, werr := fmt.Fprintf(c, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"); werr != nil {
+		t.Fatal(werr)
+	}
 	rd := bufio.NewReader(c)
 	resp, err := http.ReadResponse(rd, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer g2Close(t, "CONNECT response body", resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("local CONNECT status %s", resp.Status)
 	}
@@ -723,70 +738,33 @@ func TestDynamicForwardProxyConnectAuthenticatedUpstreamAndBufferedBytes(t *test
 }
 
 func TestDynamicForwardProxyConnectForwardsHijackBufferedClientBytes(t *testing.T) {
-	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer targetLn.Close()
-	go func() {
-		c, err := targetLn.Accept()
-		if err != nil {
-			return
-		}
-		defer c.Close()
-		buf := make([]byte, len("hello"))
-		if _, err := io.ReadFull(c, buf); err == nil {
-			_, _ = c.Write([]byte("target"))
-		}
-	}()
-	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			http.Error(w, "connect required", 405)
-			return
-		}
-		c, err := net.Dial("tcp", targetLn.Addr().String())
-		if err != nil {
-			http.Error(w, err.Error(), 502)
-			return
-		}
-		h, _ := w.(http.Hijacker)
-		client, rw, err := h.Hijack()
-		if err != nil {
-			_ = c.Close()
-			return
-		}
-		defer client.Close()
-		defer c.Close()
-		_, _ = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
-		_ = rw.Flush()
-		buf := make([]byte, len("hello"))
-		if _, err := io.ReadFull(rw.Reader, buf); err != nil {
-			return
-		}
-		_, _ = c.Write(buf)
-		response := make([]byte, len("target"))
-		if _, err := io.ReadFull(c, response); err == nil {
-			_, _ = client.Write(response)
-		}
-	}))
+	targetLn := g2Listen(t)
+	defer g2Close(t, "target listener", targetLn)
+	go g2ServeHelloTarget(t, targetLn)
+	proxyServer := httptest.NewServer(g2ConnectRelayHandler(t, targetLn.Addr().String()))
 	defer proxyServer.Close()
 	fp, err := newDynamicForwardProxy(func() string { return proxyServer.URL })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fp.Close()
-	c, err := net.Dial("tcp", strings.TrimPrefix(fp.Addr(), "http://"))
+	defer g2Close(t, "forward proxy", fp)
+	c, err := g2Dial(t, strings.TrimPrefix(fp.Addr(), "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	_, _ = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\nhello", targetLn.Addr().String(), targetLn.Addr().String())
+	defer g2Close(t, "client conn", c)
+	if _, werr := fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\nhello", targetLn.Addr().String(), targetLn.Addr().String()); werr != nil {
+		t.Fatal(werr)
+	}
 	rd := bufio.NewReader(c)
 	resp, err := http.ReadResponse(rd, &http.Request{Method: http.MethodConnect})
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT response=%v status=%v", err, resp)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	defer g2Close(t, "CONNECT response body", resp.Body)
+	if deadlineErr := c.SetReadDeadline(time.Now().Add(2 * time.Second)); deadlineErr != nil {
+		t.Fatal(deadlineErr)
+	}
 	b, err := io.ReadAll(io.LimitReader(rd, int64(len("target"))))
 	if err != nil || string(b) != "target" {
 		t.Fatalf("target response=%q err=%v", b, err)
@@ -794,27 +772,80 @@ func TestDynamicForwardProxyConnectForwardsHijackBufferedClientBytes(t *testing.
 }
 
 func TestDialHTTPConnectBlackholeHonorsContext(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	ln := g2Listen(t)
+	defer g2Close(t, "listener", ln)
 	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			defer c.Close()
-			_, _ = io.Copy(io.Discard, c)
+		c, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			defer g2Close(t, "blackhole conn", c)
+			if _, copyErr := io.Copy(io.Discard, c); copyErr != nil {
+				t.Logf("blackhole read: %v", copyErr)
+			}
 		}
 	}()
-	u, _ := url.Parse("http://" + ln.Addr().String())
+	u := g2ParseURL(t, "http://"+ln.Addr().String())
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	_, err = dialHTTPConnect(ctx, u, "example.test:443")
+	_, err := dialHTTPConnect(ctx, u, "example.test:443")
+
 	if err == nil {
 		t.Fatal("blackholed CONNECT unexpectedly succeeded")
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("context cancellation took %s", elapsed)
+	}
+}
+
+// g2ServeHelloTarget accepts one connection on ln. It reads "hello" and
+// answers "target".
+func g2ServeHelloTarget(t *testing.T, ln net.Listener) {
+	c, err := ln.Accept()
+	if err != nil {
+		return
+	}
+	defer g2Close(t, "target conn", c)
+	buf := make([]byte, len("hello"))
+	if _, readErr := io.ReadFull(c, buf); readErr == nil {
+		g2Write(t, c, []byte("target"))
+	}
+}
+
+// g2ConnectRelayHandler returns an upstream proxy handler. It accepts CONNECT,
+// sends "hello" to targetAddr and sends the answer back to the client.
+func g2ConnectRelayHandler(t *testing.T, targetAddr string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "connect required", http.StatusMethodNotAllowed)
+			return
+		}
+		c, err := (&net.Dialer{}).DialContext(r.Context(), "tcp", targetAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		h, ok := w.(http.Hijacker)
+		if !ok {
+			g2Close(t, "target conn", c)
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		client, rw, err := h.Hijack()
+		if err != nil {
+			g2Close(t, "target conn", c)
+			return
+		}
+		defer g2Close(t, "hijacked client conn", client)
+		defer g2Close(t, "target conn", c)
+		g2WriteAndFlush(t, rw.Writer, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		buf := make([]byte, len("hello"))
+		if _, readErr := io.ReadFull(rw.Reader, buf); readErr != nil {
+			return
+		}
+		g2Write(t, c, buf)
+		response := make([]byte, len("target"))
+		if _, readErr := io.ReadFull(c, response); readErr == nil {
+			g2Write(t, client, response)
+		}
 	}
 }

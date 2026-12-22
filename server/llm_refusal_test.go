@@ -35,10 +35,8 @@ func TestARefusalPausesTheTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), other.ID, DeleteTaskOptions{})
-	})
+	g2DeleteTaskAtCleanup(t, m, other.ID)
+	g2DeleteTaskAtCleanup(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 

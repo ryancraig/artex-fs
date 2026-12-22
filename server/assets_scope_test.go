@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -39,7 +38,7 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	stamp := time.Now().UnixNano()
 	name := fmt.Sprintf("HTTP Strict Company %d", stamp)
@@ -50,7 +49,7 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 		t.Fatal(err)
 	}
 	companyID := created.ID
-	defer func() { _ = m.pg.Companies().DeleteCompany(companyID) }()
+	defer func() { checkCleanup(t, "delete company", m.pg.Companies().DeleteCompany(companyID)) }()
 
 	s := &Server{m: m}
 	body, err := json.Marshal(map[string]any{
@@ -60,7 +59,7 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/companies", bytes.NewReader(body))
+	req := newTestRequest(t, http.MethodPost, "/api/companies", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	s.createCompany(rec, req)
 	if rec.Code != http.StatusConflict {
@@ -80,7 +79,7 @@ func TestDeleteCompanyRefreshesLiveTaskCompanyIDs(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	companyID, _, err := m.pg.Companies().UpsertCompany(
 		fmt.Sprintf("Delete Company DTO %d", time.Now().UnixNano()), "",
@@ -94,10 +93,10 @@ func TestDeleteCompanyRefreshesLiveTaskCompanyIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 
 	s := &Server{m: m}
-	req := httptest.NewRequest(http.MethodDelete, "/api/companies/1", bytes.NewBufferString(`{}`))
+	req := newTestRequest(t, http.MethodDelete, "/api/companies/1", bytes.NewBufferString(`{}`))
 	req.SetPathValue("id", i64s(companyID))
 	rec := httptest.NewRecorder()
 	s.deleteCompany(rec, req)
@@ -121,12 +120,12 @@ func TestCompanyScopeHTTPErrorClassificationAndBounds(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	s := &Server{m: m}
 
 	t.Run("missing company is 404", func(t *testing.T) {
 		body := bytes.NewBufferString(`{"scope":[]}`)
-		req := httptest.NewRequest(http.MethodPost, "/api/companies/999999999/scope", body)
+		req := newTestRequest(t, http.MethodPost, "/api/companies/999999999/scope", body)
 		req.SetPathValue("id", "999999999")
 		rec := httptest.NewRecorder()
 		s.addCompanyScope(rec, req)
@@ -145,7 +144,7 @@ func TestCompanyScopeHTTPErrorClassificationAndBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/api/companies", bytes.NewReader(body))
+		req := newTestRequest(t, http.MethodPost, "/api/companies", bytes.NewReader(body))
 		rec := httptest.NewRecorder()
 		s.createCompany(rec, req)
 		if rec.Code != http.StatusBadRequest {
@@ -162,15 +161,17 @@ func TestCompanyScopeHTTPErrorClassificationAndBounds(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPost, "/api/companies", bytes.NewReader(body))
+		req := newTestRequest(t, http.MethodPost, "/api/companies", bytes.NewReader(body))
 		rec := httptest.NewRecorder()
 		s.createCompany(rec, req)
 		var created struct {
 			ID    int64 `json:"id"`
 			Added int   `json:"scope_added"`
 		}
-		_ = json.Unmarshal(rec.Body.Bytes(), &created)
-		defer func() { _ = m.pg.Companies().DeleteCompany(created.ID) }()
+		if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+			t.Fatalf("decode status=%d body=%s: %v", rec.Code, rec.Body.String(), err)
+		}
+		defer func() { checkCleanup(t, "delete company", m.pg.Companies().DeleteCompany(created.ID)) }()
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 		}
@@ -181,7 +182,7 @@ func TestCompanyScopeHTTPErrorClassificationAndBounds(t *testing.T) {
 
 	t.Run("oversized request body is 413", func(t *testing.T) {
 		body := `{"name":"` + strings.Repeat("x", maxCompanyMutationBodyBytes+1) + `"}`
-		req := httptest.NewRequest(http.MethodPost, "/api/companies", strings.NewReader(body))
+		req := newTestRequest(t, http.MethodPost, "/api/companies", strings.NewReader(body))
 		rec := httptest.NewRecorder()
 		s.createCompany(rec, req)
 		if rec.Code != http.StatusRequestEntityTooLarge {
@@ -195,10 +196,10 @@ func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	s := &Server{m: m}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/assets?dsl=(", nil)
+	req := newTestRequest(t, http.MethodGet, "/api/assets?dsl=(", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.listAssets(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -208,7 +209,7 @@ func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
 	}
-	req = httptest.NewRequest(http.MethodGet, "/api/assets?type=root_domain", nil)
+	req = newTestRequest(t, http.MethodGet, "/api/assets?type=root_domain", http.NoBody)
 	rec = httptest.NewRecorder()
 	s.listAssets(rec, req)
 	if rec.Code != http.StatusInternalServerError {
@@ -221,7 +222,7 @@ func TestDeleteCompanyRejectsBadJSONAndReportsMissing(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	s := &Server{m: m}
 
 	companyID, _, err := m.pg.Companies().UpsertCompany(
@@ -230,10 +231,10 @@ func TestDeleteCompanyRejectsBadJSONAndReportsMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = m.pg.Companies().DeleteCompany(companyID) }()
+	defer func() { checkCleanup(t, "delete company", m.pg.Companies().DeleteCompany(companyID)) }()
 
 	for _, body := range []string{`{"delete_assets":`, `{}` + `{}`} {
-		req := httptest.NewRequest(http.MethodDelete, "/api/companies/1", strings.NewReader(body))
+		req := newTestRequest(t, http.MethodDelete, "/api/companies/1", strings.NewReader(body))
 		req.SetPathValue("id", i64s(companyID))
 		rec := httptest.NewRecorder()
 		s.deleteCompany(rec, req)
@@ -246,7 +247,7 @@ func TestDeleteCompanyRejectsBadJSONAndReportsMissing(t *testing.T) {
 		}
 	}
 
-	req := httptest.NewRequest(http.MethodDelete, "/api/companies/999999999", nil)
+	req := newTestRequest(t, http.MethodDelete, "/api/companies/999999999", http.NoBody)
 	req.SetPathValue("id", "999999999")
 	rec := httptest.NewRecorder()
 	s.deleteCompany(rec, req)
@@ -260,13 +261,13 @@ func TestCompanyScopeSystemFailureIsHTTP500(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	s := &Server{m: m}
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/companies/1/scope", bytes.NewBufferString(`{"scope":[]}`))
+	req := newTestRequest(t, http.MethodPost, "/api/companies/1/scope", bytes.NewBufferString(`{"scope":[]}`))
 	req.SetPathValue("id", "1")
 	rec := httptest.NewRecorder()
 	s.addCompanyScope(rec, req)

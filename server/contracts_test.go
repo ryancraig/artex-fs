@@ -27,7 +27,7 @@ func readSources(t *testing.T, pattern string) map[string]string {
 		if strings.HasSuffix(path, "_test.go") {
 			continue
 		}
-		raw, rerr := os.ReadFile(path)
+		raw, rerr := os.ReadFile(filepath.Clean(path))
 		if rerr != nil {
 			t.Fatal(rerr)
 		}
@@ -165,8 +165,8 @@ func TestToolSchemasComeFromContracts(t *testing.T) {
 	}
 	const golden = "testdata/tool_schemas.json"
 	if os.Getenv("UPDATE_TOOL_SCHEMAS") == "1" {
-		if err := os.WriteFile(golden, append(got, '\n'), 0o600); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(golden, append(got, '\n'), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 	}
 	want, err := os.ReadFile(golden)

@@ -26,7 +26,7 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close() })
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	m.traffic, err = traffic.Open(filepath.Join(m.dir, "traffic"), ":0")
 	if err != nil {
 		t.Fatal(err)
@@ -35,8 +35,11 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	if err != nil {
 		t.Fatal(err)
 	}
-	tid, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid); m.pg.DeleteTask(tid) })
+	tid := mustParseID(t, task.ID)
+	t.Cleanup(func() {
+		g2CleanupExec(t, m.pg, `DELETE FROM task_archives WHERE task_id=$1`, tid)
+		g2CleanupDBTask(t, m.pg, tid)
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
@@ -50,7 +53,7 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	}
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
-		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r := newTestRequest(t, method, path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
@@ -67,11 +70,11 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 
 func seedServerEvidenceFlow(t *testing.T, s *Server, id string, body []byte) {
 	t.Helper()
-	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'')`, id, len(body))
+	_, err := s.m.traffic.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,1,'evidence.local','POST','/','http://evidence.local/',200,'application/octet-stream',0,?,'')`, id, len(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.m.traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,'POST / HTTP/1.1','HTTP/1.1 200 OK',?,?)`, id, []byte{}, body)
+	_, err = s.m.traffic.DB().ExecContext(t.Context(), `INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,'POST / HTTP/1.1','HTTP/1.1 200 OK',?,?)`, id, []byte{}, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,29 +87,64 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 	if err != nil || worker == nil {
 		t.Fatal("missing worker", err)
 	}
-	oldPrompt, _ := pg.CurrentPrompt(worker.ID)
-	t.Cleanup(func() { pg.SavePrompt(worker.ID, oldPrompt, "restore test fixture", "test") })
-	if _, err := pg.SavePrompt(worker.ID, "USER CUSTOM PROMPT", "test", "test"); err != nil {
+	oldPrompt, err := pg.CurrentPrompt(worker.ID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, saveErr := pg.SavePrompt(worker.ID, oldPrompt, "restore test fixture", "test")
+		checkCleanup(t, "restore worker prompt", saveErr)
+	})
+	if _, saveErr := pg.SavePrompt(worker.ID, "USER CUSTOM PROMPT", "test", "test"); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	custom := json.RawMessage(`{"type":"object","properties":{"evidence":{"type":"string","description":"user evidence instructions"}},"required":["evidence"]}`)
 	for _, key := range []string{"report_finding", "update_finding_report", "get_finding_traffic"} {
-		old, err := pg.GetTool(key)
-		if err != nil || old == nil {
-			t.Fatal("missing tool", key, err)
+		old, toolErr := pg.GetTool(key)
+		if toolErr != nil || old == nil {
+			t.Fatal("missing tool", key, toolErr)
 		}
+		bindings := mustMarshal(t, old.Agents)
 		t.Cleanup(func() {
-			bindings, _ := json.Marshal(old.Agents)
-			pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled)
+			checkCleanup(t, "restore tool "+old.Key, pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled))
 		})
-		if err := pg.UpdateTool(key, "user description", custom, json.RawMessage(`["worker"]`), false); err != nil {
-			t.Fatal(err)
+		if updateErr := pg.UpdateTool(key, "user description", custom, json.RawMessage(`["worker"]`), false); updateErr != nil {
+			t.Fatal(updateErr)
 		}
 	}
-	if err := pg.SetSetting("finding_traffic_tools_v1", "false"); err != nil {
+	if setErr := pg.SetSetting("finding_traffic_tools_v1", "false"); setErr != nil {
+		t.Fatal(setErr)
+	}
+
+	s.seedFindingTrafficTools(context.Background())
+	g2CheckCustomToolsKept(t, pg)
+	reader, err := pg.GetTool("get_finding_traffic")
+	if err != nil {
 		t.Fatal(err)
 	}
+	if reader.Enabled || !contains(reader.Agents, "reporter") {
+		t.Fatal("reader should be bound without enabling it")
+	}
+	if removeErr := pg.RemoveAgentFromTool("reporter", "get_finding_traffic"); removeErr != nil {
+		t.Fatal(removeErr)
+	}
 	s.seedFindingTrafficTools(context.Background())
+	reader, err = pg.GetTool("get_finding_traffic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(reader.Agents, "reporter") {
+		t.Fatal("restart overwrote user's unbinding")
+	}
+	if got, promptErr := pg.CurrentPrompt(worker.ID); promptErr != nil || got != "USER CUSTOM PROMPT" {
+		t.Fatal("custom prompt replaced", promptErr)
+	}
+}
+
+// g2CheckCustomToolsKept checks that the tool seed kept the custom schema,
+// description and bindings of the finding tools.
+func g2CheckCustomToolsKept(t *testing.T, pg *db.DB) {
+	t.Helper()
 	for key, property := range map[string]string{"report_finding": "traffic_refs", "update_finding_report": "evidence_version"} {
 		tool, err := pg.GetTool(key)
 		if err != nil || tool == nil {
@@ -122,21 +160,6 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 		if tool.Enabled || tool.Description != "user description" || len(tool.Agents) != 1 || tool.Agents[0] != "worker" || len(schema.Required) != 1 || schema.Required[0] != "evidence" || len(schema.Properties[property]) == 0 || !strings.Contains(string(schema.Properties["evidence"]), "user evidence instructions") {
 			t.Fatalf("custom configuration overwritten: %+v", tool)
 		}
-	}
-	reader, _ := pg.GetTool("get_finding_traffic")
-	if reader.Enabled || !contains(reader.Agents, "reporter") {
-		t.Fatal("reader should be bound without enabling it")
-	}
-	if err := pg.RemoveAgentFromTool("reporter", "get_finding_traffic"); err != nil {
-		t.Fatal(err)
-	}
-	s.seedFindingTrafficTools(context.Background())
-	reader, _ = pg.GetTool("get_finding_traffic")
-	if contains(reader.Agents, "reporter") {
-		t.Fatal("restart overwrote user's unbinding")
-	}
-	if got, _ := pg.CurrentPrompt(worker.ID); got != "USER CUSTOM PROMPT" {
-		t.Fatal("custom prompt replaced")
 	}
 }
 
@@ -159,21 +182,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 		t.Fatal("not a bounded summary")
 	}
 	first, second, third := list.Bindings[0].ID, list.Bindings[1].ID, list.Bindings[2].ID
-	if w = req("PATCH", fmt.Sprintf("%s/%d", base, first), `{"version":0,"note":"stale"}`); w.Code != 409 {
-		t.Fatal(w.Code, w.Body)
-	}
-	if w = req("PUT", base+"/order", fmt.Sprintf(`{"version":1,"binding_ids":["%d","%d","%d"]}`, third, first, second)); w.Code != 200 {
-		t.Fatal(w.Code, w.Body)
-	}
-	if w = req("PUT", base+"/order", fmt.Sprintf(`{"version":2,"binding_ids":["%d"]}`, first)); w.Code != 409 {
-		t.Fatal(w.Code, w.Body)
-	}
-	if w = req("GET", fmt.Sprintf("%s/%d", base, first), ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"binary":true`) {
-		t.Fatal(w.Code, w.Body)
-	}
-	if w = req("GET", fmt.Sprintf("%s/%d/body?side=response&offset=20001", base, first), ""); w.Code != 422 {
-		t.Fatal(w.Code, w.Body)
-	}
+	g2CheckBindingRoutes(t, req, base, first, second, third)
 	if _, err := s.m.traffic.DeleteHost(context.Background(), "evidence.local"); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +210,52 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
-	archive, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	g2CheckEvidenceZip(t, w.Body.Bytes(), body, fmt.Sprintf("evidence/%d/%d/", f.FindingID, third))
+	// Reports can use snapshots with capture stopped and original rows gone.
+	result, err := s.toolGetFindingTraffic().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
+	if err != nil || !strings.Contains(result.Flatten(), "proof note") {
+		t.Fatal(result, err)
+	}
+	// Corrupt body must fail before an attachment response is sent.
+	snap := list.Bindings[0].Snapshot
+	path := filepath.Join(s.m.dir, "evidence", "blobs", snap.RespHash[:2], snap.RespHash+".bin")
+	if err = os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w = req("GET", exportURL, ""); w.Code < 400 || strings.Contains(w.Header().Get("Content-Type"), "zip") {
+		t.Fatal("corrupt export returned an attachment", w.Code)
+	}
+}
+
+// g2TrafficRequest sends an API request with a method, a path and a body.
+type g2TrafficRequest func(method, path, body string) *httptest.ResponseRecorder
+
+// g2CheckBindingRoutes checks the version guards and the detail routes of
+// the three traffic bindings of a finding.
+func g2CheckBindingRoutes(t *testing.T, req g2TrafficRequest, base string, first, second, third int64) {
+	t.Helper()
+	if w := req("PATCH", fmt.Sprintf("%s/%d", base, first), `{"version":0,"note":"stale"}`); w.Code != 409 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := req("PUT", base+"/order", fmt.Sprintf(`{"version":1,"binding_ids":["%d","%d","%d"]}`, third, first, second)); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := req("PUT", base+"/order", fmt.Sprintf(`{"version":2,"binding_ids":["%d"]}`, first)); w.Code != 409 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := req("GET", fmt.Sprintf("%s/%d", base, first), ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"binary":true`) {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := req("GET", fmt.Sprintf("%s/%d/body?side=response&offset=20001", base, first), ""); w.Code != 422 {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+// g2CheckEvidenceZip checks that the export ZIP holds three unchanged response
+// bodies and a Markdown file with a link that contains link.
+func g2CheckEvidenceZip(t *testing.T, zipped, body []byte, link string) {
+	t.Helper()
+	archive, err := zip.NewReader(bytes.NewReader(zipped), int64(len(zipped)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,9 +267,12 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw, err := io.ReadAll(r)
-		r.Close()
+		closeErr := r.Close()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if closeErr != nil {
+			t.Fatal(closeErr)
 		}
 		if strings.HasSuffix(entry.Name, "/response.bin") {
 			binaries++
@@ -223,26 +280,12 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 				t.Fatal("export changed binary")
 			}
 		}
-		if strings.HasSuffix(entry.Name, ".md") && bytes.Contains(raw, []byte(fmt.Sprintf("evidence/%d/%d/", f.FindingID, third))) {
+		if strings.HasSuffix(entry.Name, ".md") && bytes.Contains(raw, []byte(link)) {
 			linked = true
 		}
 	}
 	if binaries != 3 || !linked {
 		t.Fatalf("missing attachments/links: %d %v", binaries, linked)
-	}
-	// Reports can use snapshots with capture stopped and original rows gone.
-	result, err := s.toolGetFindingTraffic().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
-	if err != nil || !strings.Contains(result.Flatten(), "proof note") {
-		t.Fatal(result, err)
-	}
-	// Corrupt body must fail before an attachment response is sent.
-	snap := list.Bindings[0].Snapshot
-	path := filepath.Join(s.m.dir, "evidence", "blobs", snap.RespHash[:2], snap.RespHash+".bin")
-	if err = os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if w = req("GET", exportURL, ""); w.Code < 400 || strings.Contains(w.Header().Get("Content-Type"), "zip") {
-		t.Fatal("corrupt export returned an attachment", w.Code)
 	}
 }
 
@@ -265,8 +308,8 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid, _ := strconv.ParseInt(sharedTask.ID, 10, 64)
-	defer s.m.pg.DeleteTask(sid)
+	sid := mustParseID(t, sharedTask.ID)
+	defer g2CleanupDBTask(t, s.m.pg, sid)
 	shared, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{TaskID: sid, ExplorationID: sharedTask.ExpID, Summary: "shared", Severity: "low"}, []db.TrafficRef{{TrafficID: "original"}})
 	if err != nil {
 		t.Fatal(err)
@@ -287,45 +330,14 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err = s.runOneTaskArchiveJob(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
-		t.Fatal("archive retained hot finding")
+	if got, getErr := s.m.pg.GetFinding(f.FindingID); getErr != nil || got != nil {
+		t.Fatal("archive retained hot finding", getErr)
 	}
 	if err = s.evidenceStore().Collect(ctx, time.Now().Add(48*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if sb, err := s.evidenceStore().Binding(ctx, shared.FindingID, shared.Traffic.Bindings[0].ID); err != nil {
-		t.Fatal("shared binding deleted", err)
-	} else if r, _, oerr := s.evidenceStore().OpenBody(sb.Snapshot, "response"); oerr != nil {
-		t.Fatal("shared body deleted", oerr)
-	} else if r != nil {
-		_ = r.Close()
-	}
-	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
-		t.Fatal(err)
-	}
-	// Force a database error after validated body installation; then retry normally.
-	if _, err = s.m.pg.Exec(`CREATE FUNCTION fail_evidence_restore_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'restore fixture failure'; END $$`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = s.m.pg.Exec(`CREATE TRIGGER fail_evidence_restore_test BEFORE INSERT ON finding_traffic_bindings FOR EACH ROW EXECUTE FUNCTION fail_evidence_restore_test()`); err != nil {
-		t.Fatal(err)
-	}
-	defer s.m.pg.Exec(`DROP FUNCTION IF EXISTS fail_evidence_restore_test() CASCADE`)
-	if err = s.runOneTaskArchiveJob(ctx); err == nil {
-		t.Fatal("expected restore failure")
-	}
-	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
-		t.Fatal("partial restore")
-	}
-	if _, err = s.m.pg.Exec(`DROP FUNCTION fail_evidence_restore_test() CASCADE`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.runOneTaskArchiveJob(ctx); err != nil {
-		t.Fatal(err)
-	}
+	g2CheckSharedBodyKept(t, s, shared)
+	g2RestoreArchiveAfterFailure(t, s, f.FindingID, job.ID)
 	restored, err := s.m.pg.GetFindingTraffic(ctx, f.FindingID)
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +346,70 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if restored.Version != list.Version || b.ID != list.Bindings[0].ID || b.Note != "keep note" || b.Role != "proof" || b.Position != 0 {
 		t.Fatalf("restored: %+v", restored)
 	}
-	rb, err := s.evidenceStore().Binding(ctx, f.FindingID, b.ID)
+	if got := g2ReadEvidenceBody(t, s, f.FindingID, b.ID); !bytes.Equal(got, body) {
+		t.Fatal("restore changed body")
+	}
+	// The read tool enforces task visibility too.
+	result, err := s.toolGetFindingTraffic().Call(agent.WithRunInfo(ctx, agent.RunInfo{TaskID: sid}), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
+	if err != nil || !strings.Contains(result.Flatten(), "cannot read this finding") {
+		t.Fatal(result, err)
+	}
+}
+
+// g2CheckSharedBodyKept checks that the evidence body of the shared finding
+// is still in the store.
+func g2CheckSharedBodyKept(t *testing.T, s *Server, shared *db.RecordedFinding) {
+	t.Helper()
+	sb, err := s.evidenceStore().Binding(t.Context(), shared.FindingID, shared.Traffic.Bindings[0].ID)
+	if err != nil {
+		t.Fatal("shared binding deleted", err)
+	}
+	r, _, err := s.evidenceStore().OpenBody(sb.Snapshot, "response")
+	if err != nil {
+		t.Fatal("shared body deleted", err)
+	}
+	if r != nil {
+		checkCleanup(t, "close shared body", r.Close())
+	}
+}
+
+// g2RestoreArchiveAfterFailure queues a restore of the archive job, makes the
+// first run fail with a database trigger, and then restores again.
+func g2RestoreArchiveAfterFailure(t *testing.T, s *Server, findingID, jobID int64) {
+	t.Helper()
+	ctx := s.ctx
+	if _, err := s.m.pg.QueueTaskArchiveRestore(jobID); err != nil {
+		t.Fatal(err)
+	}
+	// Force a database error after validated body installation; then retry normally.
+	if _, err := s.m.pg.ExecContext(ctx, `CREATE FUNCTION fail_evidence_restore_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'restore fixture failure'; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.ExecContext(ctx, `CREATE TRIGGER fail_evidence_restore_test BEFORE INSERT ON finding_traffic_bindings FOR EACH ROW EXECUTE FUNCTION fail_evidence_restore_test()`); err != nil {
+		t.Fatal(err)
+	}
+	defer g2CleanupExec(t, s.m.pg, `DROP FUNCTION IF EXISTS fail_evidence_restore_test() CASCADE`)
+	if err := s.runOneTaskArchiveJob(ctx); err == nil {
+		t.Fatal("expected restore failure")
+	}
+	if got, err := s.m.pg.GetFinding(findingID); err != nil || got != nil {
+		t.Fatal("partial restore", err)
+	}
+	if _, err := s.m.pg.ExecContext(ctx, `DROP FUNCTION fail_evidence_restore_test() CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.QueueTaskArchiveRestore(jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJob(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// g2ReadEvidenceBody returns the response body of the evidence binding.
+func g2ReadEvidenceBody(t *testing.T, s *Server, findingID, bindingID int64) []byte {
+	t.Helper()
+	rb, err := s.evidenceStore().Binding(t.Context(), findingID, bindingID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,18 +418,14 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := io.ReadAll(r)
-	_ = r.Close()
+	closeErr := r.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, body) {
-		t.Fatal("restore changed body")
+	if closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	// The read tool enforces task visibility too.
-	result, err := s.toolGetFindingTraffic().Call(agent.WithRunInfo(ctx, agent.RunInfo{TaskID: sid}), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)
-	if err != nil || !strings.Contains(result.Flatten(), "cannot read this finding") {
-		t.Fatal(result, err)
-	}
+	return got
 }
 
 func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
@@ -368,7 +439,7 @@ func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 		t.Fatal(err)
 	}
 	var last int64
-	if err = s.m.pg.QueryRow(`SELECT COALESCE(max(id),0) FROM activity`).Scan(&last); err != nil {
+	if err = s.m.pg.QueryRowContext(t.Context(), `SELECT COALESCE(max(id),0) FROM activity`).Scan(&last); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.m.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(last, 10)); err != nil {
@@ -395,30 +466,7 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var joined strings.Builder
-	offset := int64(0)
-	for {
-		tb, err := s.evidenceStore().Binding(ctx, f.FindingID, list.Bindings[0].ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		preview, err := readEvidencePreview(s.evidenceStore(), tb.Snapshot, "response", offset, 8192)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if preview.Binary {
-			t.Fatal("valid UTF-8 classified binary")
-		}
-		joined.WriteString(preview.Content)
-		if !preview.Truncated {
-			break
-		}
-		if preview.NextOffset <= offset {
-			t.Fatal("preview made no progress")
-		}
-		offset = preview.NextOffset
-	}
-	if joined.String() != text {
+	if g2ReadPreviewSegments(t, s, f.FindingID, list.Bindings[0].ID) != text {
 		t.Fatal("UTF-8 character split damaged preview")
 	}
 	finding, err := s.m.pg.GetFinding(f.FindingID)
@@ -429,26 +477,15 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cid, _ := strconv.ParseInt(child.ID, 10, 64)
-	defer s.m.pg.DeleteTask(cid)
+	cid := mustParseID(t, child.ID)
+	defer g2CleanupDBTask(t, s.m.pg, cid)
 	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
 	suffix := "?context_task=" + child.ID
 	if w := req("GET", base+suffix, ""); w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
-	for _, method := range []string{"POST", "PATCH", "PUT", "DELETE"} {
-		path := base
-		if method == "PATCH" || method == "DELETE" {
-			path += fmt.Sprintf("/%d", list.Bindings[0].ID)
-		}
-		if method == "PUT" {
-			path += "/order"
-		}
-		w := req(method, path+suffix, `{"version":1,"traffic_refs":[{"traffic_id":"unicode"}]}`)
-		if w.Code != 403 {
-			t.Fatal(method, w.Code, w.Body)
-		}
-	}
+	g2CheckInheritedWritesForbidden(t, req, base, suffix, list.Bindings[0].ID)
+
 	if _, err = s.m.traffic.DeleteHost(context.Background(), "evidence.local"); err != nil {
 		t.Fatal(err)
 	}
@@ -470,6 +507,55 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 		}
 		if !strings.Contains(w.Body.String(), fmt.Sprint(list.Bindings[0].ID)) {
 			t.Fatal("export omitted evidence ID", format)
+		}
+	}
+}
+
+// g2ReadPreviewSegments reads the response preview of the binding in
+// segments and returns the joined text.
+func g2ReadPreviewSegments(t *testing.T, s *Server, findingID, bindingID int64) string {
+	t.Helper()
+	var joined strings.Builder
+	offset := int64(0)
+	for {
+		tb, err := s.evidenceStore().Binding(context.Background(), findingID, bindingID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preview, err := readEvidencePreview(s.evidenceStore(), tb.Snapshot, "response", offset, 8192)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preview.Binary {
+			t.Fatal("valid UTF-8 classified binary")
+		}
+		joined.WriteString(preview.Content)
+		if !preview.Truncated {
+			break
+		}
+		if preview.NextOffset <= offset {
+			t.Fatal("preview made no progress")
+		}
+		offset = preview.NextOffset
+	}
+	return joined.String()
+}
+
+// g2CheckInheritedWritesForbidden checks that each write route answers 403
+// in the context of a child task.
+func g2CheckInheritedWritesForbidden(t *testing.T, req g2TrafficRequest, base, suffix string, bindingID int64) {
+	t.Helper()
+	for _, method := range []string{"POST", "PATCH", "PUT", "DELETE"} {
+		path := base
+		if method == "PATCH" || method == "DELETE" {
+			path += fmt.Sprintf("/%d", bindingID)
+		}
+		if method == "PUT" {
+			path += "/order"
+		}
+		w := req(method, path+suffix, `{"version":1,"traffic_refs":[{"traffic_id":"unicode"}]}`)
+		if w.Code != 403 {
+			t.Fatal(method, w.Code, w.Body)
 		}
 	}
 }
