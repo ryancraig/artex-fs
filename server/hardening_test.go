@@ -12,13 +12,13 @@ import (
 )
 
 func TestExtractTokenBearerHeaderOnly(t *testing.T) {
-	reqCookie := httptest.NewRequest(http.MethodGet, "/api/tasks?token=query-tok", nil)
-	reqCookie.AddCookie(&http.Cookie{Name: "lantern_token", Value: "cookie-tok"})
+	reqCookie := newTestRequest(t, http.MethodGet, "/api/tasks?token=query-tok", http.NoBody)
+	reqCookie.AddCookie(g3RequestCookie("lantern_token", "cookie-tok"))
 	if got := extractToken(reqCookie); got != "" {
 		t.Fatalf("expected empty token for cookie/query auth, got %q", got)
 	}
 
-	reqBearer := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	reqBearer := newTestRequest(t, http.MethodGet, "/api/tasks", http.NoBody)
 	reqBearer.Header.Set("Authorization", "Bearer header-tok")
 	if got := extractToken(reqBearer); got != "header-tok" {
 		t.Fatalf("expected header-tok, got %q", got)
@@ -31,7 +31,7 @@ func TestHardenAPIBlocksCrossOriginAndSetsHeaders(t *testing.T) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
 
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/health", nil)
+	req := newTestRequest(t, http.MethodGet, "http://127.0.0.1:8787/api/health", http.NoBody)
 	req.Header.Set("Origin", "https://evil.example")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -54,7 +54,7 @@ func TestHardenAPIRateLimitsAuthAndGatesUnsafeAdmin(t *testing.T) {
 
 	for i := 0; i < 2; i++ {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{}`))
+		req := newTestRequest(t, http.MethodPost, "/api/auth/login", strings.NewReader(`{}`))
 		req.RemoteAddr = "127.0.0.1:12345"
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -62,7 +62,7 @@ func TestHardenAPIRateLimitsAuthAndGatesUnsafeAdmin(t *testing.T) {
 		}
 	}
 	recLimited := httptest.NewRecorder()
-	reqLimited := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{}`))
+	reqLimited := newTestRequest(t, http.MethodPost, "/api/auth/login", strings.NewReader(`{}`))
 	reqLimited.RemoteAddr = "127.0.0.1:12345"
 	h.ServeHTTP(recLimited, reqLimited)
 	if recLimited.Code != http.StatusTooManyRequests {
@@ -70,7 +70,7 @@ func TestHardenAPIRateLimitsAuthAndGatesUnsafeAdmin(t *testing.T) {
 	}
 
 	recUnsafe := httptest.NewRecorder()
-	reqUnsafe := httptest.NewRequest(http.MethodPost, "/api/custom-tools", strings.NewReader(`{}`))
+	reqUnsafe := newTestRequest(t, http.MethodPost, "/api/custom-tools", strings.NewReader(`{}`))
 	h.ServeHTTP(recUnsafe, reqUnsafe)
 	if recUnsafe.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disabled unsafe admin endpoint, got %d", recUnsafe.Code)
@@ -81,13 +81,13 @@ func TestDecodeBodyRejectsUnknownFields(t *testing.T) {
 	var req struct {
 		Action string `json:"action"`
 	}
-	bad := httptest.NewRequest(http.MethodPost, "/api/tasks/1/control", strings.NewReader(`{"action":"pause","unknown":1}`))
+	bad := newTestRequest(t, http.MethodPost, "/api/tasks/1/control", strings.NewReader(`{"action":"pause","unknown":1}`))
 	bad.Header.Set("Content-Type", "application/json")
 	if err := decodeBody(httptest.NewRecorder(), bad, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err == nil {
 		t.Fatalf("expected unknown field error")
 	}
 
-	good := httptest.NewRequest(http.MethodPost, "/api/tasks/1/control", strings.NewReader(`{"action":"pause"}`))
+	good := newTestRequest(t, http.MethodPost, "/api/tasks/1/control", strings.NewReader(`{"action":"pause"}`))
 	good.Header.Set("Content-Type", "application/json")
 	if err := decodeBody(httptest.NewRecorder(), good, defaultAPIMaxBodyBytes, "#TaskControlRequest", &req); err != nil {
 		t.Fatalf("expected valid request to pass, got %v", err)
@@ -206,7 +206,7 @@ func TestRunHTTPToolBlocksMetadataSSRFAndRedirect(t *testing.T) {
 		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
 	}))
 	defer redir.Close()
-	execRaw, _ := json.Marshal(map[string]string{"method": "GET", "url": redir.URL})
+	execRaw := mustMarshal(t, map[string]string{"method": "GET", "url": redir.URL})
 	res, err = s.runHTTPTool(t.Context(), execRaw, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)

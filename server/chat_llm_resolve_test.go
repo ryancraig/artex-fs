@@ -16,18 +16,24 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// The cleanups below use the database, so the close must run after them.
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td, BuildInfo{})
 
 	// Start from a clean profile table; other tests in the shared DB may have left rows.
-	existing, _ := m.pg.ListProfiles()
+	existing, err := m.pg.ListProfiles()
+	if err != nil {
+		t.Fatalf("ListProfiles: %v", err)
+	}
 	for _, p := range existing {
 		if p.IsDefault {
 			// The active profile cannot be deleted directly; clear the flag first.
-			_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
+			g3Exec(t, m.pg, `UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
 		}
-		_ = m.pg.DeleteProfile(p.ID)
+		if delErr := m.pg.DeleteProfile(p.ID); delErr != nil {
+			t.Fatalf("DeleteProfile %d: %v", p.ID, delErr)
+		}
 	}
 
 	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "no LLM configured yet") {
@@ -39,8 +45,8 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
-		_ = m.pg.DeleteProfile(id)
+		g3Exec(t, m.pg, `UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(id))
 	})
 
 	// Profile exists but is not activated.
@@ -66,7 +72,8 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// The cleanups below use the database, so the close must run after them.
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td, BuildInfo{})
 
@@ -81,7 +88,7 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.pg.DeleteProfile(id) })
+	t.Cleanup(func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(id)) })
 
 	// A conversation that pinned this profile resolves a chat agent despite the
 	// nil global fallback; without the fix the send precheck rejected it outright.

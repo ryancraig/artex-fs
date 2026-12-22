@@ -18,7 +18,7 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td, BuildInfo{})
@@ -29,7 +29,7 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 	}
 
 	post := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/api/tasks/category/batch", strings.NewReader(body))
+		req := newTestRequest(t, http.MethodPost, "/api/tasks/category/batch", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()

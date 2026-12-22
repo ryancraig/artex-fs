@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -38,7 +39,7 @@ func (m *mcpMemoryStore) GetBool(key string, def bool) bool {
 	return def
 }
 
-func (m *mcpMemoryStore) GetSetting(key string) (string, bool, error) {
+func (m *mcpMemoryStore) GetSetting(key string) (value string, ok bool, err error) {
 	if key == db.SettingMCPServerAccess && m.access != "" {
 		return m.access, true, nil
 	}
@@ -86,8 +87,10 @@ func mcpTestServer(t *testing.T) (*Server, *mcpMemoryStore) {
 	return s, store
 }
 
+// mcpPost sends body to the MCP endpoint of s. Other test files call it
+// without a test value, so the request uses the background context.
 func mcpPost(s *Server, token, body string, headers ...string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPost, mcpEndpointPath, strings.NewReader(body))
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, mcpEndpointPath, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
@@ -163,8 +166,8 @@ func TestMCPServerAuthentication(t *testing.T) {
 		t.Fatalf("touched=%v, want only the valid token", store.touched)
 	}
 	// The token is accepted from the Authorization header only.
-	r := httptest.NewRequest(http.MethodPost, mcpEndpointPath+"?token="+mcpTestReadToken, strings.NewReader(ping))
-	r.AddCookie(&http.Cookie{Name: "lantern_token", Value: mcpTestReadToken})
+	r := newTestRequest(t, http.MethodPost, mcpEndpointPath+"?token="+mcpTestReadToken, strings.NewReader(ping))
+	r.AddCookie(g3RequestCookie("lantern_token", mcpTestReadToken))
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusUnauthorized {
@@ -183,7 +186,7 @@ func TestMCPServerBypassesBasicAuthGate(t *testing.T) {
 	s.basicAuth.cfg = basicAuthConfig{Enabled: true, Username: "gate", PasswordHash: string(hash), Revision: "r1"}
 
 	health := httptest.NewRecorder()
-	s.Handler().ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	s.Handler().ServeHTTP(health, newTestRequest(t, http.MethodGet, "/api/health", http.NoBody))
 	if health.Code != http.StatusUnauthorized || health.Header().Get("X-Lantern-Auth") != "basic" {
 		t.Fatalf("gate should still protect /api: status=%d", health.Code)
 	}
@@ -191,7 +194,7 @@ func TestMCPServerBypassesBasicAuthGate(t *testing.T) {
 	if w := mcpPost(s, mcpTestReadToken, ping); w.Code != http.StatusOK {
 		t.Fatalf("token behind gate status=%d body=%s", w.Code, w.Body.String())
 	}
-	r := httptest.NewRequest(http.MethodPost, mcpEndpointPath, strings.NewReader(ping))
+	r := newTestRequest(t, http.MethodPost, mcpEndpointPath, strings.NewReader(ping))
 	r.SetBasicAuth("gate", "gate-password")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -213,7 +216,7 @@ func TestMCPServerTransportRules(t *testing.T) {
 		t.Fatal("/mcp must not send CORS headers")
 	}
 	for _, method := range []string{http.MethodGet, http.MethodDelete} {
-		r := httptest.NewRequest(method, mcpEndpointPath, nil)
+		r := newTestRequest(t, method, mcpEndpointPath, http.NoBody)
 		r.Header.Set("Authorization", "Bearer "+mcpTestReadToken)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
@@ -240,7 +243,7 @@ func TestMCPServerTransportRules(t *testing.T) {
 
 // mcpPostFrom sends a ping from a given TCP peer with optional X-Forwarded-For.
 func mcpPostFrom(s *Server, peer string, forwarded ...string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPost, mcpEndpointPath, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, mcpEndpointPath, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 	r.RemoteAddr = peer
 	r.Header.Set("Authorization", "Bearer "+mcpTestReadToken)
 	for _, value := range forwarded {
@@ -276,7 +279,7 @@ func TestMCPServerSourceAllowlist(t *testing.T) {
 	// The allowlist is checked before the token: a blocked source gets 403
 	// whether or not it holds a valid token, and the token is never touched.
 	before := len(store.touched)
-	r := httptest.NewRequest(http.MethodPost, mcpEndpointPath, strings.NewReader(`{}`))
+	r := newTestRequest(t, http.MethodPost, mcpEndpointPath, strings.NewReader(`{}`))
 	r.RemoteAddr = "198.51.100.8:1"
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -320,7 +323,7 @@ func TestMCPServerSourceAllowlist(t *testing.T) {
 	}
 
 	// The audit records the resolved client, not the proxy.
-	call := httptest.NewRequest(http.MethodPost, mcpEndpointPath, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn_task","arguments":{"goal":"x"}}}`))
+	call := newTestRequest(t, http.MethodPost, mcpEndpointPath, strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn_task","arguments":{"goal":"x"}}}`))
 	call.RemoteAddr = "127.0.0.1:1"
 	call.Header.Set("Authorization", "Bearer "+mcpTestReadToken)
 	call.Header.Set("X-Forwarded-For", "198.51.100.7")
@@ -381,18 +384,7 @@ func TestMCPServerInitializeNegotiatesVersion(t *testing.T) {
 
 func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 	s, store := mcpTestServer(t)
-	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
-	names := func(token string) map[string]bool {
-		out := map[string]bool{}
-		for _, tool := range decodeMCP(t, mcpPost(s, token, list)).Result.Tools {
-			if tool.InputSchema["type"] != "object" {
-				t.Errorf("%s: inputSchema.type=%v", tool.Name, tool.InputSchema["type"])
-			}
-			out[tool.Name] = tool.Annotations.ReadOnlyHint
-		}
-		return out
-	}
-	read := names(mcpTestReadToken)
+	read := mcpListedTools(t, s, mcpTestReadToken)
 	for _, name := range []string{"list_tasks", "get_task", "get_task_graph", "list_task_findings", "export_task_sarif", "export_task_envelope", "list_task_retests", "list_companies", "list_task_categories", "list_llm_profiles"} {
 		if readOnly, ok := read[name]; !ok || !readOnly {
 			t.Errorf("read token: %s listed=%v readOnly=%v", name, ok, readOnly)
@@ -403,18 +395,11 @@ func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 			t.Errorf("read token must not list %s", name)
 		}
 	}
-	full := names(mcpTestFullToken)
+	full := mcpListedTools(t, s, mcpTestFullToken)
 	if len(full) != 15 || full["spawn_task"] || full["pause_task"] || full["retest_task_findings"] {
 		t.Fatalf("full token tools=%v", full)
 	}
-	// Nothing that edits tools, skills, MCP servers, files or settings is exposed.
-	for name := range full {
-		for _, banned := range []string{"custom", "skill", "mcp", "workspace", "_file", "setting", "report", "create_", "update_", "delete_"} {
-			if strings.Contains(name, banned) {
-				t.Errorf("tool %s must not be exposed", name)
-			}
-		}
-	}
+	checkMCPNoEditTools(t, full)
 
 	// A write tool called with a read-only token is refused and audited.
 	call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn_task","arguments":{"goal":"https://example.com"}}}`
@@ -432,6 +417,34 @@ func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 	}
 	if len(store.audit) != 1 {
 		t.Fatalf("unknown tool must not be audited as a call: %+v", store.audit)
+	}
+}
+
+// mcpListedTools lists the tools of s for token. It maps each tool name to
+// its read-only hint and checks that each input schema is an object.
+func mcpListedTools(t *testing.T, s *Server, token string) map[string]bool {
+	t.Helper()
+	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	out := map[string]bool{}
+	for _, tool := range decodeMCP(t, mcpPost(s, token, list)).Result.Tools {
+		if tool.InputSchema["type"] != "object" {
+			t.Errorf("%s: inputSchema.type=%v", tool.Name, tool.InputSchema["type"])
+		}
+		out[tool.Name] = tool.Annotations.ReadOnlyHint
+	}
+	return out
+}
+
+// checkMCPNoEditTools checks that no tool in tools edits tools, skills, MCP
+// servers, files or settings.
+func checkMCPNoEditTools(t *testing.T, tools map[string]bool) {
+	t.Helper()
+	for name := range tools {
+		for _, banned := range []string{"custom", "skill", "mcp", "workspace", "_file", "setting", "report", "create_", "update_", "delete_"} {
+			if strings.Contains(name, banned) {
+				t.Errorf("tool %s must not be exposed", name)
+			}
+		}
 	}
 }
 
@@ -472,145 +485,205 @@ func mcpCallTool(t *testing.T, c *mcphttp.Client, name string, args map[string]a
 	return text, err
 }
 
-// End to end against PostgreSQL: admin API issues tokens, then the in-repo MCP
-// client drives the endpoint through creation, quota, company restriction,
-// control and revocation.
-func TestMCPServerPostgresEndToEnd(t *testing.T) {
+// mcpE2E is the fixture of TestMCPServerPostgresEndToEnd.
+type mcpE2E struct {
+	t        *testing.T
+	m        *Manager
+	srv      *httptest.Server
+	adminJWT string
+	suffix   string
+	// Company scope attributes by registrable domain, so each company owns its own.
+	inScope, outOfScope string
+	allowedID, otherID  int64
+	created             []string
+	tokenIDs            []int64
+}
+
+// mcpSpawned is the result of the spawn_task, pause_task and resume_task tools.
+type mcpSpawned struct {
+	TaskID string `json:"task_id"`
+	Status string `json:"status"`
+}
+
+// newMCPE2E starts the server of the end-to-end test. All cleanups go to
+// t.Cleanup in the order of the test, so they run in the reverse order.
+func newMCPE2E(t *testing.T) *mcpE2E {
+	t.Helper()
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
-	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { closeManagerForTest(t, m) })
+	t.Cleanup(restoreConcurrencySetting(t, m))
+	if setErr := m.SetConcurrency(false, defaultConcurrencyLimit); setErr != nil {
+		t.Fatal(setErr)
 	}
-	for _, key := range []string{db.SettingMCPServerEnabled, db.SettingMCPServerAccess, basicAuthKey} {
-		old, exists, err := m.pg.GetSetting(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func(key, old string, exists bool) {
-			if exists {
-				_ = m.pg.SetSetting(key, old)
-			} else {
-				_, _ = m.pg.Exec("DELETE FROM settings WHERE key=$1", key)
-			}
-		}(key, old, exists)
-	}
-	if err := m.pg.SetSetting(basicAuthKey, `{"enabled":false}`); err != nil {
-		t.Fatal(err)
+	t.Cleanup(g3RestoreSettings(t, m.pg, db.SettingMCPServerEnabled, db.SettingMCPServerAccess, basicAuthKey))
+	if setErr := m.pg.SetSetting(basicAuthKey, `{"enabled":false}`); setErr != nil {
+		t.Fatal(setErr)
 	}
 	// Start without a source allowlist whatever the database held before.
-	if err := m.pg.SetSetting(db.SettingMCPServerAccess, `{}`); err != nil {
-		t.Fatal(err)
+	if setErr := m.pg.SetSetting(db.SettingMCPServerAccess, `{}`); setErr != nil {
+		t.Fatal(setErr)
 	}
 	s := newAdmissionTestServer(m, nil)
 	s.jwtKey = []byte("test-only-signing-key-32-characters")
 	m.SetTaskControlMutex(&s.concMu)
-	if err := s.basicAuth.load(m.pg); err != nil {
-		t.Fatal(err)
+	if loadErr := s.basicAuth.load(m.pg); loadErr != nil {
+		t.Fatal(loadErr)
 	}
 	adminJWT, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(s.Handler())
-	defer srv.Close()
-
-	admin := func(method, path, body string, out any) int {
-		t.Helper()
-		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+adminJWT)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if out != nil {
-			if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-				t.Fatalf("%s %s: decode: %v", method, path, err)
-			}
-		}
-		return resp.StatusCode
-	}
-	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
-	// Company scope attributes by registrable domain, so each company owns its own.
-	inRoot, outRoot := "mcp-in-"+suffix+".com", "mcp-out-"+suffix+".org"
-	inScope, outOfScope := "app."+inRoot, "app."+outRoot
-	allowedRes, err := m.pg.Companies().CreateCompanyWithScope("mcp-allowed-"+suffix, "", []db.ScopeInput{{Value: inRoot}}, "test")
+	t.Cleanup(srv.Close)
+	e := &mcpE2E{t: t, m: m, srv: srv, adminJWT: adminJWT, suffix: strconv.FormatInt(time.Now().UnixNano(), 36)}
+	inRoot, outRoot := "mcp-in-"+e.suffix+".com", "mcp-out-"+e.suffix+".org"
+	e.inScope, e.outOfScope = "app."+inRoot, "app."+outRoot
+	allowedRes, err := m.pg.Companies().CreateCompanyWithScope("mcp-allowed-"+e.suffix, "", []db.ScopeInput{{Value: inRoot}}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	allowedID := allowedRes.ID
-	otherRes, err := m.pg.Companies().CreateCompanyWithScope("mcp-other-"+suffix, "", []db.ScopeInput{{Value: outRoot}}, "test")
+	e.allowedID = allowedRes.ID
+	otherRes, err := m.pg.Companies().CreateCompanyWithScope("mcp-other-"+e.suffix, "", []db.ScopeInput{{Value: outRoot}}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherID := otherRes.ID
-	var created []string
-	var tokenIDs []int64
-	defer func() {
-		for _, id := range created {
-			_, _ = m.DeleteTask(context.Background(), id, DeleteTaskOptions{})
-		}
-		for _, id := range tokenIDs {
-			_ = m.pg.DeleteAPIToken(id)
-			_, _ = m.pg.Exec(`DELETE FROM mcp_audit_log WHERE token_id=$1`, id)
-		}
-		_ = m.pg.Companies().DeleteCompany(allowedID)
-		_ = m.pg.Companies().DeleteCompany(otherID)
-	}()
-	newToken := func(body string) (string, int64) {
-		t.Helper()
-		var out struct {
-			Token string      `json:"token"`
-			Item  db.APIToken `json:"item"`
-		}
-		if code := admin(http.MethodPost, "/api/mcp-server/tokens", body, &out); code != http.StatusCreated {
-			t.Fatalf("create token status=%d", code)
-		}
-		tokenIDs = append(tokenIDs, out.Item.ID)
-		return out.Token, out.Item.ID
-	}
-	connect := func(token string) (*mcphttp.Client, error) {
-		return mcphttp.New(context.Background(), "lantern", srv.URL+mcpEndpointPath, map[string]string{"Authorization": "Bearer " + token}, false)
-	}
+	e.otherID = otherRes.ID
+	t.Cleanup(e.cleanup)
+	return e
+}
 
+// cleanup deletes the tasks, the tokens and the companies of the test.
+func (e *mcpE2E) cleanup() {
+	t := e.t
+	for _, id := range e.created {
+		g3DeleteTask(t, e.m, id)
+	}
+	for _, id := range e.tokenIDs {
+		// The test deletes the full token through the admin API, so a missing token is no error.
+		if err := e.m.pg.DeleteAPIToken(id); !errors.Is(err, db.ErrAPITokenNotFound) {
+			checkCleanup(t, "delete API token", err)
+		}
+		g3Exec(t, e.m.pg, `DELETE FROM mcp_audit_log WHERE token_id=$1`, id)
+	}
+	checkCleanup(t, "delete allowed company", e.m.pg.Companies().DeleteCompany(e.allowedID))
+	checkCleanup(t, "delete other company", e.m.pg.Companies().DeleteCompany(e.otherID))
+}
+
+// admin sends an admin API request and decodes the body into out.
+func (e *mcpE2E) admin(method, path, body string, out any) int {
+	t := e.t
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, e.srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+e.adminJWT)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { checkCleanup(t, "close response body", resp.Body.Close()) }()
+	if out != nil {
+		if decodeErr := json.NewDecoder(resp.Body).Decode(out); decodeErr != nil {
+			t.Fatalf("%s %s: decode: %v", method, path, decodeErr)
+		}
+	}
+	return resp.StatusCode
+}
+
+// newToken creates an API token through the admin API.
+func (e *mcpE2E) newToken(body string) (token string, id int64) {
+	e.t.Helper()
+	var out struct {
+		Token string      `json:"token"`
+		Item  db.APIToken `json:"item"`
+	}
+	if code := e.admin(http.MethodPost, "/api/mcp-server/tokens", body, &out); code != http.StatusCreated {
+		e.t.Fatalf("create token status=%d", code)
+	}
+	e.tokenIDs = append(e.tokenIDs, out.Item.ID)
+	return out.Token, out.Item.ID
+}
+
+// connect opens an MCP client with token.
+func (e *mcpE2E) connect(token string) (*mcphttp.Client, error) {
+	return mcphttp.New(context.Background(), "lantern", e.srv.URL+mcpEndpointPath, map[string]string{"Authorization": "Bearer " + token}, false)
+}
+
+// spawn calls spawn_task and records the new task for the cleanup.
+func (e *mcpE2E) spawn(c *mcphttp.Client, args map[string]any) (mcpSpawned, error) {
+	var out mcpSpawned
+	_, err := mcpCallTool(e.t, c, "spawn_task", args, &out)
+	if err == nil {
+		e.created = append(e.created, out.TaskID)
+	}
+	return out, err
+}
+
+// End to end against PostgreSQL: admin API issues tokens, then the in-repo MCP
+// client drives the endpoint through creation, quota, company restriction,
+// control and revocation.
+func TestMCPServerPostgresEndToEnd(t *testing.T) {
+	e := newMCPE2E(t)
+	full, fullID := checkMCPE2ETokensAndTools(e)
+	defer func() { checkCleanup(t, "close full client", full.Close()) }()
+	parent, child, stored := spawnMCPE2ETasks(e, full)
+	checkMCPE2EControl(e, full, parent, stored)
+	// A company-restricted token sees and controls only that company's tasks.
+	scopedToken, _ := e.newToken(`{"name":"scoped","scopes":["read","task:create","task:control"],"company_ids":[` + strconv.FormatInt(e.allowedID, 10) + `],"max_active_tasks":1}`)
+	scoped, err := e.connect(scopedToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { checkCleanup(t, "close scoped client", scoped.Close()) }()
+	checkMCPE2EScopedVisibility(e, full, scoped, child)
+	checkMCPE2EScopedSpawn(e, scoped, child)
+	checkMCPE2EAllowlist(e, full)
+	checkMCPE2EAuditAndRevoke(e, full, fullID)
+}
+
+// checkMCPE2ETokensAndTools turns the MCP server on, checks the token admin
+// API and returns a client of a full token with the token id.
+func checkMCPE2ETokensAndTools(e *mcpE2E) (full *mcphttp.Client, fullID int64) {
+	t := e.t
+	t.Helper()
 	// Disabled until an administrator turns it on.
-	if code := admin(http.MethodPut, "/api/mcp-server/settings", `{"enabled":false}`, nil); code != http.StatusOK {
+	if code := e.admin(http.MethodPut, "/api/mcp-server/settings", `{"enabled":false}`, nil); code != http.StatusOK {
 		t.Fatalf("disable status=%d", code)
 	}
-	fullToken, fullID := newToken(`{"name":"full","scopes":["read","task:create","task:control"],"max_tasks_per_hour":2}`)
+	fullToken, fullID := e.newToken(`{"name":"full","scopes":["read","task:create","task:control"],"max_tasks_per_hour":2}`)
 	if !strings.HasPrefix(fullToken, db.APITokenPrefix) {
 		t.Fatalf("token=%q", fullToken)
 	}
-	if _, err := connect(fullToken); err == nil {
+	if _, err := e.connect(fullToken); err == nil {
 		t.Fatal("connected while the MCP server is disabled")
 	}
-	if code := admin(http.MethodPut, "/api/mcp-server/settings", `{"enabled":true}`, nil); code != http.StatusOK {
+	if code := e.admin(http.MethodPut, "/api/mcp-server/settings", `{"enabled":true}`, nil); code != http.StatusOK {
 		t.Fatalf("enable status=%d", code)
 	}
 	// The plaintext is never stored or listed again.
 	var listed struct {
 		Tokens []map[string]any `json:"tokens"`
 	}
-	admin(http.MethodGet, "/api/mcp-server/tokens", "", &listed)
-	raw, _ := json.Marshal(listed)
+	e.admin(http.MethodGet, "/api/mcp-server/tokens", "", &listed)
+	raw := mustMarshal(t, listed)
 	if strings.Contains(string(raw), fullToken) || strings.Contains(string(raw), db.HashAPIToken(fullToken)) {
 		t.Fatal("token list leaks the token or its hash")
 	}
-	if code := admin(http.MethodPost, "/api/mcp-server/tokens", `{"name":"bad","scopes":["read"],"company_ids":[999999999]}`, nil); code != http.StatusBadRequest {
+	if code := e.admin(http.MethodPost, "/api/mcp-server/tokens", `{"name":"bad","scopes":["read"],"company_ids":[999999999]}`, nil); code != http.StatusBadRequest {
 		t.Fatalf("unknown company status=%d", code)
 	}
 
-	full, err := connect(fullToken)
+	full, err := e.connect(fullToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer full.Close()
 	tools, err := full.Tools(context.Background())
 	if err != nil {
+		checkCleanup(t, "close full client", full.Close())
 		t.Fatal(err)
 	}
 	names := make([]string, 0, len(tools))
@@ -624,44 +697,40 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 		"pause_task", "resume_task", "retest_task_findings", "spawn_task",
 	}
 	if !slices.Equal(names, wantNames) {
+		checkCleanup(t, "close full client", full.Close())
 		t.Fatalf("tools = %v, want %v", names, wantNames)
 	}
+	return full, fullID
+}
 
-	type spawned struct {
-		TaskID string `json:"task_id"`
-		Status string `json:"status"`
-	}
-	spawn := func(c *mcphttp.Client, args map[string]any) (spawned, error) {
-		var out spawned
-		_, err := mcpCallTool(t, c, "spawn_task", args, &out)
-		if err == nil {
-			created = append(created, out.TaskID)
-		}
-		return out, err
-	}
-	parent, err := spawn(full, map[string]any{"description": "mcp parent " + suffix, "goal": "test https://" + inScope, "company_ids": []int64{allowedID}})
+// spawnMCPE2ETasks spawns a parent task and a child task with the full token
+// and checks the quota, get_task and list_tasks.
+func spawnMCPE2ETasks(e *mcpE2E, full *mcphttp.Client) (parent, child mcpSpawned, stored *Task) {
+	t := e.t
+	t.Helper()
+	parent, err := e.spawn(full, map[string]any{"description": "mcp parent " + e.suffix, "goal": "test https://" + e.inScope, "company_ids": []int64{e.allowedID}})
 	if err != nil || parent.TaskID == "" {
 		t.Fatalf("spawn parent: %+v err=%v", parent, err)
 	}
-	child, err := spawn(full, map[string]any{"description": "mcp child " + suffix, "goal": "test https://" + outOfScope, "parent_ref": parent.TaskID})
+	child, err = e.spawn(full, map[string]any{"description": "mcp child " + e.suffix, "goal": "test https://" + e.outOfScope, "parent_ref": parent.TaskID})
 	if err != nil {
 		t.Fatalf("spawn child: %v", err)
 	}
-	if _, err := spawn(full, map[string]any{"goal": "third task"}); err == nil || !strings.Contains(err.Error(), "per hour") {
-		t.Fatalf("hourly quota not enforced: %v", err)
+	if _, spawnErr := e.spawn(full, map[string]any{"goal": "third task"}); spawnErr == nil || !strings.Contains(spawnErr.Error(), "per hour") {
+		t.Fatalf("hourly quota not enforced: %v", spawnErr)
 	}
-	if _, err := spawn(full, map[string]any{"goal": "x", "company_ids": []int64{999999999}}); err == nil {
+	if _, spawnErr := e.spawn(full, map[string]any{"goal": "x", "company_ids": []int64{999999999}}); spawnErr == nil {
 		t.Fatal("unknown company accepted")
 	}
 
 	var task map[string]any
-	if _, err := mcpCallTool(t, full, "get_task", map[string]any{"task_id": child.TaskID}, &task); err != nil {
-		t.Fatal(err)
+	if _, callErr := mcpCallTool(t, full, "get_task", map[string]any{"task_id": child.TaskID}, &task); callErr != nil {
+		t.Fatal(callErr)
 	}
 	if task["parent_ref"] != parent.TaskID || task["id"] != child.TaskID {
 		t.Fatalf("get_task=%v", task)
 	}
-	stored, ok := m.Task(parent.TaskID)
+	stored, ok := e.m.Task(parent.TaskID)
 	if !ok || !strings.Contains(stored.lifecycleSnapshot().Remark, "full") {
 		t.Fatalf("task remark does not name the token: %+v", stored)
 	}
@@ -670,15 +739,23 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 		Tasks []map[string]any `json:"tasks"`
 		Total int              `json:"total"`
 	}
-	if _, err := mcpCallTool(t, full, "list_tasks", map[string]any{"company_id": allowedID}, &tasks); err != nil {
-		t.Fatal(err)
+	if _, callErr := mcpCallTool(t, full, "list_tasks", map[string]any{"company_id": e.allowedID}, &tasks); callErr != nil {
+		t.Fatal(callErr)
 	}
 	if tasks.Total != 1 || tasks.Tasks[0]["id"] != parent.TaskID {
 		t.Fatalf("list_tasks by company=%+v", tasks)
 	}
+	return parent, child, stored
+}
 
+// checkMCPE2EControl pauses and resumes the parent task, adds hints and reads
+// the findings and the graph through the full token.
+func checkMCPE2EControl(e *mcpE2E, full *mcphttp.Client, parent mcpSpawned, stored *Task) {
+	t := e.t
+	t.Helper()
 	// pause → paused, resume → running again, hint accepted.
-	var control spawned
+	var control mcpSpawned
+	var task map[string]any
 	if _, err := mcpCallTool(t, full, "pause_task", map[string]any{"task_id": parent.TaskID}, &control); err != nil || control.Status != "paused" {
 		t.Fatalf("pause: %+v err=%v", control, err)
 	}
@@ -710,14 +787,17 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
 
-	// A company-restricted token sees and controls only that company's tasks.
-	scopedToken, _ := newToken(`{"name":"scoped","scopes":["read","task:create","task:control"],"company_ids":[` + strconv.FormatInt(allowedID, 10) + `],"max_active_tasks":1}`)
-	scoped, err := connect(scopedToken)
-	if err != nil {
-		t.Fatal(err)
+// checkMCPE2EScopedVisibility checks that the scoped token does not see the
+// child task of the other company, also not through a linked task graph.
+func checkMCPE2EScopedVisibility(e *mcpE2E, full, scoped *mcphttp.Client, child mcpSpawned) {
+	t := e.t
+	t.Helper()
+	var tasks struct {
+		Tasks []map[string]any `json:"tasks"`
+		Total int              `json:"total"`
 	}
-	defer scoped.Close()
 	if _, err := mcpCallTool(t, scoped, "list_tasks", map[string]any{}, &tasks); err != nil {
 		t.Fatal(err)
 	}
@@ -738,71 +818,90 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 		t.Fatalf("restricted list_companies=%+v err=%v", companies, err)
 	}
 	// A linked task of another company must not go out with the graph.
-	linked, err := m.CreateTaskWithOptions("mcp linked "+suffix, "test https://"+inScope, db.TaskCreateOptions{CompanyIDs: []int64{allowedID}, SourceTaskIDs: []int64{mustTaskID(t, child.TaskID)}})
+	linked, err := e.m.CreateTaskWithOptions("mcp linked "+e.suffix, "test https://"+e.inScope, db.TaskCreateOptions{CompanyIDs: []int64{e.allowedID}, SourceTaskIDs: []int64{mustTaskID(t, child.TaskID)}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	created = append(created, linked.ID)
+	e.created = append(e.created, linked.ID)
 	for client, want := range map[*mcphttp.Client]int{full: 1, scoped: 0} {
 		var graph struct {
 			Related []any `json:"related_tasks"`
 		}
 		text, err := mcpCallTool(t, client, "get_task_graph", map[string]any{"task_id": linked.ID}, &graph)
-		if err != nil || len(graph.Related) != want || (want == 0 && strings.Contains(text, "mcp child "+suffix)) {
+		if err != nil || len(graph.Related) != want || (want == 0 && strings.Contains(text, "mcp child "+e.suffix)) {
 			t.Errorf("linked tasks: got %d, want %d, err=%v: %.300s", len(graph.Related), want, err, text)
 		}
 	}
+}
+
+// checkMCPE2EScopedSpawn checks the spawn limits of the scoped token: scope,
+// company, target, parent and the active-task quota.
+func checkMCPE2EScopedSpawn(e *mcpE2E, scoped *mcphttp.Client, child mcpSpawned) {
+	t := e.t
+	t.Helper()
+	inScope, outOfScope := e.inScope, e.outOfScope
 	scope := map[string]any{"allowed_hosts": []string{inScope}}
 	otherScope := map[string]any{"allowed_hosts": []string{inScope, outOfScope}}
 	for name, args := range map[string]map[string]any{
-		"no scope":         {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}},
-		"other scope":      {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "scope": otherScope},
+		"no scope":         {"goal": "test https://" + inScope, "company_ids": []int64{e.allowedID}},
+		"other scope":      {"goal": "test https://" + inScope, "company_ids": []int64{e.allowedID}, "scope": otherScope},
 		"no company":       {"goal": "test https://" + inScope, "scope": scope},
-		"other company":    {"goal": "test https://" + inScope, "company_ids": []int64{otherID}, "scope": scope},
-		"target elsewhere": {"goal": "test https://" + outOfScope, "company_ids": []int64{allowedID}, "scope": scope},
-		"hidden parent":    {"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "parent_ref": child.TaskID, "scope": scope},
+		"other company":    {"goal": "test https://" + inScope, "company_ids": []int64{e.otherID}, "scope": scope},
+		"target elsewhere": {"goal": "test https://" + outOfScope, "company_ids": []int64{e.allowedID}, "scope": scope},
+		"hidden parent":    {"goal": "test https://" + inScope, "company_ids": []int64{e.allowedID}, "parent_ref": child.TaskID, "scope": scope},
 	} {
-		if _, err := spawn(scoped, args); err == nil {
+		if _, err := e.spawn(scoped, args); err == nil {
 			t.Errorf("restricted token: %s accepted", name)
 		}
 	}
-	if _, err := spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "scope": scope}); err != nil {
+	if _, err := e.spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{e.allowedID}, "scope": scope}); err != nil {
 		t.Fatalf("restricted spawn in scope: %v", err)
 	}
-	if _, err := spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{allowedID}, "scope": scope}); err == nil || !strings.Contains(err.Error(), "unfinished") {
+	if _, err := e.spawn(scoped, map[string]any{"goal": "test https://" + inScope, "company_ids": []int64{e.allowedID}, "scope": scope}); err == nil || !strings.Contains(err.Error(), "unfinished") {
 		t.Fatalf("active-task quota not enforced: %v", err)
 	}
+}
 
-	// Source allowlist through the admin API: the test client is on loopback.
+// checkMCPE2EAllowlist checks the source allowlist through the admin API. The
+// test client is on loopback.
+func checkMCPE2EAllowlist(e *mcpE2E, full *mcphttp.Client) {
+	t := e.t
+	t.Helper()
 	var settings struct {
 		AllowedIPs []string `json:"allowed_ips"`
 		ClientIP   string   `json:"client_ip"`
 	}
-	if code := admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":["not-an-ip"]}`, nil); code != http.StatusBadRequest {
+	if code := e.admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":["not-an-ip"]}`, nil); code != http.StatusBadRequest {
 		t.Fatalf("invalid allowlist status=%d", code)
 	}
-	if code := admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":["203.0.113.0/24"]}`, &settings); code != http.StatusOK ||
+	if code := e.admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":["203.0.113.0/24"]}`, &settings); code != http.StatusOK ||
 		len(settings.AllowedIPs) != 1 || settings.ClientIP != "127.0.0.1" {
 		t.Fatalf("set allowlist status=%d settings=%+v", code, settings)
 	}
 	if _, err := mcpCallTool(t, full, "list_tasks", map[string]any{}, nil); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("source outside the allowlist still works: %v", err)
 	}
-	if code := admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":["203.0.113.0/24","127.0.0.1"]}`, nil); code != http.StatusOK {
+	if code := e.admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":["203.0.113.0/24","127.0.0.1"]}`, nil); code != http.StatusOK {
 		t.Fatalf("extend allowlist status=%d", code)
 	}
 	if _, err := mcpCallTool(t, full, "list_tasks", map[string]any{}, nil); err != nil {
 		t.Fatalf("allowed source rejected: %v", err)
 	}
-	if code := admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":[]}`, &settings); code != http.StatusOK || len(settings.AllowedIPs) != 0 {
+	if code := e.admin(http.MethodPut, "/api/mcp-server/settings", `{"allowed_ips":[]}`, &settings); code != http.StatusOK || len(settings.AllowedIPs) != 0 {
 		t.Fatalf("clear allowlist status=%d settings=%+v", code, settings)
 	}
+}
 
+// checkMCPE2EAuditAndRevoke checks the audit log of the full token, then
+// revokes and deletes the token.
+func checkMCPE2EAuditAndRevoke(e *mcpE2E, full *mcphttp.Client, fullID int64) {
+	t := e.t
+	t.Helper()
 	// Every call above was audited, refusals included.
 	var audit struct {
 		Entries []db.MCPAuditEntry `json:"entries"`
 	}
-	admin(http.MethodGet, "/api/mcp-server/audit?token_id="+strconv.FormatInt(fullID, 10)+"&limit=500", "", &audit)
+	e.admin(http.MethodGet, "/api/mcp-server/audit?token_id="+strconv.FormatInt(fullID, 10)+"&limit=500", "", &audit)
 	seen, refused := map[string]bool{}, 0
 	for _, entry := range audit.Entries {
 		seen[entry.Tool] = true
@@ -815,16 +914,16 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	}
 
 	// Revocation takes effect on the very next request.
-	if code := admin(http.MethodPost, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10)+"/revoke", "", nil); code != http.StatusOK {
+	if code := e.admin(http.MethodPost, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10)+"/revoke", "", nil); code != http.StatusOK {
 		t.Fatalf("revoke status=%d", code)
 	}
 	if _, err := mcpCallTool(t, full, "list_tasks", map[string]any{}, nil); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("revoked token still works: %v", err)
 	}
-	if code := admin(http.MethodDelete, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10), "", nil); code != http.StatusOK {
+	if code := e.admin(http.MethodDelete, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10), "", nil); code != http.StatusOK {
 		t.Fatalf("delete status=%d", code)
 	}
-	if code := admin(http.MethodDelete, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10), "", nil); code != http.StatusNotFound {
+	if code := e.admin(http.MethodDelete, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10), "", nil); code != http.StatusNotFound {
 		t.Fatalf("second delete status=%d", code)
 	}
 }

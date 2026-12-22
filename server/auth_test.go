@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -23,7 +25,7 @@ func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	// Close the pool so later GetSetting calls return an error rather than sql.ErrNoRows.
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
@@ -31,7 +33,7 @@ func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
-	s.authStatus(w, httptest.NewRequest("GET", "/api/auth/status", nil))
+	s.authStatus(w, newTestRequest(t, "GET", "/api/auth/status", http.NoBody))
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (treating a read failure as uninitialized sends the user to /setup to overwrite the password); body=%s", w.Code, w.Body.String())
@@ -49,7 +51,7 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +59,7 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
 	body := strings.NewReader(`{"password":"correct horse battery"}`)
-	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", body))
+	s.authInit(w, newTestRequest(t, "POST", "/api/auth/init", body))
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (letting requests through on a read failure allows an unauthenticated request to overwrite the existing password); body=%s", w.Code, w.Body.String())
@@ -102,12 +104,12 @@ func TestLoadOrCreateJWTKeyFollowsRelativeLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create the key through the link: %v", err)
 	}
-	stored, err := os.ReadFile(filepath.Join(base, "keys", jwtKeyFilename))
-	if err != nil || string(stored) != string(first) {
+	stored, err := os.ReadFile(filepath.Join(base, "keys", jwtKeyFilename)) //nolint:gosec // The test wrote this file under t.TempDir().
+	if err != nil || !bytes.Equal(stored, first) {
 		t.Fatalf("the key is not in keys/: %q, %v", stored, err)
 	}
 	second, err := loadOrCreateJWTKey(base, t.TempDir())
-	if err != nil || string(second) != string(first) {
+	if err != nil || !bytes.Equal(second, first) {
 		t.Fatalf("read the key again: %q, %v", second, err)
 	}
 }

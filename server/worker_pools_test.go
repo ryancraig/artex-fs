@@ -85,26 +85,57 @@ func TestWorkerPoolSettingsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	pID, err := m.pg.SaveProfile(&db.LLMProfile{Name: "pool-test", Format: "openai", Model: "pool-test", APIKey: "pool-test-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.pg.DeleteProfile(pID)
-	oldPools, _, _ := m.pg.GetSetting(settingWorkerPools)
-	oldWorkers, workersSet, _ := m.pg.GetSetting(settingWorkers)
-	defer func() {
-		if workersSet {
-			_ = m.pg.SetSetting(settingWorkers, oldWorkers)
-		} else {
-			_, _ = m.pg.Exec("DELETE FROM settings WHERE key=$1", settingWorkers)
+	defer func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(pID)) }()
+	defer g3RestoreSettings(t, m.pg, settingWorkerPools, settingWorkers)()
+	checkWorkerPoolManagerRoundTrip(t, m, pID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
+	if _, err := m.pg.ExecContext(t.Context(), "DELETE FROM settings WHERE key=$1", settingWorkerPools); err != nil {
+		t.Fatal(err)
+	}
+	unset := getWorkerPoolSettings(t, s)
+	if pools, ok := unset["worker_pools"].([]any); !ok || pools == nil || len(pools) != 0 {
+		t.Fatalf("GET unset worker_pools=%#v, want empty array", unset["worker_pools"])
+	}
+	putResult := putWorkerPoolSettings(t, s, `{"workers":2,"worker_pools":[{"profile_id":"`+strconv.FormatInt(pID, 10)+`","workers":2}]}`)
+	if putResult.Code != http.StatusOK {
+		t.Fatalf("PUT worker pools status=%d body=%s", putResult.Code, putResult.Body.String())
+	}
+	if m.Workers() != 2 || len(m.WorkerPools()) != 1 {
+		t.Fatalf("PUT worker pools did not sync settings: workers=%d pools=%+v", m.Workers(), m.WorkerPools())
+	}
+	workersOnlyResult := putWorkerPoolSettings(t, s, `{"workers":9}`)
+	if workersOnlyResult.Code != http.StatusOK || m.Workers() != 2 {
+		t.Fatalf("workers-only PUT changed pool total: status=%d workers=%d", workersOnlyResult.Code, m.Workers())
+	}
+	checkWorkerPoolProfileID(t, getWorkerPoolSettings(t, s), pID)
+	clearResult := putWorkerPoolSettings(t, s, `{"workers":4,"worker_pools":[]}`)
+	if clearResult.Code != http.StatusOK || m.Workers() != 4 || len(m.WorkerPools()) != 0 {
+		t.Fatalf("PUT legacy clear status=%d body=%s workers=%d pools=%+v", clearResult.Code, clearResult.Body.String(), m.Workers(), m.WorkerPools())
+	}
+	for _, body := range []string{`{"workers":51}`, `{"workers":51,"worker_pools":[]}`, `{"workers":0}`} {
+		invalid := putWorkerPoolSettings(t, s, body)
+		if invalid.Code != http.StatusBadRequest || m.Workers() != 4 || len(m.WorkerPools()) != 0 {
+			t.Fatalf("invalid legacy workers %s status=%d body=%s workers=%d", body, invalid.Code, invalid.Body.String(), m.Workers())
 		}
-		if oldPools != "" {
-			_ = m.pg.SetSetting(settingWorkerPools, oldPools)
-		} else {
-			_, _ = m.pg.Exec("DELETE FROM settings WHERE key=$1", settingWorkerPools)
-		}
-	}()
+	}
+	cleared := getWorkerPoolSettings(t, s)
+	if pools, ok := cleared["worker_pools"].([]any); !ok || pools == nil || len(pools) != 0 {
+		t.Fatalf("GET cleared worker_pools=%#v, want empty array", cleared["worker_pools"])
+	}
+}
+
+// checkWorkerPoolManagerRoundTrip sets and clears the worker pools of m
+// through the manager and checks what m reads back.
+func checkWorkerPoolManagerRoundTrip(t *testing.T, m *Manager, pID int64) {
+	t.Helper()
 	if err := m.SetWorkerPools([]WorkerPool{{ProfileID: 9223372036854775807, Workers: 1}}); err == nil {
 		t.Fatal("nonexistent profile accepted")
 	}
@@ -121,73 +152,43 @@ func TestWorkerPoolSettingsRoundTrip(t *testing.T) {
 	if got := m.WorkerPools(); got == nil || len(got) != 0 {
 		t.Fatalf("cleared pools=%+v", got)
 	}
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
-	if _, err := m.pg.Exec("DELETE FROM settings WHERE key=$1", settingWorkerPools); err != nil {
-		t.Fatal(err)
+// checkWorkerPoolProfileID checks that the settings payload holds one pool
+// with the profile pID as a string.
+func checkWorkerPoolProfileID(t *testing.T, payload map[string]any, pID int64) {
+	t.Helper()
+	pools, ok := payload["worker_pools"].([]any)
+	var firstPool map[string]any
+	if ok && len(pools) == 1 {
+		firstPool, ok = pools[0].(map[string]any)
 	}
+	if !ok || len(pools) != 1 || firstPool["profile_id"] != strconv.FormatInt(pID, 10) {
+		t.Fatalf("GET worker_pools=%#v, want string profile id", payload["worker_pools"])
+	}
+}
+
+// getWorkerPoolSettings reads the settings of s through the GET handler.
+func getWorkerPoolSettings(t *testing.T, s *Server) map[string]any {
+	t.Helper()
 	res := httptest.NewRecorder()
-	s.getSettings(res, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
-	var unset map[string]any
-	if err := json.Unmarshal(res.Body.Bytes(), &unset); err != nil {
-		t.Fatal(err)
-	}
-	if pools, ok := unset["worker_pools"].([]any); !ok || pools == nil || len(pools) != 0 {
-		t.Fatalf("GET unset worker_pools=%#v, want empty array", unset["worker_pools"])
-	}
-	put := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"workers":2,"worker_pools":[{"profile_id":"`+strconv.FormatInt(pID, 10)+`","workers":2}]}`))
-	putResult := httptest.NewRecorder()
-	s.putSettings(putResult, put)
-	if putResult.Code != http.StatusOK {
-		t.Fatalf("PUT worker pools status=%d body=%s", putResult.Code, putResult.Body.String())
-	}
-	if m.Workers() != 2 || len(m.WorkerPools()) != 1 {
-		t.Fatalf("PUT worker pools did not sync settings: workers=%d pools=%+v", m.Workers(), m.WorkerPools())
-	}
-	workersOnly := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"workers":9}`))
-	workersOnlyResult := httptest.NewRecorder()
-	s.putSettings(workersOnlyResult, workersOnly)
-	if workersOnlyResult.Code != http.StatusOK || m.Workers() != 2 {
-		t.Fatalf("workers-only PUT changed pool total: status=%d workers=%d", workersOnlyResult.Code, m.Workers())
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
-	res = httptest.NewRecorder()
-	s.getSettings(res, req)
+	s.getSettings(res, newTestRequest(t, http.MethodGet, "/api/settings", http.NoBody))
 	if res.Code != http.StatusOK {
 		t.Fatalf("GET settings status=%d", res.Code)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+	var out map[string]any
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	pools, ok := payload["worker_pools"].([]any)
-	if !ok || len(pools) != 1 || pools[0].(map[string]any)["profile_id"] != strconv.FormatInt(pID, 10) {
-		t.Fatalf("GET worker_pools=%#v, want string profile id", payload["worker_pools"])
-	}
-	clear := httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"workers":4,"worker_pools":[]}`))
-	clearResult := httptest.NewRecorder()
-	s.putSettings(clearResult, clear)
-	if clearResult.Code != http.StatusOK || m.Workers() != 4 || len(m.WorkerPools()) != 0 {
-		t.Fatalf("PUT legacy clear status=%d body=%s workers=%d pools=%+v", clearResult.Code, clearResult.Body.String(), m.Workers(), m.WorkerPools())
-	}
-	for _, body := range []string{`{"workers":51}`, `{"workers":51,"worker_pools":[]}`, `{"workers":0}`} {
-		invalid := httptest.NewRecorder()
-		s.putSettings(invalid, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(body)))
-		if invalid.Code != http.StatusBadRequest || m.Workers() != 4 || len(m.WorkerPools()) != 0 {
-			t.Fatalf("invalid legacy workers %s status=%d body=%s workers=%d", body, invalid.Code, invalid.Body.String(), m.Workers())
-		}
-	}
-	res = httptest.NewRecorder()
-	s.getSettings(res, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
-	var cleared map[string]any
-	if err := json.Unmarshal(res.Body.Bytes(), &cleared); err != nil {
-		t.Fatal(err)
-	}
-	if pools, ok := cleared["worker_pools"].([]any); !ok || pools == nil || len(pools) != 0 {
-		t.Fatalf("GET cleared worker_pools=%#v, want empty array", cleared["worker_pools"])
-	}
+	return out
+}
+
+// putWorkerPoolSettings sends body to the PUT handler of the settings of s.
+func putWorkerPoolSettings(t *testing.T, s *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.putSettings(rec, newTestRequest(t, http.MethodPut, "/api/settings", strings.NewReader(body)))
+	return rec
 }
 
 func TestPinnedRuntimeMissingProfileDoesNotFallback(t *testing.T) {
@@ -195,17 +196,17 @@ func TestPinnedRuntimeMissingProfileDoesNotFallback(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("pinned runtime test", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+	defer deleteTaskForTest(t, m, task.ID)
 	fallback, err := m.pg.SaveProfile(&db.LLMProfile{Name: "pinned-fallback", Format: "openai", Model: "fallback", APIKey: "fallback-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.pg.DeleteProfile(fallback)
+	defer func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(fallback)) }()
 	if _, err := m.ReplaceTaskLLMProfiles(task.ID, []int64{fallback}, fallback); err != nil {
 		t.Fatal(err)
 	}
@@ -225,19 +226,19 @@ func TestPinnedRuntimeQuotaDoesNotAdvanceTaskFailover(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("pinned quota", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+	defer deleteTaskForTest(t, m, task.ID)
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{Name: "pinned-quota", Format: "openai", Model: "pinned", APIKey: "key"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.pg.DeleteProfile(profileID)
-	if _, err := m.ReplaceTaskLLMProfiles(task.ID, []int64{profileID}, profileID); err != nil {
-		t.Fatal(err)
+	defer func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(profileID)) }()
+	if _, replaceErr := m.ReplaceTaskLLMProfiles(task.ID, []int64{profileID}, profileID); replaceErr != nil {
+		t.Fatal(replaceErr)
 	}
 	before, err := m.pg.GetTask(taskIDInt(t, task.ID))
 	if err != nil || before == nil || before.ActiveLLMProfileID == nil {
@@ -247,7 +248,7 @@ func TestPinnedRuntimeQuotaDoesNotAdvanceTaskFailover(t *testing.T) {
 	s := &Server{m: m, provByProfile: map[int64]*provEntry{profileID: {prov: provider, cfg: agent.Config{}}}}
 	id := profileID
 	runtime := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "worker", pinProfileID: &id}
-	if _, _, _, err := runtime.Complete(context.Background(), llm.CompletionRequest{}); err == nil {
+	if _, _, _, completeErr := runtime.Complete(context.Background(), llm.CompletionRequest{}); completeErr == nil {
 		t.Fatal("pinned quota error unexpectedly succeeded")
 	}
 	after, err := m.pg.GetTask(taskIDInt(t, task.ID))
@@ -270,12 +271,12 @@ func TestPinnedWorkerLoopDoesNotConsultTaskRouterAndReportsFailureOnce(t *testin
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("pinned worker loop", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+	defer deleteTaskForTest(t, m, task.ID)
 
 	e := NewEngine(m)
 	var routerCalls atomic.Int32
@@ -322,12 +323,12 @@ func TestPinnedWorkerAvailabilityRecoveryUsesSystemSession(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("pinned availability", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+	defer deleteTaskForTest(t, m, task.ID)
 	e := NewEngine(m)
 	slot := WorkerSlot{Name: "work#4", ProfileID: 12}
 	e.reportSlotAvailability(task, slot, errors.New("profile unavailable"))
@@ -358,21 +359,21 @@ func TestDetachedIntentPinnedOwnerUsesPinnedResolver(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("detached pinned owner", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+	defer deleteTaskForTest(t, m, task.ID)
 	intentID, err := task.Store.AddIntent(map[string]any{"text": "continue"}, 0, nil, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := task.Store.ClaimIntent(intentID, "work#4"); err != nil || !ok {
-		t.Fatalf("claim intent: ok=%v err=%v", ok, err)
+	if ok, claimErr := task.Store.ClaimIntent(intentID, "work#4"); claimErr != nil || !ok {
+		t.Fatalf("claim intent: ok=%v err=%v", ok, claimErr)
 	}
-	if changed, err := task.Store.CompareAndSetIntentState(intentID, "running", "paused"); err != nil || !changed {
-		t.Fatalf("pause intent: changed=%v err=%v", changed, err)
+	if changed, casErr := task.Store.CompareAndSetIntentState(intentID, "running", "paused"); casErr != nil || !changed {
+		t.Fatalf("pause intent: changed=%v err=%v", changed, casErr)
 	}
 	e := NewEngine(m)
 	e.slotPlans.Store(task.ID, map[string]int64{"work#4": 12})
@@ -406,29 +407,13 @@ func TestWorkerSettingsDirectSettersNotifyAfterPersistence(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
-	oldPools, poolsSet, _ := m.pg.GetSetting(settingWorkerPools)
-	oldWorkers, workersSet, _ := m.pg.GetSetting(settingWorkers)
-	defer func() {
-		for key, saved := range map[string]struct {
-			value string
-			set   bool
-		}{
-			settingWorkerPools: {oldPools, poolsSet},
-			settingWorkers:     {oldWorkers, workersSet},
-		} {
-			if saved.set {
-				_ = m.pg.SetSetting(key, saved.value)
-			} else {
-				_, _ = m.pg.Exec("DELETE FROM settings WHERE key=$1", key)
-			}
-		}
-	}()
+	defer closeManagerForTest(t, m)
+	defer g3RestoreSettings(t, m.pg, settingWorkerPools, settingWorkers)()
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{Name: "worker-notify-test", Format: "openai", Model: "worker-notify-test", APIKey: "worker-notify-test-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.pg.DeleteProfile(profileID)
+	defer func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(profileID)) }()
 	var notifications int
 	wantWorkers, wantPools := 0, 0
 	callback := func() {

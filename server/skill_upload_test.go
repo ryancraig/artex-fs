@@ -21,7 +21,7 @@ func TestValidSkillName(t *testing.T) {
 	ok := []string{"web-recon", "a", "nuclei2", "中文技能", "端口扫描-x", "日本語スキル"}
 	bad := []string{
 		"", "Web-Recon", "-lead", "trail-", "dou--ble", "has space", "中文 技能",
-		"dot.name", "a/b", `a\b`, "..", ".", "中文/技能", "sk\x00ill", "中‮文",
+		"dot.name", "a/b", `a\b`, "..", ".", "中文/技能", "sk\x00ill", "中\u202e文",
 		strings.Repeat("a", 65), "1abc", "中文技能!",
 	}
 	for _, n := range ok {
@@ -53,7 +53,7 @@ func TestSkillRelPath(t *testing.T) {
 	}
 	bad := []string{
 		"", "../etc/passwd", "a/../../b", "/abs/path", "a//b", `..\..\x`,
-		"%2e%2e/x", "a\x00b", "中文 名.md", "中‮文.md", "a#b.md", "a?b.md",
+		"%2e%2e/x", "a\x00b", "中文 名.md", "中\u202e文.md", "a#b.md", "a?b.md",
 		"a:b.md", string([]byte{0xd6, 0xd0}) + ".md", // raw GBK bytes: invalid UTF-8
 		strings.Repeat("a", maxSkillPathLen+1),
 	}
@@ -66,10 +66,10 @@ func TestSkillRelPath(t *testing.T) {
 
 func TestWalkSkillFilesUsesSlashSeparatedAPIPaths(t *testing.T) {
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "scripts", "helpers"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "scripts", "helpers"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "scripts", "helpers", "run.py"), []byte("pass\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "scripts", "helpers", "run.py"), []byte("pass\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -131,7 +131,7 @@ func buildZip(t *testing.T, files ...zipFile) []byte {
 }
 
 // uploadZip posts raw zip bytes to fsUploadSkill and returns the response.
-func uploadZip(t *testing.T, skillDir string, filename string, data []byte) (*httptest.ResponseRecorder, map[string]any) {
+func uploadZip(t *testing.T, skillDir, filename string, data []byte) (rr *httptest.ResponseRecorder, out map[string]any) {
 	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -142,15 +142,19 @@ func uploadZip(t *testing.T, skillDir string, filename string, data []byte) (*ht
 	if _, err := fw.Write(data); err != nil {
 		t.Fatal(err)
 	}
-	mw.Close()
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/skills/upload", &body)
+	req := newTestRequest(t, http.MethodPost, "/api/skills/upload", &body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rr := httptest.NewRecorder()
+	rr = httptest.NewRecorder()
 	(&Server{skillDir: skillDir}).fsUploadSkill(rr, req)
 
-	var out map[string]any
-	_ = json.Unmarshal(rr.Body.Bytes(), &out)
+	if decodeErr := json.Unmarshal(rr.Body.Bytes(), &out); decodeErr != nil {
+		// A test checks the status code first, so a body that is not JSON only goes to the log.
+		t.Logf("upload response is not JSON: %v", decodeErr)
+	}
 	return rr, out
 }
 
@@ -216,8 +220,8 @@ func TestUploadSkillUnsupportedMethod(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rr.Code, rr.Body)
 	}
-	msg, _ := out["error"].(string)
-	if !strings.Contains(msg, "Deflate64") || !strings.Contains(msg, "unsupported compression method") {
+	msg, ok := out["error"].(string)
+	if !ok || !strings.Contains(msg, "Deflate64") || !strings.Contains(msg, "unsupported compression method") {
 		t.Fatalf("error = %q, want a readable message naming Deflate64", msg)
 	}
 }
@@ -238,7 +242,7 @@ func TestUploadSkillEncrypted(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rr.Code, rr.Body)
 	}
-	if msg, _ := out["error"].(string); !strings.Contains(msg, "is encrypted") {
+	if msg, ok := out["error"].(string); !ok || !strings.Contains(msg, "is encrypted") {
 		t.Fatalf("error = %q, want encryption hint", msg)
 	}
 }
@@ -254,11 +258,11 @@ func TestUploadSkillRejectsTraversal(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rr.Code, rr.Body)
 	}
-	if msg, _ := out["error"].(string); !strings.Contains(msg, "invalid path") {
+	if msg, ok := out["error"].(string); !ok || !strings.Contains(msg, "invalid path") {
 		t.Fatalf("error = %q, want invalid path", msg)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Fatalf("upload left files behind: %v", entries)
+	if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 0 {
+		t.Fatalf("upload left files behind: %v %v", entries, readErr)
 	}
 }
 
