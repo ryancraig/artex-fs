@@ -70,9 +70,10 @@ func TestATaskPausesAtItsBudget(t *testing.T) {
 	writeBudget(`{"max_tokens_per_intent":500,"max_task_tokens":2000}`)
 	t.Setenv("LANTERN_RUN_BUDGET", path)
 
-	// Cache reads do not count as tokens.
+	// Cache reads do not count as tokens. InputTokens is the total input, so
+	// the first call has 400 uncached input tokens.
 	for _, u := range []db.LLMUsage{
-		{TaskID: task.ID, IntentID: 7, InputTokens: 400, OutputTokens: 200, CacheRead: 90000, Status: "ok"},
+		{TaskID: task.ID, IntentID: 7, InputTokens: 90400, OutputTokens: 200, CacheRead: 90000, Status: "ok"},
 		{TaskID: task.ID, InputTokens: 900, OutputTokens: 100, Status: "ok"},
 	} {
 		if err := m.pg.InsertLLMUsage(&u); err != nil {

@@ -76,7 +76,8 @@ def usage(db):
     keys = ['calls', 'input', 'output', 'cache_read', 'cache_write', 'cost_usd', 'refusals', 'errors', 'repairs']
     vals = row.split('|') if row else ['0'] * len(keys)
     out = {k: float(v) if k == 'cost_usd' else int(v) for k, v in zip(keys, vals)}
-    prompt = out['input'] + out['cache_read'] + out['cache_write']
+    # input_tokens is the total input; cache reads and writes are parts of it.
+    prompt = out['input']
     out['cache_hit_rate'] = round(out['cache_read'] / prompt, 4) if prompt else 0.0
     rows = psql(db, "SELECT worker, COALESCE(refusal_category,''), COALESCE(request_id,'') "
                     "FROM llm_usage WHERE status='refusal' ORDER BY id")
@@ -121,10 +122,10 @@ def grade(findings, truth):
 
 
 # Calls that are open when the task pauses are still billed for their input.
-# With a planner and 2 workers, one such set of calls cost 0.15 USD on Sonnet 5.5
-# (2026-12-22). The script pauses this much before the run limit, so the run
-# stays under it.
-IN_FLIGHT_USD = 0.35
+# With a planner and 2 workers, one such set of calls cost about 0.05 USD of list
+# price on Sonnet 5.5 (2026-12-22). The script pauses this much before the run
+# limit, so the run stays under it.
+IN_FLIGHT_USD = 0.15
 
 
 def ledger_total(path):

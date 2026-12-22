@@ -37,13 +37,20 @@ func modelPrices() []modelPrice {
 
 // CostUSD returns the list price of one call. The second result is false for
 // a model with no known price; the cost is then 0.
+//
+// The model library gives InputTokens as the total input. The cache reads and
+// the cache writes are parts of that total, so only the rest has the full input
+// price. Before 2026-12-22 this function also gave the cache parts the full
+// input price, and a cached call cost up to 6 times its list price.
 func CostUSD(model string, u llm.Usage) (float64, bool) {
 	m := strings.ToLower(strings.TrimSpace(model))
+	uncached := max(u.InputTokens-u.CacheReadTokens-u.CacheWriteTokens, 0)
+	assert.That(uncached <= max(u.InputTokens, 0), "uncached input is a part of the input")
 	for _, p := range modelPrices() {
 		if !strings.HasPrefix(m, p.prefix) {
 			continue
 		}
-		tokens := float64(u.InputTokens)*p.input + float64(u.OutputTokens)*p.output +
+		tokens := float64(uncached)*p.input + float64(u.OutputTokens)*p.output +
 			float64(u.CacheReadTokens)*p.cacheRead + float64(u.CacheWriteTokens)*p.input*cacheWriteFactor
 		cost := tokens / 1e6
 		assert.That(cost >= 0, "a cost must not be negative")

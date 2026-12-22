@@ -97,7 +97,9 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 
 // UsageTotal is the recorded model use of a task or of one intent. Tokens
 // counts input, output and cache-write tokens. Cache reads count only in
-// CostUSD.
+// CostUSD. The input_tokens column is the total input, and it includes the
+// cache reads and the cache writes. So Tokens is input_tokens less
+// cache_read, plus output_tokens.
 type UsageTotal struct {
 	Tokens  int64
 	CostUSD float64
@@ -108,9 +110,9 @@ func (d *DB) UsageTotals(taskID string, intentID int64) (task, intent UsageTotal
 	assert.That(d != nil && d.DB != nil, "DB must not be nil")
 	assert.That(taskID != "", "task ID must not be empty")
 	err = d.queryRowBG(`
-SELECT COALESCE(SUM(input_tokens + output_tokens + cache_write), 0),
+SELECT COALESCE(SUM(GREATEST(input_tokens - cache_read, 0) + output_tokens), 0),
        COALESCE(SUM(cost_usd), 0),
-       COALESCE(SUM(input_tokens + output_tokens + cache_write) FILTER (WHERE intent_id = $2), 0),
+       COALESCE(SUM(GREATEST(input_tokens - cache_read, 0) + output_tokens) FILTER (WHERE intent_id = $2), 0),
        COALESCE(SUM(cost_usd) FILTER (WHERE intent_id = $2), 0)
 FROM llm_usage WHERE task_id = $1`, taskID, intentID).Scan(&task.Tokens, &task.CostUSD, &intent.Tokens, &intent.CostUSD)
 	return task, intent, err
