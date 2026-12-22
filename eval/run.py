@@ -18,6 +18,7 @@ import datetime
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -216,6 +217,9 @@ def main():
         target.terminate()
         target.wait(timeout=10)
         log.close()
+        # The data folder holds the recorded traffic of the run. The ledger
+        # and the result file keep what the comparison needs.
+        shutil.rmtree(data, ignore_errors=True)
 
     u = usage(args.db)
     found, other = grade(findings, truth)
