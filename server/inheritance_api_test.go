@@ -16,7 +16,7 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	source, err := m.CreateTaskWithOptions("detail source", "source goal", db.TaskCreateOptions{})
 	if err != nil {
@@ -27,10 +27,12 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = m.DeleteTask(context.Background(), current.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), source.ID, DeleteTaskOptions{})
-	})
+	// A defer runs before the deferred close of m. A cleanup function runs
+	// after it and finds the database closed.
+	defer func() {
+		deleteTaskForTest(t, m, current.ID)
+		deleteTaskForTest(t, m, source.ID)
+	}()
 
 	plannerStep, err := source.Store.AppendActivity(db.Activity{
 		Worker: "planner", Kind: "text", Summary: "private planner", Detail: "private planner detail",
@@ -42,8 +44,8 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := source.Store.SetIntentState(intentID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := source.Store.SetIntentState(intentID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	workerStep, err := source.Store.AppendActivity(db.Activity{
 		NodeID: &intentID, Worker: "worker", Kind: "result", Summary: "shared result", Detail: "shared worker detail",
@@ -58,8 +60,8 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	fetchDetail := func(stepID int64) string {
-		req := httptest.NewRequest(http.MethodGet,
-			fmt.Sprintf("/api/exploration/activity/%d?task=%s", stepID, current.ID), nil)
+		req := newTestRequest(t, http.MethodGet,
+			fmt.Sprintf("/api/exploration/activity/%d?task=%s", stepID, current.ID), http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)

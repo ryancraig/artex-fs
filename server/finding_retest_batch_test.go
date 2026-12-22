@@ -71,27 +71,26 @@ func newBatchFixture(t *testing.T, statuses ...string) *batchFixture {
 	}
 	t.Cleanup(func() {
 		for _, id := range f.findings {
-			_, _ = f.m.pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, id)
-			_, _ = f.m.pg.DeleteFinding(id)
+			g1CleanupExec(t, f.m.pg, `DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, id)
+			g1CleanupDeleteFinding(t, f.m.pg, id)
 		}
 	})
 	return f
 }
 
-func (f *batchFixture) post(body string) (int, batchRetestResult, string) {
+func (f *batchFixture) post(body string) (code int, res batchRetestResult, raw string) {
 	f.t.Helper()
 	code, out := f.call(http.MethodPost, "/api/tasks/"+f.task.ID+"/retests", body)
-	raw, err := json.Marshal(out)
+	encoded, err := json.Marshal(out)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	var res batchRetestResult
 	if code == http.StatusAccepted {
-		if err := json.Unmarshal(raw, &res); err != nil {
+		if err := json.Unmarshal(encoded, &res); err != nil {
 			f.t.Fatal(err)
 		}
 	}
-	return code, res, string(raw)
+	return code, res, string(encoded)
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {

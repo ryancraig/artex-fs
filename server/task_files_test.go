@@ -14,19 +14,22 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
+// taskFilesGet sends a GET request for a task file action and returns the
+// answer.
+type taskFilesGet = func(id, action, path string) *httptest.ResponseRecorder
+
 // These tests need no database: the task registry and a temporary run directory
 // exercise the same filesystem handlers used by the authenticated production mux.
-func taskFilesFixture(t *testing.T) (*Server, string, func(string, string, string) *httptest.ResponseRecorder) {
+func taskFilesFixture(t *testing.T) (s *Server, run string, request taskFilesGet) {
 	t.Helper()
 	base := t.TempDir()
 	m := &Manager{dir: base, tasks: map[string]*Task{"313": {ID: "313"}}}
-	s := &Server{m: m}
+	s = &Server{m: m}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/tasks/{id}/files", s.taskFilesList)
 	mux.HandleFunc("GET /api/tasks/{id}/files/all", s.taskFilesAll)
@@ -34,15 +37,15 @@ func taskFilesFixture(t *testing.T) (*Server, string, func(string, string, strin
 		mux.HandleFunc("GET /api/tasks/{id}/files/"+action, s.taskFilesServe)
 	}
 	mux.HandleFunc("GET /api/tasks/{id}/files/archive", s.taskFilesArchive)
-	run := filepath.Join(base, "tasks", "313")
-	request := func(id, action, path string) *httptest.ResponseRecorder {
+	run = filepath.Join(base, "tasks", "313")
+	request = func(id, action, path string) *httptest.ResponseRecorder {
 		t.Helper()
 		target := "/api/tasks/" + id + "/files"
 		if action != "" {
 			target += "/" + action
 		}
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest("GET", target+"?path="+url.QueryEscape(path), nil))
+		mux.ServeHTTP(rec, newTestRequest(t, "GET", target+"?path="+url.QueryEscape(path), http.NoBody))
 		return rec
 	}
 	return s, run, request
@@ -50,10 +53,10 @@ func taskFilesFixture(t *testing.T) (*Server, string, func(string, string, strin
 func taskFileWrite(t *testing.T, base, name string, data []byte) {
 	t.Helper()
 	p := filepath.Join(base, name)
-	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, data, 0644); err != nil {
+	if err := os.WriteFile(p, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -116,16 +119,7 @@ func TestTaskFilesSymlinkIsolationAndZip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"escape.txt", "escape-dir/secret.txt"} {
-		for _, action := range []string{"read", "download", "preview", "archive"} {
-			if r := get("313", action, name); r.Code == 200 {
-				t.Errorf("escaped %s %s", action, name)
-			}
-		}
-	}
-	if r := get("313", "", "escape-dir"); r.Code == 200 {
-		t.Fatal("directory escape")
-	}
+	checkTaskFilesNoEscape(t, get)
 	listing := taskFileListingResult(t, get("313", "", ""))
 	links := 0
 	for _, e := range listing.Entries {
@@ -144,35 +138,7 @@ func TestTaskFilesSymlinkIsolationAndZip(t *testing.T) {
 		t.Fatalf("all: %+v", all)
 	}
 	for _, dir := range []string{"", "nested"} {
-		rec := get("313", "archive", dir)
-		if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/zip" {
-			t.Fatal(rec.Code)
-		}
-		zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, entry := range zr.File {
-			if strings.Contains(entry.Name, "escape") || entry.Name == "inside" || strings.Contains(entry.Name, "\\") {
-				t.Fatalf("zipped link %s", entry.Name)
-			}
-			if strings.HasSuffix(entry.Name, "hello.txt") {
-				f, err := entry.Open()
-				if err != nil {
-					t.Fatal(err)
-				}
-				data, err := io.ReadAll(f)
-				f.Close()
-				if err != nil || string(data) != "hello" {
-					t.Fatalf("ZIP contents %q %v", data, err)
-				}
-				found = true
-			}
-		}
-		if !found {
-			t.Fatal("missing file in zip")
-		}
+		checkTaskFilesArchive(t, get, dir)
 	}
 	// A symlink used as the task root must not be followed either.
 	s.m.tasks["314"] = &Task{ID: "314"}
@@ -183,6 +149,65 @@ func TestTaskFilesSymlinkIsolationAndZip(t *testing.T) {
 		t.Fatal("task root escaped")
 	}
 }
+
+// checkTaskFilesNoEscape checks that no file action follows a link out of the
+// task directory.
+func checkTaskFilesNoEscape(t *testing.T, get taskFilesGet) {
+	t.Helper()
+	for _, name := range []string{"escape.txt", "escape-dir/secret.txt"} {
+		for _, action := range []string{"read", "download", "preview", "archive"} {
+			if r := get("313", action, name); r.Code == 200 {
+				t.Errorf("escaped %s %s", action, name)
+			}
+		}
+	}
+	if r := get("313", "", "escape-dir"); r.Code == 200 {
+		t.Fatal("directory escape")
+	}
+}
+
+// checkTaskFilesArchive checks that the ZIP of dir holds hello.txt with its
+// content, and holds no link and no unsafe name.
+func checkTaskFilesArchive(t *testing.T, get taskFilesGet, dir string) {
+	t.Helper()
+	rec := get("313", "archive", dir)
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatal(rec.Code)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range zr.File {
+		if strings.Contains(entry.Name, "escape") || entry.Name == "inside" || strings.Contains(entry.Name, "\\") {
+			t.Fatalf("zipped link %s", entry.Name)
+		}
+		if strings.HasSuffix(entry.Name, "hello.txt") {
+			data, readErr := readTaskFilesZipEntry(t, entry)
+			if readErr != nil || string(data) != "hello" {
+				t.Fatalf("ZIP contents %q %v", data, readErr)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing file in zip")
+	}
+}
+
+// readTaskFilesZipEntry returns the content of a ZIP entry and the read error.
+func readTaskFilesZipEntry(t *testing.T, entry *zip.File) ([]byte, error) {
+	t.Helper()
+	f, err := entry.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(f)
+	checkCleanup(t, "close zip entry", f.Close())
+	return data, err
+}
+
 func TestTaskFilesTextAndPreview(t *testing.T) {
 	_, run, get := taskFilesFixture(t)
 	cases := []struct {
@@ -269,8 +294,8 @@ func TestTaskFilesRecentTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
-	if _, err := scanTaskFiles(httptest.NewRequest("GET", "/", nil).WithContext(ctx), root); err == nil {
+	defer func() { checkCleanup(t, "close task root", root.Close()) }()
+	if _, err := scanTaskFiles(newTestRequest(t, "GET", "/", http.NoBody).WithContext(ctx), root); err == nil {
 		t.Fatal("ignored cancellation")
 	}
 }
@@ -288,7 +313,7 @@ func TestTaskFilesAuthAndHead(t *testing.T) {
 	mux.HandleFunc("GET /api/tasks/{id}/files/archive", s.taskFilesArchive)
 	handler := s.requireAuth(mux)
 	for _, action := range []string{"", "/all", "/read", "/download", "/preview", "/archive"} {
-		req := httptest.NewRequest("GET", "/api/tasks/313/files"+action+"?path=readme.txt", nil)
+		req := newTestRequest(t, "GET", "/api/tasks/313/files"+action+"?path=readme.txt", http.NoBody)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != 401 {
@@ -304,7 +329,7 @@ func TestTaskFilesAuthAndHead(t *testing.T) {
 		if action == "archive" {
 			path = ""
 		}
-		req := httptest.NewRequest("HEAD", "/api/tasks/313/files/"+action+"?path="+path, nil)
+		req := newTestRequest(t, "HEAD", "/api/tasks/313/files/"+action+"?path="+path, http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -335,7 +360,7 @@ func TestTaskFilesRealDirectory(t *testing.T) {
 			target += "/" + action
 		}
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest("GET", target+"?path="+url.QueryEscape(path), nil))
+		mux.ServeHTTP(rec, newTestRequest(t, "GET", target+"?path="+url.QueryEscape(path), http.NoBody))
 		return rec
 	}
 	root := taskFileListingResult(t, get("", ""))
@@ -343,20 +368,58 @@ func TestTaskFilesRealDirectory(t *testing.T) {
 	if len(root.Entries) == 0 || all.Total == 0 {
 		t.Fatal("real directory is empty")
 	}
-	textChecked, imageChecked := false, false
-	for _, entry := range all.Entries {
+	textChecked, imageChecked := checkRealTaskFiles(t, get, base, all.Entries)
+	rec := get("archive", "")
+	if rec.Code != 200 {
+		t.Fatal("real zip", rec.Code)
+	}
+	count := countRealZipFiles(t, rec)
+	if count != all.Total || !textChecked {
+		t.Fatalf("real smoke: zip=%d total=%d text=%v", count, all.Total, textChecked)
+	}
+	t.Logf("read-only task 313: root entries=%d files=%d bytes=%d zip files=%d text/download=%v valid JPEG=%v", len(root.Entries), all.Total, all.Size, count, textChecked, imageChecked)
+}
+
+func TestTaskFilesIntentMetadata(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("isolated PostgreSQL required: %v", err)
+	}
+	defer closeManagerForTest(t, m)
+	task, err := m.CreateTask("task files metadata", "", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	numericID := mustParseID(t, task.ID)
+	defer func() { checkCleanup(t, "delete task", m.pg.DeleteTask(numericID)) }()
+	id, err := task.Store.AddIntent(map[string]any{"summary": "Readable intent title"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := filepath.Join(m.dir, "tasks", task.ID)
+	taskFileWrite(t, run, fmt.Sprintf("i%d/output.txt", id), []byte("result"))
+	req := newTestRequest(t, "GET", "/api/tasks/"+task.ID+"/files", http.NoBody)
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	(&Server{m: m}).taskFilesList(rec, req)
+	listing := taskFileListingResult(t, rec)
+	if len(listing.Entries) != 1 || listing.Entries[0].IntentID != id || listing.Entries[0].IntentTitle != "Readable intent title" || listing.Entries[0].IntentState != "open" {
+		t.Fatalf("intent metadata: %+v", listing.Entries)
+	}
+}
+
+// checkRealTaskFiles reads the first text file and previews the first JPEG
+// file of a real task directory. It tells which of the two it checked.
+func checkRealTaskFiles(t *testing.T, get func(action, path string) *httptest.ResponseRecorder, base string, entries []taskFileEntry) (textChecked, imageChecked bool) {
+	t.Helper()
+	root, err := os.OpenRoot(filepath.Join(base, "tasks", "313"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { checkCleanup(t, "close task root", root.Close()) }()
+	for _, entry := range entries {
 		if !textChecked && strings.HasSuffix(entry.Path, ".txt") {
-			if rec := get("read", entry.Path); rec.Code != 200 {
-				t.Fatal("real text preview", rec.Code)
-			}
-			rec := get("download", entry.Path)
-			data, err := os.ReadFile(filepath.Join(base, "tasks", "313", entry.Path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), data) {
-				t.Fatal("real download mismatch")
-			}
+			checkRealTextFile(t, get, root, entry.Path)
 			textChecked = true
 		}
 		if !imageChecked && strings.HasSuffix(entry.Path, ".jpg") {
@@ -365,10 +428,30 @@ func TestTaskFilesRealDirectory(t *testing.T) {
 			}
 		}
 	}
-	rec := get("archive", "")
-	if rec.Code != 200 {
-		t.Fatal("real zip", rec.Code)
+	return textChecked, imageChecked
+}
+
+// checkRealTextFile checks that the read action works for the text file, and
+// that the download gives the same bytes as the file on disk.
+func checkRealTextFile(t *testing.T, get func(action, path string) *httptest.ResponseRecorder, root *os.Root, path string) {
+	t.Helper()
+	if rec := get("read", path); rec.Code != 200 {
+		t.Fatal("real text preview", rec.Code)
 	}
+	rec := get("download", path)
+	data, err := root.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), data) {
+		t.Fatal("real download mismatch")
+	}
+}
+
+// countRealZipFiles reads each file of the ZIP in rec to its end, and returns
+// the number of files.
+func countRealZipFiles(t *testing.T, rec *httptest.ResponseRecorder) int {
+	t.Helper()
 	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
 	if err != nil {
 		t.Fatal(err)
@@ -382,43 +465,12 @@ func TestTaskFilesRealDirectory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = io.Copy(io.Discard, f)
-		f.Close()
+		_, err = io.Copy(io.Discard, f) //nolint:gosec // G110: the server under test made this ZIP from a local folder that the operator picks.
+		checkCleanup(t, "close zip entry", f.Close())
 		if err != nil {
 			t.Fatal(err)
 		}
 		count++
 	}
-	if count != all.Total || !textChecked {
-		t.Fatalf("real smoke: zip=%d total=%d text=%v", count, all.Total, textChecked)
-	}
-	t.Logf("read-only task 313: root entries=%d files=%d bytes=%d zip files=%d text/download=%v valid JPEG=%v", len(root.Entries), all.Total, all.Size, count, textChecked, imageChecked)
-}
-
-func TestTaskFilesIntentMetadata(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("isolated PostgreSQL required: %v", err)
-	}
-	defer m.Close()
-	task, err := m.CreateTask("task files metadata", "", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	numericID, _ := strconv.ParseInt(task.ID, 10, 64)
-	defer m.pg.DeleteTask(numericID)
-	id, err := task.Store.AddIntent(map[string]any{"summary": "Readable intent title"}, 1, nil, "planner")
-	if err != nil {
-		t.Fatal(err)
-	}
-	run := filepath.Join(m.dir, "tasks", task.ID)
-	taskFileWrite(t, run, fmt.Sprintf("i%d/output.txt", id), []byte("result"))
-	req := httptest.NewRequest("GET", "/api/tasks/"+task.ID+"/files", nil)
-	req.SetPathValue("id", task.ID)
-	rec := httptest.NewRecorder()
-	(&Server{m: m}).taskFilesList(rec, req)
-	listing := taskFileListingResult(t, rec)
-	if len(listing.Entries) != 1 || listing.Entries[0].IntentID != id || listing.Entries[0].IntentTitle != "Readable intent title" || listing.Entries[0].IntentState != "open" {
-		t.Fatalf("intent metadata: %+v", listing.Entries)
-	}
+	return count
 }

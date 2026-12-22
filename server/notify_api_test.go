@@ -62,10 +62,10 @@ func newNotifyFixture(t *testing.T) *notifyFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.Exec(`DELETE FROM tasks WHERE id=$1`, taskID) })
+	t.Cleanup(func() { g1CleanupExec(t, pg, `DELETE FROM tasks WHERE id=$1`, taskID) })
 
 	var mark int64
-	if err := pg.QueryRow(`SELECT COALESCE(max(id),0) FROM notification_events`).Scan(&mark); err != nil {
+	if err := pg.QueryRowContext(t.Context(), `SELECT COALESCE(max(id),0) FROM notification_events`).Scan(&mark); err != nil {
 		t.Fatal(err)
 	}
 	// Make the fixture self-contained: mark the events that existed before the fixture was built as fanned out, in one go.
@@ -75,13 +75,13 @@ func newNotifyFixture(t *testing.T) *notifyFixture {
 	// (the very initial finding it returns), and other cases may leave leftovers too. Without isolation,
 	// these stray events would be fanned out to this case's channels and make assertions like "there should be N deliveries"
 	// pass or fail at random - and the failure mode depends on case execution order, which is harder to track down than a plain failure.
-	if _, err := pg.Exec(`UPDATE notification_events SET fanned_out = true WHERE id <= $1 AND NOT fanned_out`, mark); err != nil {
+	if _, err := pg.ExecContext(t.Context(), `UPDATE notification_events SET fanned_out = true WHERE id <= $1 AND NOT fanned_out`, mark); err != nil {
 		t.Fatal(err)
 	}
 
 	f := &notifyFixture{s: s, pg: pg, request: request, n: newNotifier(s), taskID: taskID, expID: task.ExpID, cleanupMark: mark}
 	t.Cleanup(func() {
-		if _, err := pg.Exec(`DELETE FROM notification_events WHERE id > $1`, f.cleanupMark); err != nil {
+		if _, err := pg.ExecContext(context.Background(), `DELETE FROM notification_events WHERE id > $1`, f.cleanupMark); err != nil {
 			t.Logf("failed to clean up notification events: %v", err)
 		}
 	})
@@ -135,7 +135,7 @@ func (f *notifyFixture) deliver(t *testing.T, chID int64, baseURL string) {
 // createChannel creates a channel through the HTTP API, covering the API's own validation path along the way.
 func (f *notifyFixture) createChannel(t *testing.T, payload map[string]any) int64 {
 	t.Helper()
-	raw, _ := json.Marshal(payload)
+	raw := mustMarshal(t, payload)
 	r := f.request("POST", "/api/notify/channels", string(raw))
 	if r.Code != 200 {
 		t.Fatalf("failed to create channel %d: %s", r.Code, r.Body)
@@ -146,7 +146,7 @@ func (f *notifyFixture) createChannel(t *testing.T, payload map[string]any) int6
 	if err := json.Unmarshal(r.Body.Bytes(), &res); err != nil || res.ID == 0 {
 		t.Fatalf("unexpected create-channel response: %s (%v)", r.Body, err)
 	}
-	t.Cleanup(func() { f.pg.Exec(`DELETE FROM notification_channels WHERE id=$1`, res.ID) })
+	t.Cleanup(func() { g1CleanupExec(t, f.pg, `DELETE FROM notification_channels WHERE id=$1`, res.ID) })
 	return res.ID
 }
 
@@ -161,14 +161,19 @@ func newFakeWebhook(t *testing.T) *fakeWebhook {
 	t.Helper()
 	f := &fakeWebhook{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("fake webhook: read body: %v", err)
+		}
 		var body map[string]any
-		_ = json.Unmarshal(raw, &body)
+		if decodeErr := json.Unmarshal(raw, &body); decodeErr != nil {
+			t.Errorf("fake webhook: decode body: %v", decodeErr)
+		}
 		f.mu.Lock()
 		f.bodies = append(f.bodies, body)
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+		writeTestBody(t, w, `{"errcode":0,"errmsg":"ok"}`)
 	}))
 	t.Cleanup(f.Close)
 	return f
@@ -220,7 +225,7 @@ func markdownText(t *testing.T, body map[string]any) string {
 // agePendingBatch ages the channel's pending deliveries, used to test a digest batch becoming due.
 func (f *notifyFixture) agePendingBatch(t *testing.T, chID int64) {
 	t.Helper()
-	if _, err := f.pg.Exec(`UPDATE notification_deliveries SET created_at = now() - interval '2 hours'
+	if _, err := f.pg.ExecContext(t.Context(), `UPDATE notification_deliveries SET created_at = now() - interval '2 hours'
 WHERE channel_id=$1 AND state=$2`, chID, db.NotifyStatePending); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +253,7 @@ func TestNotifyEndToEndRealtimeDelivery(t *testing.T) {
 	}
 	// The delivery should transition to sent.
 	var pending int
-	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state <> $2`,
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state <> $2`,
 		chID, db.NotifyStateSent).Scan(&pending); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +308,7 @@ func TestNotifyChannelAPIMasksSecretsAndPreservesOnUpdate(t *testing.T) {
 	}
 
 	// PATCH renames only + sends the masked credentials back: the real credentials must be kept as they are.
-	body, _ := json.Marshal(map[string]any{
+	body := mustMarshal(t, map[string]any{
 		"name":   "renamed",
 		"config": map[string]any{"webhook": fmt.Sprint(mine.Config["webhook"]), "secret": fmt.Sprint(mine.Config["secret"])},
 	})
@@ -322,7 +327,7 @@ func TestNotifyChannelAPIMasksSecretsAndPreservesOnUpdate(t *testing.T) {
 	}
 
 	// Explicitly clearing the secret should take effect (as opposed to "masked value sent back = keep unchanged").
-	body, _ = json.Marshal(map[string]any{"config": map[string]any{"secret": ""}})
+	body = mustMarshal(t, map[string]any{"config": map[string]any{"secret": ""}})
 	if r := f.request("PATCH", fmt.Sprintf("/api/notify/channels/%d", chID), string(body)); r.Code != 200 {
 		t.Fatalf("failed to clear secret %d: %s", r.Code, r.Body)
 	}
@@ -355,7 +360,7 @@ func TestNotifyChannelAPICreateValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, _ := json.Marshal(tc.payload)
+			raw := mustMarshal(t, tc.payload)
 			r := f.request("POST", "/api/notify/channels", string(raw))
 			if r.Code != 400 {
 				t.Fatalf("expected 400, got %d: %s", r.Code, r.Body)
@@ -384,7 +389,7 @@ func TestNotifyFilterBlocksBelowThreshold(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&n); err != nil {
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
@@ -437,7 +442,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 	}
 	// The same batch should share one batch_id.
 	var distinct, total int
-	if err := f.pg.QueryRow(`SELECT count(DISTINCT batch_id), count(*) FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&distinct, &total); err != nil {
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(DISTINCT batch_id), count(*) FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&distinct, &total); err != nil {
 		t.Fatal(err)
 	}
 	if total != 3 || distinct != 1 {
@@ -459,7 +464,7 @@ func TestNotifyDisabledChannelDoesNotSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&n); err != nil {
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
@@ -513,7 +518,7 @@ func TestNotifyStatusChangeSuppressedByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries d
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id
 WHERE d.channel_id=$1 AND e.kind=$2`, chID, alerts.EventFindingStatusChanged).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -569,12 +574,12 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 	// Keep delivering until the retry budget is exhausted.
 	for i := 0; i < db.MaxNotifyAttempts; i++ {
 		f.n.stepRealtime(ctx, ch, 50, "")
-		if _, err := f.pg.Exec(`UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 minute' WHERE channel_id=$1`, chID); err != nil {
+		if _, err := f.pg.ExecContext(t.Context(), `UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 minute' WHERE channel_id=$1`, chID); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var state string
-	if err := f.pg.QueryRow(`SELECT state FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&state); err != nil {
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT state FROM notification_deliveries WHERE channel_id=$1`, chID).Scan(&state); err != nil {
 		t.Fatal(err)
 	}
 	if state != db.NotifyStateFailed {
@@ -616,7 +621,7 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 		t.Fatalf("resend failed %d: %s", r.Code, r.Body)
 	}
 	var attempts int
-	if err := f.pg.QueryRow(`SELECT state, attempts FROM notification_deliveries WHERE id=$1`, hist.Deliveries[0].ID).Scan(&state, &attempts); err != nil {
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT state, attempts FROM notification_deliveries WHERE id=$1`, hist.Deliveries[0].ID).Scan(&state, &attempts); err != nil {
 		t.Fatal(err)
 	}
 	if state != db.NotifyStatePending || attempts != 0 {
@@ -653,7 +658,7 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("failed to write settings %d: %s", r.Code, r.Body)
 	}
 	t.Cleanup(func() {
-		f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingNotifyPublicBaseURL, settingNotifyDigestMinutes)
+		g1CleanupExec(t, f.pg, `DELETE FROM settings WHERE key IN ($1,$2)`, settingNotifyPublicBaseURL, settingNotifyDigestMinutes)
 	})
 	payload := f.s.settingsPayload()
 	if payload["notify_public_base_url"] != "https://lantern.example.com" {
@@ -689,8 +694,8 @@ func TestNotifyDeepLinkUsesPublicBaseURL(t *testing.T) {
 	f.deliver(t, chID, "https://lantern.example.com")
 
 	body := hook.last(t)
-	card, _ := body["actionCard"].(map[string]any)
-	if card == nil {
+	card, ok := body["actionCard"].(map[string]any)
+	if !ok || card == nil {
 		t.Fatalf("an ActionCard should be used when there is a back-link, got msgtype=%v", body["msgtype"])
 	}
 	want := fmt.Sprintf("https://lantern.example.com/function/findings/detail?id=%d", finding)
@@ -759,7 +764,7 @@ func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 	}
 
 	var sent, pending int
-	if err := f.pg.QueryRow(`SELECT
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT
     count(*) FILTER (WHERE state=$2),
     count(*) FILTER (WHERE state=$3)
   FROM notification_deliveries WHERE channel_id=$1`, chID, db.NotifyStateSent, db.NotifyStatePending).
@@ -782,7 +787,7 @@ func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 
 	// Deferred items must not consume the retry budget: claiming optimistically adds 1 to attempts, and deferring must subtract it back.
 	var maxAttempts int
-	if err := f.pg.QueryRow(`SELECT COALESCE(max(attempts),0) FROM notification_deliveries
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT COALESCE(max(attempts),0) FROM notification_deliveries
 WHERE channel_id=$1 AND state=$2`, chID, db.NotifyStatePending).Scan(&maxAttempts); err != nil {
 		t.Fatal(err)
 	}
@@ -792,10 +797,32 @@ WHERE channel_id=$1 AND state=$2`, chID, db.NotifyStatePending).Scan(&maxAttempt
 
 	// Run repeatedly until convergence. What is asserted is that **everything is eventually sent** and that it really took several rounds -
 	// stronger than "the second round finishes": it proves segmentation neither deadlocks nor drops the remaining items.
+	rounds := drainDigestRounds(t, f, hook, ch, total)
+	if rounds < 2 {
+		t.Fatalf("one 4096-byte message cannot hold %d long-title findings, so it should take several rounds, but only %d were used", total, rounds)
+	}
+	// Every round after the first should be a **pure continuation**, with no items rejected by the channel.
+	var failed int
+	if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state=$2`,
+		chID, db.NotifyStateFailed).Scan(&failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed != 0 {
+		t.Fatalf("the fake receiver always returns success, so there should be no failed items, got %d", failed)
+	}
+}
+
+// drainDigestRounds sends digest rounds until no delivery of the channel
+// waits. It stops the test if a round makes no progress, and returns the
+// number of rounds.
+func drainDigestRounds(t *testing.T, f *notifyFixture, hook *fakeWebhook, ch *db.NotificationChannel, total int) int {
+	t.Helper()
+	ctx := context.Background()
+	chID := ch.ID
 	rounds := 0
 	for {
 		var undelivered int
-		if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries
+		if err := f.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM notification_deliveries
 WHERE channel_id=$1 AND state <> $2 AND state <> $3`, chID, db.NotifyStateSent, db.NotifyStateFailed).
 			Scan(&undelivered); err != nil {
 			t.Fatal(err)
@@ -813,18 +840,7 @@ WHERE channel_id=$1 AND state <> $2 AND state <> $3`, chID, db.NotifyStateSent, 
 			t.Fatalf("round %d made no progress; the remaining %d items would be stuck forever", rounds, undelivered)
 		}
 	}
-	if rounds < 2 {
-		t.Fatalf("one 4096-byte message cannot hold %d long-title findings, so it should take several rounds, but only %d were used", total, rounds)
-	}
-	// Every round after the first should be a **pure continuation**, with no items rejected by the channel.
-	var failed int
-	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state=$2`,
-		chID, db.NotifyStateFailed).Scan(&failed); err != nil {
-		t.Fatal(err)
-	}
-	if failed != 0 {
-		t.Fatalf("the fake receiver always returns success, so there should be no failed items, got %d", failed)
-	}
+	return rounds
 }
 
 // TestNotifyBackoffTableMatchesAttemptBudget is an anti-drift assertion.

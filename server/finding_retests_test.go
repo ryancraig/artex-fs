@@ -35,7 +35,7 @@ func (p retestProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2
 	}
 }
 
-func newRetestServer(t *testing.T) (*Server, int64) {
+func newRetestServer(t *testing.T) (s *Server, fid int64) {
 	t.Helper()
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -47,12 +47,12 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	}
 	td := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
+	s = &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
-	if err := s.seedFindingRetester(ctx); err != nil {
-		t.Fatal(err)
+	if seedErr := s.seedFindingRetester(ctx); seedErr != nil {
+		t.Fatal(seedErr)
 	}
-	fid, err := pg.AddFinding(0, 0, "retest-server", "retest fixture", "high", "summary", "original proof", "worker", nil)
+	fid, err = pg.AddFinding(0, 0, "retest-server", "retest fixture", "high", "summary", "original proof", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,9 +60,9 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	t.Cleanup(func() {
 		cancel()
 		waitRetestIdle(t, s)
-		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
-		_, _ = pg.DeleteFinding(fid)
-		pg.Close()
+		g1CleanupExec(t, pg, `DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		g1CleanupDeleteFinding(t, pg, fid)
+		checkCleanup(t, "close database", pg.Close())
 	})
 	return s, fid
 }
@@ -85,8 +85,10 @@ func setRetestProvider(s *Server, p retestProvider) {
 	s.chatAgent.SetNonStreaming(agent.StaticBool(true))
 }
 
+// retestRequest has no test handle, because other files call it too. So it uses
+// the background context.
 func retestRequest(handler http.HandlerFunc, method string, id int64, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, "/", strings.NewReader(body))
+	r := httptest.NewRequestWithContext(context.Background(), method, "/", strings.NewReader(body))
 	r.SetPathValue("id", strconv.FormatInt(id, 10))
 	w := httptest.NewRecorder()
 	handler(w, r)
@@ -112,64 +114,78 @@ func TestRetestActiveStatusLifecycle(t *testing.T) {
 	s, fid := newRetestServer(t)
 	check := func(want string, conversationID int64) {
 		t.Helper()
-		w := retestRequest(s.listActiveFindingRetests, http.MethodGet, 0, "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
-		}
-		var body struct {
-			Retests []db.ActiveFindingRetest `json:"retests"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		var matches []db.ActiveFindingRetest
-		for _, item := range body.Retests {
-			if item.FindingID == fid {
-				matches = append(matches, item)
-			}
-		}
-		if want == "" {
-			if len(matches) != 0 {
-				t.Fatalf("terminal retest still active: %+v", matches)
-			}
-		} else if len(matches) != 1 || matches[0].Status != want || matches[0].ConversationID != conversationID {
-			t.Fatalf("active=%+v want status=%s conversation=%d", matches, want, conversationID)
-		}
-		for _, field := range []string{`"snapshot"`, `"evidence"`, `"notes"`, `"summary"`} {
-			if strings.Contains(w.Body.String(), field) {
-				t.Fatalf("status response leaks %s", field)
-			}
-		}
+		checkActiveRetest(t, s, fid, want, conversationID)
 	}
 	check("", 0)
 	for _, terminal := range []string{"completed", "failed", "stopped"} {
-		r, c, _, err := s.m.pg.CreateFindingRetest(t.Context(), fid, db.RetestInput{Notes: "private notes"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		check("pending", c.ID)
-		if _, err := s.m.pg.StartFindingRetest(t.Context(), r.ID); err != nil {
-			t.Fatal(err)
-		}
-		check("running", c.ID)
-		if terminal == "completed" {
-			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, db.RetestResult{Verdict: "fixed", Summary: "summary", Evidence: "proof", ProofTrafficIDs: []string{"1700000000-0001"}}); err != nil {
-				t.Fatal(err)
-			}
-			check("running", c.ID) // A staged verdict is still running until the turn ends.
-		}
-		if err := s.m.pg.FinishFindingRetest(r.ID, terminal, ""); err != nil {
-			t.Fatal(err)
-		}
-		check("", 0)
+		runRetestToTerminal(t, s, fid, terminal, check)
 	}
 }
 
-func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
-	s, fid := newRetestServer(t)
-	entered, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	setRetestProvider(s, retestProvider{complete: func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+// checkActiveRetest checks the list of active retests for the finding. An
+// empty want means that the finding has no active retest.
+func checkActiveRetest(t *testing.T, s *Server, fid int64, want string, conversationID int64) {
+	t.Helper()
+	w := retestRequest(s.listActiveFindingRetests, http.MethodGet, 0, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Retests []db.ActiveFindingRetest `json:"retests"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	var matches []db.ActiveFindingRetest
+	for _, item := range body.Retests {
+		if item.FindingID == fid {
+			matches = append(matches, item)
+		}
+	}
+	if want == "" {
+		if len(matches) != 0 {
+			t.Fatalf("terminal retest still active: %+v", matches)
+		}
+	} else if len(matches) != 1 || matches[0].Status != want || matches[0].ConversationID != conversationID {
+		t.Fatalf("active=%+v want status=%s conversation=%d", matches, want, conversationID)
+	}
+	for _, field := range []string{`"snapshot"`, `"evidence"`, `"notes"`, `"summary"`} {
+		if strings.Contains(w.Body.String(), field) {
+			t.Fatalf("status response leaks %s", field)
+		}
+	}
+}
+
+// runRetestToTerminal moves a new retest from pending to the terminal status
+// and checks the active list at each step.
+func runRetestToTerminal(t *testing.T, s *Server, fid int64, terminal string, check func(string, int64)) {
+	t.Helper()
+	r, c, _, err := s.m.pg.CreateFindingRetest(t.Context(), fid, db.RetestInput{Notes: "private notes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("pending", c.ID)
+	if _, err := s.m.pg.StartFindingRetest(t.Context(), r.ID); err != nil {
+		t.Fatal(err)
+	}
+	check("running", c.ID)
+	if terminal == "completed" {
+		if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, db.RetestResult{Verdict: "fixed", Summary: "summary", Evidence: "proof", ProofTrafficIDs: []string{"1700000000-0001"}}); err != nil {
+			t.Fatal(err)
+		}
+		check("running", c.ID) // A staged verdict is still running until the turn ends.
+	}
+	if err := s.m.pg.FinishFindingRetest(r.ID, terminal, ""); err != nil {
+		t.Fatal(err)
+	}
+	check("", 0)
+}
+
+// scriptedRetestProvider returns a model that waits for release on the first
+// call, then reads the retest context and saves an inconclusive verdict.
+func scriptedRetestProvider(t *testing.T, entered, release chan struct{}, calls *atomic.Int32) retestProvider {
+	t.Helper()
+	return retestProvider{complete: func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		n := calls.Add(1)
 		if n == 1 {
 			close(entered)
@@ -181,7 +197,7 @@ func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
 		}
 		name, input := "get_finding_retest_context", `{}`
 		if n == 2 {
-			serialized, _ := json.Marshal(req.Messages)
+			serialized := mustMarshal(t, req.Messages)
 			if !bytes.Contains(serialized, []byte("original proof")) {
 				t.Error("agent did not receive source evidence")
 			}
@@ -191,7 +207,14 @@ func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
 			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("retest verdict saved")}}, "end_turn", llm.Usage{}, nil
 		}
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: strconv.Itoa(int(n)), Name: name, Input: json.RawMessage(input)}}}, "tool_use", llm.Usage{}, nil
-	}})
+	}}
+}
+
+func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
+	s, fid := newRetestServer(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	setRetestProvider(s, scriptedRetestProvider(t, entered, release, &calls))
 	w := retestRequest(s.startFindingRetest, "POST", fid, `{"notes":"verify the original endpoint only"}`)
 	if w.Code != 202 {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
@@ -214,7 +237,10 @@ func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
 	if calls.Load() != 3 {
 		t.Fatal("unexpected LLM calls", calls.Load())
 	}
-	f, _ := s.m.pg.GetFinding(fid)
+	f, err := s.m.pg.GetFinding(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if f.Status != db.FindingPending || f.Evidence != "original proof" {
 		t.Fatal("source modified")
 	}
@@ -231,41 +257,52 @@ func TestRetestHTTPThroughConversationAndTools(t *testing.T) {
 func TestRetestStopsFailuresAndNoVerdict(t *testing.T) {
 	for _, mode := range []string{"stop", "failure", "no_verdict"} {
 		t.Run(mode, func(t *testing.T) {
-			s, fid := newRetestServer(t)
-			setRetestProvider(s, retestProvider{complete: func(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-				if mode == "stop" {
-					<-ctx.Done()
-					return llm.Message{}, "", llm.Usage{}, ctx.Err()
-				}
-				if mode == "failure" {
-					return llm.Message{}, "", llm.Usage{}, errors.New("test model failed")
-				}
-				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("no verdict saved")}}, "end_turn", llm.Usage{}, nil
-			}})
-			w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
-			if w.Code != 202 {
-				t.Fatalf("create %d %s", w.Code, w.Body)
-			}
-			if mode == "stop" {
-				var body struct {
-					Retest db.FindingRetest `json:"retest"`
-				}
-				_ = json.Unmarshal(w.Body.Bytes(), &body)
-				stop := retestRequest(s.pgStopConversation, "POST", *body.Retest.ConversationID, `{}`)
-				if stop.Code != 200 || !strings.Contains(stop.Body.String(), "stopping") {
-					t.Fatalf("immediate stop: %d %s", stop.Code, stop.Body)
-				}
-			}
-			waitRetestIdle(t, s)
-			rows, _ := s.m.pg.ListFindingRetests(fid)
-			want := "failed"
-			if mode == "stop" {
-				want = "stopped"
-			}
-			if len(rows) != 1 || rows[0].Status != want || rows[0].Error == "" {
-				t.Fatalf("expected %s: %+v", want, rows)
-			}
+			runRetestEndMode(t, mode)
 		})
+	}
+}
+
+// runRetestEndMode starts a retest whose model stops, fails or ends with no
+// verdict, and checks the final status of the retest.
+func runRetestEndMode(t *testing.T, mode string) {
+	s, fid := newRetestServer(t)
+	setRetestProvider(s, retestProvider{complete: func(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if mode == "stop" {
+			<-ctx.Done()
+			return llm.Message{}, "", llm.Usage{}, ctx.Err()
+		}
+		if mode == "failure" {
+			return llm.Message{}, "", llm.Usage{}, errors.New("test model failed")
+		}
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("no verdict saved")}}, "end_turn", llm.Usage{}, nil
+	}})
+	w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
+	if w.Code != 202 {
+		t.Fatalf("create %d %s", w.Code, w.Body)
+	}
+	if mode == "stop" {
+		var body struct {
+			Retest db.FindingRetest `json:"retest"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		stop := retestRequest(s.pgStopConversation, "POST", *body.Retest.ConversationID, `{}`)
+		if stop.Code != 200 || !strings.Contains(stop.Body.String(), "stopping") {
+			t.Fatalf("immediate stop: %d %s", stop.Code, stop.Body)
+		}
+	}
+	waitRetestIdle(t, s)
+	rows, err := s.m.pg.ListFindingRetests(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "failed"
+	if mode == "stop" {
+		want = "stopped"
+	}
+	if len(rows) != 1 || rows[0].Status != want || rows[0].Error == "" {
+		t.Fatalf("expected %s: %+v", want, rows)
 	}
 }
 
@@ -279,7 +316,7 @@ func TestRetestFixedWithoutProofKeepsTheFindingOpen(t *testing.T) {
 		if calls.Add(1) == 1 {
 			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"The original trigger condition no longer works; the normal control still works."}`)}}}, "tool_use", llm.Usage{}, nil
 		}
-		serialized, _ := json.Marshal(req.Messages)
+		serialized := mustMarshal(t, req.Messages)
 		refusal.Store(string(serialized))
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("no proof")}}, "end_turn", llm.Usage{}, nil
 	}})
@@ -292,7 +329,7 @@ func TestRetestFixedWithoutProofKeepsTheFindingOpen(t *testing.T) {
 	if err != nil || f.Status == db.FindingFixed || f.Evidence != "original proof" {
 		t.Fatalf("finding=%+v err=%v", f, err)
 	}
-	if seen, _ := refusal.Load().(string); !strings.Contains(seen, "proof_traffic_ids") {
+	if seen, ok := refusal.Load().(string); !ok || !strings.Contains(seen, "proof_traffic_ids") {
 		t.Fatalf("the model did not get the contract error: %s", seen)
 	}
 	// The new manual status is also accepted by the existing update API.
@@ -314,22 +351,28 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 			t.Fatalf("code=%d want=%d %s", w.Code, tc.code, w.Body)
 		}
 	}
-	rows, _ := s.m.pg.ListFindingRetests(fid)
+	rows, err := s.m.pg.ListFindingRetests(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 0 {
 		t.Fatal("invalid request created state")
 	}
 	for _, tool := range s.findingRetestTools() {
-		res, err := tool.Call(t.Context(), json.RawMessage(`{"verdict":"fixed","summary":"x","evidence":"y"}`), nil)
-		if err != nil || !res.IsError {
-			t.Fatal("unassociated conversation accepted", tool.Name(), res, err)
+		res, callErr := tool.Call(t.Context(), json.RawMessage(`{"verdict":"fixed","summary":"x","evidence":"y"}`), nil)
+		if callErr != nil || !res.IsError {
+			t.Fatal("unassociated conversation accepted", tool.Name(), res, callErr)
 		}
 	}
-	a, _ := s.m.pg.GetAgentByKey(db.FindingRetestAgentKey)
+	a, err := s.m.pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if a == nil || a.Builtin {
 		t.Fatal("missing editable retester")
 	}
 	var triggers int
-	if err := s.m.pg.QueryRow(`SELECT count(*) FROM agent_triggers WHERE agent_key=$1`, db.FindingRetestAgentKey).Scan(&triggers); err != nil || triggers != 0 {
+	if err := s.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM agent_triggers WHERE agent_key=$1`, db.FindingRetestAgentKey).Scan(&triggers); err != nil || triggers != 0 {
 		t.Fatal("unexpected automatic trigger", triggers, err)
 	}
 	if _, err := s.m.pg.SavePrompt(a.ID, "customized retest prompt", "test", "test"); err != nil {
@@ -339,8 +382,9 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	var prompt string
-	if err := s.m.pg.QueryRow(`SELECT p.template_text FROM agent_prompts p JOIN agents a ON a.current_prompt_id=p.id WHERE a.key=$1`, a.Key).Scan(&prompt); err != nil || prompt != "customized retest prompt" {
+	if err := s.m.pg.QueryRowContext(t.Context(), `SELECT p.template_text FROM agent_prompts p JOIN agents a ON a.current_prompt_id=p.id WHERE a.key=$1`, a.Key).Scan(&prompt); err != nil || prompt != "customized retest prompt" {
 		t.Fatal("seed overwrote prompt", prompt, err)
 	}
-	_, _ = s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
+	_, restoreErr := s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
+	checkCleanup(t, "restore retest prompt", restoreErr)
 }

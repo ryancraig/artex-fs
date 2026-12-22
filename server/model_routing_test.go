@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,40 +15,32 @@ func TestModelRoutingPicksProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) })
+	t.Cleanup(func() { g1CleanupDeleteTask(t, m, task.ID) })
 	s := newAdmissionTestServer(m, nil)
 	s.taskAgents = map[string]*taskAgentBundle{}
 	low, err := m.pg.SaveProfile(&db.LLMProfile{Name: "routing low cost", Format: "anthropic", Model: "claude-haiku-5-5", APIKey: "sk-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.pg.DeleteProfile(low) })
+	t.Cleanup(func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(low)) })
 
 	// With no routing file, nothing changes.
 	t.Setenv("LANTERN_MODEL_ROUTING", "")
-	if w, err := s.workerForTier(task, "recon"); w != nil || err != nil {
-		t.Fatalf("no routing: %v %v", w, err)
-	}
-	if pin := (&taskLLMRuntime{s: s, taskID: task.ID, routeKind: routeCompaction}).profilePin(); pin != nil {
-		t.Fatalf("no routing gave the pin %d", *pin)
-	}
 	fallback := int64(99)
-	if got := s.routedTitleProfile(&fallback); got != &fallback {
-		t.Fatal("no routing changed the title profile")
-	}
+	checkNoModelRouting(t, s, task, &fallback)
 
 	path := filepath.Join(t.TempDir(), "routing.json")
 	body := `{"tiers":{"recon":"routing low cost","verify":"no such profile"},"compaction":"routing low cost","titles":"routing low cost"}`
-	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(path, []byte(body), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	t.Setenv("LANTERN_MODEL_ROUTING", path)
 	recon, err := s.workerForTier(task, "recon")
 	if err != nil || recon == nil {
 		t.Fatalf("recon worker: %v %v", recon, err)
 	}
-	if again, _ := s.workerForTier(task, "recon"); again != recon {
-		t.Error("the worker of a profile is not reused")
+	if again, againErr := s.workerForTier(task, "recon"); againErr != nil || again != recon {
+		t.Errorf("the worker of a profile is not reused: %v", againErr)
 	}
 	if w, err := s.workerForTier(task, "exploit"); w != nil || err != nil {
 		t.Errorf("a tier with no entry: %v %v", w, err)
@@ -78,5 +69,20 @@ func TestModelRoutingPicksProfiles(t *testing.T) {
 	}
 	if s.engine.workerForTier(task, plain, slotWorker) != slotWorker || s.engine.workerForTier(task, broken, slotWorker) != slotWorker {
 		t.Error("an intent with no usable route did not keep the slot's worker")
+	}
+}
+
+// checkNoModelRouting checks that with no routing file, no tier gets a
+// worker, compaction gets no pin and the title profile does not change.
+func checkNoModelRouting(t *testing.T, s *Server, task *Task, fallback *int64) {
+	t.Helper()
+	if w, workerErr := s.workerForTier(task, "recon"); w != nil || workerErr != nil {
+		t.Fatalf("no routing: %v %v", w, workerErr)
+	}
+	if pin := (&taskLLMRuntime{s: s, taskID: task.ID, routeKind: routeCompaction}).profilePin(); pin != nil {
+		t.Fatalf("no routing gave the pin %d", *pin)
+	}
+	if got := s.routedTitleProfile(fallback); got != fallback {
+		t.Fatal("no routing changed the title profile")
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"net/http"
 	"net/http/httptest"
@@ -310,7 +309,7 @@ func TestTaskLLMCompleteFailsOverOnOpenCodeGoUsageLimit(t *testing.T) {
 		firstCalls.Add(1)
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (5-hour, resets in 2h 9m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KZNXXXXXXXXXXXXXXXDJFJH/go."},"metadata":{"workspace":"wrk_01KZNXXXXXXXXXXXXXXXXTEDJFJH","limitName":"5 hour"}}`)
+		writeTestBody(t, w, `{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (5-hour, resets in 2h 9m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KZNXXXXXXXXXXXXXXXDJFJH/go."},"metadata":{"workspace":"wrk_01KZNXXXXXXXXXXXXXXXXTEDJFJH","limitName":"5 hour"}}`)
 	}))
 	defer firstServer.Close()
 
@@ -318,7 +317,7 @@ func TestTaskLLMCompleteFailsOverOnOpenCodeGoUsageLimit(t *testing.T) {
 		secondCalls.Add(1)
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"fallback-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+		writeTestBody(t, w, `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"fallback-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 	}))
 	defer secondServer.Close()
 
@@ -733,7 +732,7 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:   fmt.Sprintf("delete-quota-fallback-%d", time.Now().UnixNano()),
@@ -748,13 +747,15 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		LLMProfileIDs: []int64{profileID},
 	})
 	if err != nil {
-		_ = m.pg.DeleteProfile(profileID)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(profileID))
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
-		_ = m.pg.DeleteProfile(profileID)
-	})
+	// A defer runs before the deferred close of m. The test deletes the
+	// profile itself, so the cleanup accepts a missing profile.
+	defer func() {
+		deleteTaskForTest(t, m, task.ID)
+		g1CleanupDeleteProfile(t, m.pg, profileID)
+	}()
 
 	intentID, err := task.Store.AddIntent(map[string]any{"action": "retry after fallback"}, 1, nil, "planner")
 	if err != nil {
@@ -764,21 +765,21 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transition, err := m.pg.MarkTaskLLMProfileQuotaExhausted(taskID, profileID, "insufficient_quota"); err != nil || !transition.ChainExhausted {
-		t.Fatalf("exhaust task chain: transition=%+v err=%v", transition, err)
+	if transition, markErr := m.pg.MarkTaskLLMProfileQuotaExhausted(taskID, profileID, "insufficient_quota"); markErr != nil || !transition.ChainExhausted {
+		t.Fatalf("exhaust task chain: transition=%+v markErr=%v", transition, markErr)
 	}
-	if err := task.Store.SetIntentBlockedReason(intentID, db.IntentBlockedLLMQuota); err != nil {
-		t.Fatal(err)
+	if setErr := task.Store.SetIntentBlockedReason(intentID, db.IntentBlockedLLMQuota); setErr != nil {
+		t.Fatal(setErr)
 	}
 	task.Paused = true
-	if err := m.SetTaskPaused(task.ID, true); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskPaused(task.ID, true); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	// Removing the final explicit entry restores the legacy/global fallback. The
 	// post-delete sync must reopen only quota-blocked work without unpausing it.
-	if err := m.pg.DeleteProfile(profileID); err != nil {
-		t.Fatal(err)
+	if deleteErr := m.pg.DeleteProfile(profileID); deleteErr != nil {
+		t.Fatal(deleteErr)
 	}
 	s := &Server{
 		m:             m,

@@ -13,7 +13,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td, BuildInfo{})
@@ -24,7 +24,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 	}
 
 	request := func(path string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"action":"pause"}`))
+		req := newTestRequest(t, http.MethodPost, path, strings.NewReader(`{"action":"pause"}`))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()

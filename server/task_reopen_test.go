@@ -29,31 +29,31 @@ func TestResumeTaskToolReopensDoneTaskWithOpenIntents(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	task, err := m.CreateTask("reopen done task", "finish open intents", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "initial goal"}, "system")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := task.Store.SetNodeState(goalID, "met"); err != nil {
-		t.Fatal(err)
+	if setErr := task.Store.SetNodeState(goalID, "met"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	intentID, err := task.Store.AddIntent(map[string]any{"summary": "test /admin endpoint"}, 8, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
-	in, _ := json.Marshal(map[string]any{"task_id": task.ID})
+	in := mustMarshal(t, map[string]any{"task_id": task.ID})
 	res, err := s.toolResumeTask().Call(context.Background(), in, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -66,8 +66,8 @@ func TestResumeTaskToolReopensDoneTaskWithOpenIntents(t *testing.T) {
 		Status string `json:"status"`
 		Queued bool   `json:"queued"`
 	}
-	if err := json.Unmarshal([]byte(toolResultText(res)), &out); err != nil {
-		t.Fatalf("unmarshal result %q: %v", toolResultText(res), err)
+	if unmarshalErr := json.Unmarshal([]byte(toolResultText(res)), &out); unmarshalErr != nil {
+		t.Fatalf("unmarshal result %q: %v", toolResultText(res), unmarshalErr)
 	}
 	if out.TaskID != task.ID || out.Status != "running" || out.Queued {
 		t.Fatalf("resume_task result = %+v, want task_id=%s status=running queued=false", out, task.ID)
@@ -94,27 +94,27 @@ func TestResumeTaskToolRefusesDoneTaskWithNoOpenWork(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	task, err := m.CreateTask("done no work", "all goals met", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "finished goal"}, "system")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := task.Store.SetNodeState(goalID, "met"); err != nil {
-		t.Fatal(err)
+	if setErr := task.Store.SetNodeState(goalID, "met"); setErr != nil {
+		t.Fatal(setErr)
 	}
-	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
-	in, _ := json.Marshal(map[string]any{"task_id": task.ID})
+	in := mustMarshal(t, map[string]any{"task_id": task.ID})
 	res, err := s.toolResumeTask().Call(context.Background(), in, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -132,37 +132,37 @@ func TestResumeTaskToolInMainAgentContextDefaultsAndScopesTaskID(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	task1, err := m.CreateTask("task1", "goal1", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task1.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task1.ID)
 	task2, err := m.CreateTask("task2", "goal2", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task2.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task2.ID)
 
-	if _, err := task1.Store.AddIntent(map[string]any{"summary": "open work 1"}, 5, nil, "planner"); err != nil {
-		t.Fatal(err)
+	if _, addErr := task1.Store.AddIntent(map[string]any{"summary": "open work 1"}, 5, nil, "planner"); addErr != nil {
+		t.Fatal(addErr)
 	}
-	if _, err := task2.Store.AddIntent(map[string]any{"summary": "open work 2"}, 5, nil, "planner"); err != nil {
-		t.Fatal(err)
+	if _, addErr := task2.Store.AddIntent(map[string]any{"summary": "open work 2"}, 5, nil, "planner"); addErr != nil {
+		t.Fatal(addErr)
 	}
-	if err := m.SetTaskStatus(task1.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task1.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
-	if err := m.SetTaskStatus(task2.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task2.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
 	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: mustTaskID(t, task1.ID)})
 
 	// Cross-task call from task1 context must be refused.
-	crossIn, _ := json.Marshal(map[string]any{"task_id": task2.ID})
+	crossIn := mustMarshal(t, map[string]any{"task_id": task2.ID})
 	crossRes, err := s.toolResumeTask().Call(ctx, crossIn, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -192,28 +192,15 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	s := newAdmissionTestServer(m, nil)
 
 	// 1. set_task_goals on a done task (no open goals/intents) writes an open goal and revives it.
-	doneTask, err := m.CreateTask("done for set_task_goals", "old goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), doneTask.ID, DeleteTaskOptions{}) }()
-	gID, err := doneTask.Store.AddGoal(map[string]any{"text": "old goal"}, "system")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := doneTask.Store.SetNodeState(gID, "met"); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.SetTaskStatus(doneTask.ID, "done"); err != nil {
-		t.Fatal(err)
-	}
+	doneTask := newDoneTaskForReopen(t, m, "done for set_task_goals")
+	defer deleteTaskForTest(t, m, doneTask.ID)
 
-	inGoals, _ := json.Marshal(map[string]any{
+	inGoals := mustMarshal(t, map[string]any{
 		"task_id": doneTask.ID,
 		"text":    "verify SSRF on /api/fetch",
 	})
@@ -233,13 +220,13 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	}
 
 	// 2. set_task_goals on a task that an orchestration agent paused clears the pause and revives it.
-	if _, err := s.applyTaskControlWithCause(context.Background(), doneTask, "pause", agent.AbortPausedByOrchestrator); err != nil {
-		t.Fatal(err)
+	if _, applyErr := s.applyTaskControlWithCause(context.Background(), doneTask, "pause", agent.AbortPausedByOrchestrator); applyErr != nil {
+		t.Fatal(applyErr)
 	}
 	if !doneTask.lifecycleSnapshot().Paused {
 		t.Fatal("expected task to be paused")
 	}
-	inGoals2, _ := json.Marshal(map[string]any{
+	inGoals2 := mustMarshal(t, map[string]any{
 		"task_id": doneTask.ID,
 		"goals":   []map[string]any{{"text": "check IDOR on /api/users/{id}", "vulnclass": "IDOR"}},
 	})
@@ -256,59 +243,13 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 
 	// A pause by the operator is a stop order: neither a new goal nor resume_task
 	// from a model lifts it. Only the operator's own resume does.
-	if _, err := s.applyTaskControl(context.Background(), doneTask, "pause"); err != nil {
-		t.Fatal(err)
-	}
-	inGoals3, _ := json.Marshal(map[string]any{
-		"task_id": doneTask.ID,
-		"text":    "check open redirect on /login",
-	})
-	res, err = s.toolSetTaskGoals().Call(context.Background(), inGoals3, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.IsError {
-		t.Fatalf("set_task_goals on an operator-paused task failed: %s", toolResultText(res))
-	}
-	if !doneTask.lifecycleSnapshot().Paused {
-		t.Fatal("set_task_goals lifted a pause made by the operator")
-	}
-	inResume, _ := json.Marshal(map[string]any{"task_id": doneTask.ID})
-	res, err = s.toolResumeTask().Call(context.Background(), inResume, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.IsError || !strings.Contains(toolResultText(res), "only the operator can resume") {
-		t.Fatalf("resume_task on an operator-paused task: isError=%v text=%s", res.IsError, toolResultText(res))
-	}
-	if !doneTask.lifecycleSnapshot().Paused {
-		t.Fatal("resume_task lifted a pause made by the operator")
-	}
-	if _, err := s.resumeOrReopenTask(context.Background(), doneTask, agent.AbortPausedByUser); err != nil {
-		t.Fatalf("operator resume failed: %v", err)
-	}
-	if doneTask.lifecycleSnapshot().Paused {
-		t.Fatal("the operator's resume did not lift the pause")
-	}
+	checkOperatorPauseHolds(t, s, doneTask)
 
 	// 3. add_task_intent on a done task creates an open intent and revives it.
-	intentTask, err := m.CreateTask("done for add_task_intent", "old goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), intentTask.ID, DeleteTaskOptions{}) }()
-	gID2, err := intentTask.Store.AddGoal(map[string]any{"text": "old goal"}, "system")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := intentTask.Store.SetNodeState(gID2, "met"); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.SetTaskStatus(intentTask.ID, "done"); err != nil {
-		t.Fatal(err)
-	}
+	intentTask := newDoneTaskForReopen(t, m, "done for add_task_intent")
+	defer deleteTaskForTest(t, m, intentTask.ID)
 
-	inIntent, _ := json.Marshal(map[string]any{
+	inIntent := mustMarshal(t, map[string]any{
 		"task_id":  intentTask.ID,
 		"summary":  "probe /internal/metrics directly",
 		"priority": 9,
@@ -329,12 +270,77 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 	}
 }
 
+// newDoneTaskForReopen creates a task with one met goal, and sets the status
+// of the task to done. The caller deletes the task.
+func newDoneTaskForReopen(t *testing.T, m *Manager, name string) *Task {
+	t.Helper()
+	task, err := m.CreateTask(name, "old goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gID, err := task.Store.AddGoal(map[string]any{"text": "old goal"}, "system")
+	if err != nil {
+		deleteTaskForTest(t, m, task.ID)
+		t.Fatal(err)
+	}
+	if setErr := task.Store.SetNodeState(gID, "met"); setErr != nil {
+		deleteTaskForTest(t, m, task.ID)
+		t.Fatal(setErr)
+	}
+	if setErr := m.SetTaskStatus(task.ID, "done"); setErr != nil {
+		deleteTaskForTest(t, m, task.ID)
+		t.Fatal(setErr)
+	}
+	return task
+}
+
+// checkOperatorPauseHolds pauses the task as the operator. It checks that a
+// new goal and resume_task do not lift the pause, and that the operator
+// resume does.
+func checkOperatorPauseHolds(t *testing.T, s *Server, doneTask *Task) {
+	t.Helper()
+	if _, applyErr := s.applyTaskControl(context.Background(), doneTask, "pause"); applyErr != nil {
+		t.Fatal(applyErr)
+	}
+	inGoals3 := mustMarshal(t, map[string]any{
+		"task_id": doneTask.ID,
+		"text":    "check open redirect on /login",
+	})
+	res, err := s.toolSetTaskGoals().Call(context.Background(), inGoals3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("set_task_goals on an operator-paused task failed: %s", toolResultText(res))
+	}
+	if !doneTask.lifecycleSnapshot().Paused {
+		t.Fatal("set_task_goals lifted a pause made by the operator")
+	}
+	inResume := mustMarshal(t, map[string]any{"task_id": doneTask.ID})
+	res, err = s.toolResumeTask().Call(context.Background(), inResume, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(toolResultText(res), "only the operator can resume") {
+		t.Fatalf("resume_task on an operator-paused task: isError=%v text=%s", res.IsError, toolResultText(res))
+	}
+	if !doneTask.lifecycleSnapshot().Paused {
+		t.Fatal("resume_task lifted a pause made by the operator")
+	}
+	if _, resumeErr := s.resumeOrReopenTask(context.Background(), doneTask, agent.AbortPausedByUser); resumeErr != nil {
+		t.Fatalf("operator resume failed: %v", resumeErr)
+	}
+	if doneTask.lifecycleSnapshot().Paused {
+		t.Fatal("the operator's resume did not lift the pause")
+	}
+}
+
 func TestHTTPResumeTaskEndpoint(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -351,7 +357,7 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 	}
 
 	postResume := func(id string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+id+"/resume", nil)
+		req := newTestRequest(t, http.MethodPost, "/api/tasks/"+id+"/resume", http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -367,7 +373,7 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	goalID, err := task.Store.AddGoal(map[string]any{"text": "g"}, "system")
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +425,7 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -456,15 +462,15 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
-	if _, err := task.Store.AddIntent(map[string]any{"summary": "remaining intent"}, 6, nil, "planner"); err != nil {
-		t.Fatal(err)
+	defer deleteTaskForTest(t, m, task.ID)
+	if _, addErr := task.Store.AddIntent(map[string]any{"summary": "remaining intent"}, 6, nil, "planner"); addErr != nil {
+		t.Fatal(addErr)
 	}
-	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	tok := &db.APIToken{ID: 1, Name: "test", Scopes: []string{db.APIScopeTaskControl}}
-	mcpIn, _ := json.Marshal(map[string]any{"task_id": task.ID})
+	mcpIn := mustMarshal(t, map[string]any{"task_id": task.ID})
 	mcpRes, err := s.mcpControlTask(context.Background(), tok, mcpIn, "resume")
 	if err != nil {
 		t.Fatal(err)

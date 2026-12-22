@@ -1,3 +1,5 @@
+// Package server holds the HTTP API of Lantern, the task manager and the engine
+// that runs the Agents of each task.
 package server
 
 import (

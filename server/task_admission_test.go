@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 
@@ -47,15 +46,11 @@ func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
-	oldEnabled, oldLimit := m.ConcurrencyLimit()
-	if oldLimit < 1 {
-		oldLimit = defaultConcurrencyLimit
-	}
-	defer m.SetConcurrency(oldEnabled, oldLimit)
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	defer restoreConcurrencySetting(t, m)()
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	running, err := m.CreateTask("already admitted", "accept follow-up", nil, 0, 0)
@@ -67,8 +62,8 @@ func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), running.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, running.ID)
+		deleteTaskForTest(t, m, holder.ID)
 	}()
 
 	s := newAdmissionTestServer(m, nil)
@@ -89,27 +84,27 @@ func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(false, defaultConcurrencyLimit); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	task, err := m.CreateTask("stale admission", "preserve terminal writer", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 
 	// Model an Engine terminal commit after admission captured its in-memory
 	// snapshot but before the scheduler UPDATE. Direct DB use intentionally leaves
 	// the live handle stale at its old status for this deterministic interleaving.
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-	if err := m.pg.SetStatus(taskID, "done"); err != nil {
-		t.Fatal(err)
+	taskID := mustParseID(t, task.ID)
+	if setErr := m.pg.SetStatus(taskID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	s := newAdmissionTestServer(m, nil)
-	if _, err := s.admitTask(context.Background(), task, "resume"); err == nil {
+	if _, admitErr := s.admitTask(context.Background(), task, "resume"); admitErr == nil {
 		t.Fatal("stale admission overwrote a concurrent terminal transition")
 	}
 	stored, err := m.pg.GetTask(taskID)
@@ -126,15 +121,11 @@ func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
-	oldEnabled, oldLimit := m.ConcurrencyLimit()
-	if oldLimit < 1 {
-		oldLimit = defaultConcurrencyLimit
-	}
-	defer m.SetConcurrency(oldEnabled, oldLimit)
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	defer restoreConcurrencySetting(t, m)()
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	holder, err := m.CreateTask("queue holder", "occupy slot", nil, 0, 0)
@@ -146,11 +137,11 @@ func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), queuedTask.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, holder.ID)
+		deleteTaskForTest(t, m, queuedTask.ID)
 	}()
-	if err := m.EnqueueTask(context.Background(), queuedTask.ID, "bootstrap"); err != nil {
-		t.Fatal(err)
+	if enqueueErr := m.EnqueueTask(context.Background(), queuedTask.ID, "bootstrap"); enqueueErr != nil {
+		t.Fatal(enqueueErr)
 	}
 	firstQueuedAt := queuedTask.QueuedAt
 
@@ -169,10 +160,10 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	holder, err := m.CreateTask("slot holder", "hold", nil, 0, 0)
@@ -184,15 +175,15 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, holder.ID)
+		deleteTaskForTest(t, m, task.ID)
 	}()
 	intentID, err := task.Store.AddIntent(map[string]any{"summary": "follow-up"}, 10, nil, "human")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
@@ -217,10 +208,10 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	holder, err := m.CreateTask("timeout revival holder", "occupy slot", nil, 0, 0)
@@ -232,18 +223,18 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, holder.ID)
+		deleteTaskForTest(t, m, task.ID)
 	}()
-	if _, err := m.StampTaskFirstRun(task.ID); err != nil {
-		t.Fatal(err)
+	if _, stampErr := m.StampTaskFirstRun(task.ID); stampErr != nil {
+		t.Fatal(stampErr)
 	}
 	oldClock := task.lifecycleSnapshot()
 	if oldClock.FirstRunAt == 0 || oldClock.DeadlineAt == 0 {
 		t.Fatalf("test setup did not stamp the original clock: %+v", oldClock)
 	}
-	if err := m.SetTaskStatus(task.ID, "timeout"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "timeout"); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
@@ -256,27 +247,7 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	queuedState := task.lifecycleSnapshot()
-	if !queued || !queuedState.Queued || queuedState.Status != "running" ||
-		queuedState.FirstRunAt != 0 || queuedState.DeadlineAt != 0 {
-		t.Fatalf("timed-out task was not reset before FIFO wait: queued=%v state=%+v", queued, queuedState)
-	}
-	if s.engine.isSettling(task.ID) {
-		t.Fatal("timed-out task retained the old settling gate while queued")
-	}
-	if _, ok := s.engine.deadline.Load(task.ID); ok {
-		t.Fatal("timed-out task retained the old in-memory deadline")
-	}
-	if _, ok := s.engine.stamped.Load(task.ID); ok {
-		t.Fatal("timed-out task retained the old first-run stamp")
-	}
-	stored, err := m.pg.GetTask(mustTaskID(t, task.ID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored == nil || stored.TimeoutSeconds != 120 || stored.FirstRunAt != nil || stored.DeadlineAt != nil {
-		t.Fatalf("persisted timeout revival clock/config mismatch: %+v", stored)
-	}
+	checkTimedOutTaskQueuedFresh(t, s, task, queued)
 
 	// Release the only slot and promote the revived task. The test server uses a
 	// cancelled root context so no real Agent call races these state assertions.
@@ -298,15 +269,42 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	}
 }
 
+// checkTimedOutTaskQueuedFresh checks that a revived timed-out task waits in
+// the FIFO without its old clock, its old settle gate or its first-run stamp.
+func checkTimedOutTaskQueuedFresh(t *testing.T, s *Server, task *Task, queued bool) {
+	t.Helper()
+	queuedState := task.lifecycleSnapshot()
+	if !queued || !queuedState.Queued || queuedState.Status != "running" ||
+		queuedState.FirstRunAt != 0 || queuedState.DeadlineAt != 0 {
+		t.Fatalf("timed-out task was not reset before FIFO wait: queued=%v state=%+v", queued, queuedState)
+	}
+	if s.engine.isSettling(task.ID) {
+		t.Fatal("timed-out task retained the old settling gate while queued")
+	}
+	if _, ok := s.engine.deadline.Load(task.ID); ok {
+		t.Fatal("timed-out task retained the old in-memory deadline")
+	}
+	if _, ok := s.engine.stamped.Load(task.ID); ok {
+		t.Fatal("timed-out task retained the old first-run stamp")
+	}
+	stored, err := s.m.pg.GetTask(mustTaskID(t, task.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored == nil || stored.TimeoutSeconds != 120 || stored.FirstRunAt != nil || stored.DeadlineAt != nil {
+		t.Fatalf("persisted timeout revival clock/config mismatch: %+v", stored)
+	}
+}
+
 func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	holder, err := m.CreateTask("slot holder", "hold", nil, 0, 0)
@@ -318,12 +316,12 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, holder.ID)
+		deleteTaskForTest(t, m, task.ID)
 	}()
 	s := newAdmissionTestServer(m, nil)
-	if err := m.SetTaskPaused(task.ID, true); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskPaused(task.ID, true); setErr != nil {
+		t.Fatal(setErr)
 	}
 	s.engine.Pause(task.ID, agent.AbortPausedByUser)
 
@@ -332,8 +330,8 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 		t.Fatalf("first resume: result=%+v task=%+v err=%v", first, task, err)
 	}
 	firstQueuedAt := task.QueuedAt
-	if _, err := s.applyTaskControl(context.Background(), task, "pause"); err != nil {
-		t.Fatal(err)
+	if _, applyErr := s.applyTaskControl(context.Background(), task, "pause"); applyErr != nil {
+		t.Fatal(applyErr)
 	}
 	if !task.Paused || task.Queued || task.QueuedAt != 0 {
 		t.Fatalf("pause did not leave queue: %+v", task)
@@ -353,10 +351,10 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 2); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(true, 2); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	holder, err := m.CreateTask("slot holder", "hold", nil, 0, 0)
@@ -372,13 +370,13 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), older.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), incoming.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, holder.ID)
+		deleteTaskForTest(t, m, older.ID)
+		deleteTaskForTest(t, m, incoming.ID)
 	}()
 	s := newAdmissionTestServer(m, nil)
-	if err := m.EnqueueTask(context.Background(), older.ID, "resume"); err != nil {
-		t.Fatal(err)
+	if enqueueErr := m.EnqueueTask(context.Background(), older.ID, "resume"); enqueueErr != nil {
+		t.Fatal(enqueueErr)
 	}
 	s.engine.Pause(older.ID, agent.AbortPausedByOrchestrator)
 
@@ -400,10 +398,10 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	unavailable, err := m.CreateTask("unavailable llm", "park", nil, 0, 0)
@@ -415,8 +413,8 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), unavailable.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), ready.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, unavailable.ID)
+		deleteTaskForTest(t, m, ready.ID)
 	}()
 	s := newAdmissionTestServer(m, func(task *Task) bool { return task.ID != unavailable.ID })
 	s.engine.started.Store(unavailable.ID, true)
@@ -439,10 +437,10 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetConcurrency(true, 1); setErr != nil {
+		t.Fatal(setErr)
 	}
 
 	active, err := m.CreateTask("active profile edit", "finish current call", nil, 0, 0)
@@ -454,8 +452,8 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), active.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(context.Background(), waiting.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, active.ID)
+		deleteTaskForTest(t, m, waiting.ID)
 	}()
 
 	available := map[string]bool{active.ID: true, waiting.ID: true}
@@ -493,32 +491,32 @@ func TestRerunAdmissionFailureRestoresIntentState(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("failed rerun admission", "restore intent", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	taskID := mustParseID(t, task.ID)
 	defer func() {
-		_, _ = m.pg.Exec(`UPDATE tasks SET deleted_at=NULL WHERE id=$1`, taskID)
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
+		g1CleanupExec(t, m.pg, `UPDATE tasks SET deleted_at=NULL WHERE id=$1`, taskID)
+		deleteTaskForTest(t, m, task.ID)
 	}()
 	intentID, err := task.Store.AddIntent(map[string]any{"summary": "retry"}, 1, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := task.Store.SetIntentBlockedReason(intentID, "network_unavailable"); err != nil {
-		t.Fatal(err)
+	if setErr := task.Store.SetIntentBlockedReason(intentID, "network_unavailable"); setErr != nil {
+		t.Fatal(setErr)
 	}
-	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "done"); setErr != nil {
+		t.Fatal(setErr)
 	}
-	if _, err := m.pg.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, taskID); err != nil {
-		t.Fatal(err)
+	if _, execErr := m.pg.ExecContext(t.Context(), `UPDATE tasks SET deleted_at=now() WHERE id=$1`, taskID); execErr != nil {
+		t.Fatal(execErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
-	req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/intents/1/rerun", nil)
+	req := newTestRequest(t, http.MethodPost, "/api/tasks/1/intents/1/rerun", http.NoBody)
 	req.SetPathValue("id", task.ID)
 	req.SetPathValue("iid", fmt.Sprintf("%d", intentID))
 	rec := httptest.NewRecorder()
@@ -537,7 +535,7 @@ func TestTaskLLMResolutionRejectsInvalidExplicitProfile(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:   fmt.Sprintf("invalid-resolution-%d", time.Now().UnixNano()),
@@ -553,12 +551,12 @@ func TestTaskLLMResolutionRejectsInvalidExplicitProfile(t *testing.T) {
 		LLMProfileIDs: []int64{profileID},
 	})
 	if err != nil {
-		_ = m.pg.DeleteProfile(profileID)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(profileID))
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
-		_ = m.pg.DeleteProfile(profileID)
+		deleteTaskForTest(t, m, task.ID)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(profileID))
 	}()
 
 	s := &Server{m: m, provByProfile: map[int64]*provEntry{}}
@@ -578,7 +576,7 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	stamp := time.Now().UnixNano()
 	boundID, err := m.pg.SaveProfile(&db.LLMProfile{
@@ -593,22 +591,22 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 		Model: "chain-model", APIKey: "test-key",
 	})
 	if err != nil {
-		_ = m.pg.DeleteProfile(boundID)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(boundID))
 		t.Fatal(err)
 	}
 	task, err := m.CreateTaskWithOptions("binding precedence", "prefer the bound profile", db.TaskCreateOptions{
 		LLMProfileIDs: []int64{chainID},
 	})
 	if err != nil {
-		_ = m.pg.DeleteProfile(boundID)
-		_ = m.pg.DeleteProfile(chainID)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(boundID))
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(chainID))
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{})
-		_ = m.pg.SetAgentLLMProfile("worker", nil)
-		_ = m.pg.DeleteProfile(boundID)
-		_ = m.pg.DeleteProfile(chainID)
+		deleteTaskForTest(t, m, task.ID)
+		checkCleanup(t, "unbind worker profile", m.pg.SetAgentLLMProfile("worker", nil))
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(boundID))
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(chainID))
 	}()
 
 	s := &Server{m: m, provByProfile: map[int64]*provEntry{}}
@@ -620,8 +618,8 @@ func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 		t.Fatalf("resolution=%+v, want the task chain while no binding exists", got)
 	}
 
-	if err := m.pg.SetAgentLLMProfile("worker", &boundID); err != nil {
-		t.Fatal(err)
+	if setErr := m.pg.SetAgentLLMProfile("worker", &boundID); setErr != nil {
+		t.Fatal(setErr)
 	}
 	got, err = s.resolveTaskRoleLLM(task, "worker")
 	if err != nil {
@@ -645,7 +643,7 @@ func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("resolution storage failure", "return server error", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -655,7 +653,7 @@ func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
 	}
 
 	s := &Server{m: m}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/1/llm/resolution", nil)
+	req := newTestRequest(t, http.MethodGet, "/api/tasks/1/llm/resolution", http.NoBody)
 	req.SetPathValue("id", task.ID)
 	rec := httptest.NewRecorder()
 	s.taskLLMResolutionHandler(rec, req)
@@ -666,7 +664,7 @@ func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
 
 func TestTokenStatsWithoutTaskReturnsStableShape(t *testing.T) {
 	s := &Server{m: &Manager{tasks: map[string]*Task{}}}
-	req := httptest.NewRequest(http.MethodGet, "/api/exploration/tokens?task=missing", nil)
+	req := newTestRequest(t, http.MethodGet, "/api/exploration/tokens?task=missing", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.tokenStats(rec, req)
 	if rec.Code != http.StatusOK {
@@ -690,7 +688,7 @@ func TestBatchControlLimitCountsDeduplicatedIDs(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	s := newAdmissionTestServer(m, nil)
 
 	request := func(handler http.HandlerFunc, path string, pathValues map[string]string, payload any) *httptest.ResponseRecorder {
@@ -698,7 +696,7 @@ func TestBatchControlLimitCountsDeduplicatedIDs(t *testing.T) {
 		if marshalErr != nil {
 			t.Fatal(marshalErr)
 		}
-		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req := newTestRequest(t, http.MethodPost, path, bytes.NewReader(body))
 		for key, value := range pathValues {
 			req.SetPathValue(key, value)
 		}
@@ -764,14 +762,14 @@ func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("orchestrated pause", "persist queued pause", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
-	if err := m.EnqueueTask(context.Background(), task.ID, "bootstrap"); err != nil {
-		t.Fatal(err)
+	defer deleteTaskForTest(t, m, task.ID)
+	if enqueueErr := m.EnqueueTask(context.Background(), task.ID, "bootstrap"); enqueueErr != nil {
+		t.Fatal(enqueueErr)
 	}
 
 	s := newAdmissionTestServer(m, nil)
@@ -780,8 +778,8 @@ func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.toolPauseTask().Call(context.Background(), input, nil); err != nil {
-		t.Fatal(err)
+	if _, toolErr := s.toolPauseTask().Call(context.Background(), input, nil); toolErr != nil {
+		t.Fatal(toolErr)
 	}
 	if !task.Paused || task.Queued || task.QueueMode != "bootstrap" || !s.engine.IsPaused(task.ID) {
 		t.Fatalf("tool pause did not persist/dequeue task: %+v enginePaused=%v", task, s.engine.IsPaused(task.ID))
@@ -800,12 +798,12 @@ func TestPauseTaskToolUsesOrchestratorCancellationCause(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("orchestrated pause cause", "keep audit reason", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 
 	s := newAdmissionTestServer(m, nil)
 	execCtx := s.engine.execContextFor(context.Background(), task.ID)

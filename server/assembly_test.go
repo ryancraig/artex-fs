@@ -35,35 +35,42 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer pg.Close()
+	// Register the close first, so that it runs after the cleanups below that use pg.
+	t.Cleanup(func() { checkCleanup(t, "close database", pg.Close()) })
 
 	// Filesystem skill fixture: <skillDir>/t-assemble/SKILL.md. The directory name
 	// (t-assemble) is the visibility key matched against AgentSkillNames.
 	skillDir := t.TempDir()
 	const skillName = "t-assemble"
-	if err := os.MkdirAll(filepath.Join(skillDir, skillName), 0o755); err != nil {
-		t.Fatal(err)
+	if mkdirErr := os.MkdirAll(filepath.Join(skillDir, skillName), 0o750); mkdirErr != nil {
+		t.Fatal(mkdirErr)
 	}
 	md := "---\nname: t-assemble\ndescription: do the thing\n---\ndo the thing"
-	if err := os.WriteFile(filepath.Join(skillDir, skillName, "SKILL.md"), []byte(md), 0o644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(skillDir, skillName, "SKILL.md"), []byte(md), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 
 	hooks := newServerRuntimeHooks(pg, skillDir, "", nil, nil, nil)
 	ctx := agent.WithRuntimeHooks(context.Background(), hooks)
 
-	ag, _ := pg.GetAgentByKey("planner")
+	ag, err := pg.GetAgentByKey("planner")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ag == nil {
 		t.Fatal("planner agent missing")
 	}
 
 	// Isolate this test from whatever skill visibility the planner already has in the
 	// shared DB: clear it now, restore it on cleanup.
-	orig, _ := pg.AgentSkillNames(ag.ID)
+	orig, err := pg.AgentSkillNames(ag.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := pg.SetAgentSkillVisibility(ag.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
+	t.Cleanup(func() { checkCleanup(t, "restore skill visibility", pg.SetAgentSkillVisibility(ag.ID, orig)) })
 
 	// before: skill not visible → no Skill meta-tool
 	extra, _, cleanup := hooks.AugmentTools(ctx, "planner")
@@ -76,7 +83,7 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err := pg.ToggleSkillVisibility(ag.ID, skillName, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
+	t.Cleanup(func() { checkCleanup(t, "hide skill", pg.ToggleSkillVisibility(ag.ID, skillName, false)) })
 
 	// after: the Skill meta-tool is packed in
 	extra, _, cleanup = hooks.AugmentTools(ctx, "planner")
