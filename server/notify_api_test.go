@@ -829,21 +829,21 @@ WHERE channel_id=$1 AND state <> $2 AND state <> $3`, chID, db.NotifyStateSent, 
 
 // TestNotifyBackoffTableMatchesAttemptBudget is an anti-drift assertion.
 //
-// The retry budget (db.MaxNotifyAttempts) and the backoff table (notifyBackoff) live in two packages:
+// The retry budget (db.MaxNotifyAttempts) and the backoff table (notifyBackoff()) live in two packages:
 // the former is the state machine's policy, the latter the engine's execution rhythm. If only one is changed - say the budget is raised to 5
 // attempts but the backoff tiers are forgotten - the code raises no error; the 4th and 5th retries simply reuse the last tier's interval,
 // which shows up as "the retry rhythm mysteriously got slower" and is hard to trace back to here.
 // Asserting that the two have the same length exposes this drift in CI.
 func TestNotifyBackoffTableMatchesAttemptBudget(t *testing.T) {
-	if len(notifyBackoff) != db.MaxNotifyAttempts {
+	if len(notifyBackoff()) != db.MaxNotifyAttempts {
 		t.Fatalf("number of backoff tiers (%d) differs from the maximum attempts (%d) - changing one requires changing the other",
-			len(notifyBackoff), db.MaxNotifyAttempts)
+			len(notifyBackoff()), db.MaxNotifyAttempts)
 	}
 	// Backoff intervals must be monotonically non-decreasing, otherwise retries get more eager each time and make rate limiting worse.
-	for i := 1; i < len(notifyBackoff); i++ {
-		if notifyBackoff[i] < notifyBackoff[i-1] {
+	for i := 1; i < len(notifyBackoff()); i++ {
+		if notifyBackoff()[i] < notifyBackoff()[i-1] {
 			t.Fatalf("backoff intervals must be monotonically non-decreasing: tier %d %v < tier %d %v",
-				i, notifyBackoff[i], i-1, notifyBackoff[i-1])
+				i, notifyBackoff()[i], i-1, notifyBackoff()[i-1])
 		}
 	}
 }
