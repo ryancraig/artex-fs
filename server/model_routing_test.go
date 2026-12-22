@@ -30,7 +30,8 @@ func TestModelRoutingPicksProfiles(t *testing.T) {
 	checkNoModelRouting(t, s, task, &fallback)
 
 	path := filepath.Join(t.TempDir(), "routing.json")
-	body := `{"tiers":{"recon":"routing low cost","verify":"no such profile"},"compaction":"routing low cost","titles":"routing low cost"}`
+	body := `{"tiers":{"recon":"routing low cost","verify":"no such profile"},"compaction":"routing low cost","titles":"routing low cost",` +
+		`"agents":{"reporter":"routing low cost","asset_mapper":"no such profile"}}`
 	if writeErr := os.WriteFile(path, []byte(body), 0o600); writeErr != nil {
 		t.Fatal(writeErr)
 	}
@@ -57,6 +58,7 @@ func TestModelRoutingPicksProfiles(t *testing.T) {
 	if id, err := s.taskTitleProfile(); err != nil || id != low {
 		t.Errorf("the task title profile: %d %v", id, err)
 	}
+	checkAgentRoutes(t, s, low)
 
 	// The engine runs a tiered intent on the routed worker and keeps the slot's worker for the rest.
 	s.engine.SetTierWorkerResolver(s.workerForTier)
@@ -72,6 +74,26 @@ func TestModelRoutingPicksProfiles(t *testing.T) {
 	}
 }
 
+// checkAgentRoutes checks the profile of the conversations of an agent. The
+// pin of a conversation comes before the route. A route to a profile that does
+// not exist, or no route, gives the usual profile.
+func checkAgentRoutes(t *testing.T, s *Server, low int64) {
+	t.Helper()
+	if got := s.conversationProfile("reporter", nil); got == nil || *got != low {
+		t.Errorf("the reporter route: %v", got)
+	}
+	pin := int64(77)
+	if got := s.conversationProfile("reporter", &pin); got == nil || *got != pin {
+		t.Errorf("the pin of a conversation: %v", got)
+	}
+	if got := s.conversationProfile("asset_mapper", nil); got != nil {
+		t.Errorf("a route to a missing profile: %v", *got)
+	}
+	if got := s.conversationProfile("main", nil); got != nil {
+		t.Errorf("an agent with no route: %v", *got)
+	}
+}
+
 // checkNoModelRouting checks that with no routing file, no tier gets a
 // worker, compaction gets no pin and the title profile does not change.
 func checkNoModelRouting(t *testing.T, s *Server, task *Task, fallback *int64) {
@@ -84,5 +106,8 @@ func checkNoModelRouting(t *testing.T, s *Server, task *Task, fallback *int64) {
 	}
 	if got := s.routedTitleProfile(fallback); got != fallback {
 		t.Fatal("no routing changed the title profile")
+	}
+	if got := s.conversationProfile("reporter", nil); got != nil {
+		t.Fatalf("no routing gave the reporter the profile %d", *got)
 	}
 }

@@ -98,6 +98,19 @@ Lantern checks the scope before each tool call, and also in the recording proxy,
 | `report/` | The SARIF, JSON, Markdown and CSV reports |
 | `db/` | The PostgreSQL store |
 
+## Cost control
+
+Two optional files control the use of the model. Lantern reads each file again when it changes.
+
+- `LANTERN_RUN_BUDGET` names a run budget file. It sets limits for tokens and cost. It also sets `stop_after_idle_intents`: the task wraps up after this number of intents end in a row with no new finding. The default is 10, also with no file. Set 0 to turn the rule off.
+- `LANTERN_MODEL_ROUTING` names a model routing file. It maps kinds of work to LLM profiles by name. For example, this file moves the finding reports to a lower-cost profile:
+
+```json
+{"agents": {"reporter": "low cost"}}
+```
+
+CUE `#RunBudget` and `#ModelRouting` in `schema/report.cue` check the two files. ADR-0014 gives the details.
+
 ## Reports and the CI gate
 
 Lantern exports findings as SARIF 2.1.0, as a `PentestReport` JSON envelope, as Markdown and as CSV. `lantern-gate` reads a SARIF file or an envelope and applies a policy:

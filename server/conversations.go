@@ -577,7 +577,7 @@ func (s *Server) runAutoTitle(parent context.Context, job autoTitleJob) {
 // autoTitleProvider gives the model provider for the title of a conversation.
 // It uses the title route of the agent profile, else the active profile.
 func (s *Server) autoTitleProvider(job autoTitleJob) (llm.Provider, bool) {
-	profileID := s.routedTitleProfile(s.effectiveProfileForAgent(job.agentKey, job.pinnedProfile))
+	profileID := s.routedTitleProfile(s.conversationProfile(job.agentKey, job.pinnedProfile))
 	var prov llm.Provider
 	providerOK := false
 	if profileID != nil {

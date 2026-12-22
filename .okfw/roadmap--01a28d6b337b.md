@@ -29,7 +29,7 @@ This roadmap tracks the seven phases that harden Lantern into a headless securit
 
 A review on 2026-12-21 found that phases 2 and 5 were not complete. These items are open:
 
-- The token test set has no baseline yet, because the model declined the first requests of the baseline run. So the scoped worker overview, a lower tool output limit and a default model routing stay off. Refer to the note "Phase 5 token test results".
+- The scoped worker overview, a lower tool output limit and a default model routing stay off. The token test set has a baseline now, but no run measured these settings. Refer to the note "Phase 5 token test results".
 
 These items are complete:
 
@@ -41,7 +41,8 @@ These items are complete:
 - All packages use one CUE validator, and `/mcp` refuses a request when it is not available.
 - ACP protects `/mcp` only, with the real contract of Oathkeeper and keto-cue. Refer to ADR-0013.
 - The engine applies the token and cost limits of the run budget, and the worker gives the tool output limit to the agent library. Refer to ADR-0014.
-- An intent can have a `tier`, and `LANTERN_MODEL_ROUTING` maps tiers, compaction and titles to LLM profiles. Refer to ADR-0014.
+- An intent can have a `tier`, and `LANTERN_MODEL_ROUTING` maps tiers, compaction, titles and agent conversations to LLM profiles. Refer to ADR-0014.
+- A task wraps up when a number of its intents end in a row with no new finding. Refer to ADR-0014.
 - The scoped worker overview keeps the intent chain of the worker. Refer to ADR-0014.
 - Claude requests cache the conversation history, each call records its cost, and a refusal pauses the task. Refer to ADR-0014.
 - Each Go file passes semscope, lexiscope and golangci-lint, the tests of `server` included, and each path keeps its own assertion floor. Refer to ADR-0006.

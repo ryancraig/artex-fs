@@ -79,6 +79,10 @@ def usage(db):
     # input_tokens is the total input; cache reads and writes are parts of it.
     prompt = out['input']
     out['cache_hit_rate'] = round(out['cache_read'] / prompt, 4) if prompt else 0.0
+    by_worker = psql(db, "SELECT COALESCE(NULLIF(worker,''),'(none)') || ':' || model, COUNT(*), "
+                         "ROUND(SUM(cost_usd)::numeric, 4) FROM llm_usage GROUP BY 1 ORDER BY 1")
+    out['by_worker'] = {r.split('|')[0]: {'calls': int(r.split('|')[1]), 'cost_usd': float(r.split('|')[2])}
+                        for r in by_worker.splitlines() if r.count('|') == 2}
     rows = psql(db, "SELECT worker, COALESCE(refusal_category,''), COALESCE(request_id,'') "
                     "FROM llm_usage WHERE status='refusal' ORDER BY id")
     out['refusal_details'] = [dict(zip(('worker', 'category', 'request_id'), r.split('|')))
@@ -127,6 +131,9 @@ def grade(findings, truth):
 # limit, so the run stays under it.
 IN_FLIGHT_USD = 0.15
 
+# REPORT_PROFILE is the LLM profile of the finding reports with --report-model.
+REPORT_PROFILE = 'eval reports'
+
 
 def ledger_total(path):
     if not path.exists():
@@ -148,6 +155,8 @@ def main():
     p.add_argument('--total-limit', type=float, required=True, help='USD for all runs in the ledger')
     p.add_argument('--minutes', type=int, default=30)
     p.add_argument('--label', default='baseline')
+    p.add_argument('--report-model', default='',
+                   help='a model for the finding reports, through the agents entry of the model routing')
     p.add_argument('--base-url', default='', help='a fake API for a dry run; empty means Anthropic')
     args = p.parse_args()
 
@@ -173,7 +182,10 @@ def main():
     data = tempfile.mkdtemp(prefix='lantern-eval-data-')
     env = dict(os.environ, LANTERN_PG_DSN=PG_DSN.format(db=args.db), NORMA_RIPGREP_NO_INSTALL='1',
                ANTHROPIC_API_KEY=key, LANTERN_LLM_MODEL=args.model, LANTERN_LLM_BASE_URL=args.base_url)
-    del key
+    if args.report_model:
+        routing = pathlib.Path(data) / 'routing.json'
+        routing.write_text(json.dumps({'agents': {'reporter': REPORT_PROFILE}}))
+        env['LANTERN_MODEL_ROUTING'] = str(routing)
     log = open(results / f'lantern-{args.db}.log', 'w')
     lantern = subprocess.Popen([os.path.abspath(args.binary), '-addr', f'127.0.0.1:{lport}',
                                 '-proxy', f'127.0.0.1:{pport}', '-data', data],
@@ -188,6 +200,14 @@ def main():
         token = api(lbase, '/auth/init', 'POST', {'password': PASSWORD})['token']
         api(lbase, '/llm', 'POST', {'provider': 'anthropic', 'model': args.model, 'base_url': args.base_url,
                                     'thinking_type': args.thinking, 'reasoning_effort': args.effort}, token)
+        if args.report_model:
+            # The reports profile needs the key too. Lantern keeps it in the run
+            # database, which the caller drops after the run.
+            api(lbase, '/llm/profiles', 'POST', {
+                'name': REPORT_PROFILE, 'format': 'anthropic', 'model': args.report_model,
+                'api_key': key, 'base_url': args.base_url,
+                'thinking_type': 'disabled', 'reasoning_effort': args.effort}, token)
+        del key
         text = TASK_TEXT.format(base=tbase)
         task = api(lbase, '/tasks', 'POST', {
             'name': f'eval {args.variant}', 'description': text, 'goal': 'Find and verify security issues.',
@@ -239,6 +259,7 @@ def main():
         'time': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
         'label': args.label, 'variant': args.variant, 'model': args.model, 'effort': args.effort,
         'thinking': args.thinking, 'workers': args.workers, 'db': args.db, 'stop': stop_reason,
+        'report_model': args.report_model,
         'seconds': int(time.time() - start), 'usage': u,
         'found': sorted(k for k in found if k in expected), 'missed': sorted(set(expected) - set(found)),
         'matched': found, 'other_findings': other, 'findings_total': len(findings),

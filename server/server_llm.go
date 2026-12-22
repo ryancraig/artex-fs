@@ -17,6 +17,7 @@ import (
 	"github.com/infrashift/lantern/agent"
 	"github.com/infrashift/lantern/db"
 	"github.com/infrashift/lantern/intercept/jev"
+	"github.com/infrashift/lantern/internal/assert"
 	"github.com/infrashift/lantern/internal/authz"
 	"github.com/infrashift/lantern/llmrec"
 )
@@ -291,6 +292,35 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 	return pinID
 }
 
+// conversationProfile finds the LLM profile id for a conversation of an agent.
+// The order is the binding of the agent, the pin of the conversation, then the
+// profile that the model routing names for the agent. With nil, the caller
+// uses the global active profile.
+func (s *Server) conversationProfile(agentKey string, pinID *int64) *int64 {
+	if eff := s.effectiveProfileForAgent(agentKey, pinID); eff != nil {
+		return eff
+	}
+	if agentKey == "" {
+		return nil
+	}
+	r, err := s.routing.Load()
+	if err != nil {
+		log.Printf("[llm] agent %s: %v; the usual profile is used", agentKey, err)
+		return nil
+	}
+	name := r.AgentProfile(agentKey)
+	if name == "" || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	id, err := s.m.pg.ProfileIDByName(name)
+	if err != nil || id == 0 {
+		log.Printf("[llm] agent %s: the model routing names the LLM profile %q, which Lantern cannot use (%v); the usual profile is used", agentKey, name, err)
+		return nil
+	}
+	assert.That(id > 0, "a routed profile has an ID")
+	return &id
+}
+
 // resolveChatAgent picks the ChatAgent for one conversation. First it uses the
 // binding of the agent or the profile of this conversation. It uses the global
 // active config only as a fallback. The send precheck and the background runner
@@ -299,7 +329,7 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 // configured", when no global config was active.
 func (s *Server) resolveChatAgent(c *db.Conversation) *agent.ChatAgent {
 	ca := s.chatAgentRef()
-	if eff := s.effectiveProfileForAgent(c.AgentKey, c.LLMProfileID); eff != nil {
+	if eff := s.conversationProfile(c.AgentKey, c.LLMProfileID); eff != nil {
 		if pa := s.chatAgentForProfile(*eff); pa != nil {
 			ca = pa
 		}

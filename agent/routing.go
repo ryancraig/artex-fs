@@ -23,6 +23,9 @@ type ModelRouting struct {
 	} `json:"tiers"`
 	Compaction string `json:"compaction"`
 	Titles     string `json:"titles"`
+	// Agents maps the key of an agent, such as reporter, to the profile of its
+	// conversations.
+	Agents map[string]string `json:"agents"`
 }
 
 // ParseModelRouting checks raw JSON against CUE #ModelRouting. No content gives no routing.
@@ -40,6 +43,15 @@ func ParseModelRouting(raw []byte) (ModelRouting, error) {
 	}
 	assert.That(len(raw) > 0, "the routing has content")
 	return r, nil
+}
+
+// AgentProfile returns the profile name for the conversations of the agent
+// with key, or "".
+func (r ModelRouting) AgentProfile(key string) string {
+	if key == "" {
+		return ""
+	}
+	return r.Agents[key]
 }
 
 // TierProfile returns the profile name for an intent tier, or "".

@@ -22,7 +22,13 @@ func TestModelRoutingFile(t *testing.T) {
 	if r.TierProfile("recon") != "low cost" || r.TierProfile("exploit") != "" || r.TierProfile("other") != "" || r.Compaction != "low cost" || r.Titles != "" {
 		t.Errorf("routing: %+v", r)
 	}
-	for _, bad := range []string{`{"tiers":{"scan":"x"}}`, `{"titles":""}`, `{"titles":1}`, `{"other":"x"}`} {
+	agents, err := ParseModelRouting([]byte(`{"agents":{"reporter":"low cost","asset_mapper":"other"}}`))
+	if err != nil || agents.AgentProfile("reporter") != "low cost" || agents.AgentProfile("asset_mapper") != "other" ||
+		agents.AgentProfile("planner") != "" || agents.AgentProfile("") != "" {
+		t.Errorf("agent routes: %+v %v", agents, err)
+	}
+	for _, bad := range []string{`{"tiers":{"scan":"x"}}`, `{"titles":""}`, `{"titles":1}`, `{"other":"x"}`,
+		`{"agents":{"bad key":"x"}}`, `{"agents":{"reporter":""}}`, `{"agents":["reporter"]}`} {
 		if _, parseErr := ParseModelRouting([]byte(bad)); parseErr == nil {
 			t.Errorf("ParseModelRouting accepted %s", bad)
 		}
