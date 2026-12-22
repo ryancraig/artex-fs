@@ -29,3 +29,4 @@ This register tracks bugs and regressions found during Lantern hardening and tes
 | BUG-008 | `server` tests | The test package did not compile, so its tests did not run. | Closed |
 | BUG-009 | `agent/worker_overview.go` | `pruneWorkerOverview` removed keys that do not exist and tested for the wrong list type. It now keeps the intent chain and its assets. It stays off by default until the evaluation set measures it. | Fixed |
 | BUG-010 | `server/engine.go` | A planner round that added no intent, with an open goal and no intent to run, left the task idle until the 10-minute heartbeat. The engine now plans again at once, and a second such round wraps up the task. | Fixed |
+| BUG-011 | `schema/report.cue` | `max_turns_per_intent` had the default 30. So a budget file that set only other limits also limited each worker to 30 turns, and a worker with no budget file had no limit. The default is now 0, which keeps the limit of the worker agent. | Fixed |

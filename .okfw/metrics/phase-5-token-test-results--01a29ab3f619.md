@@ -122,7 +122,7 @@ The "other" finding is the login form with no lockout, as in the earlier runs.
 
 In each run, the planner gave a `tier` to each intent with no change of its prompt: one `recon` intent and the others `exploit`.
 
-Two baselines on the same configuration differ by about 5% (0.80 and 0.84 USD, 0.50 and 0.56 USD). One run of each setting shows only large differences. The scoped overview and the lower tool output limit kept the issues found and the false positives the same. ADR-0014 requires this for a change of the default. Their savings are near the noise.
+Two baselines on the same configuration differ by about 5% (0.80 and 0.84 USD, 0.50 and 0.56 USD). Later baselines show more spread: refer to the section "The scoped overview and the tool output limit together". One run of each setting shows only large differences. The scoped overview and the lower tool output limit kept the issues found and the false positives the same. ADR-0014 requires this for a change of the default. Their savings are near the noise.
 
 ## Routing again, after the fix of stalled planner rounds
 
@@ -165,3 +165,23 @@ In each group of reports for the same issue, a Haiku report never had the highes
 The most serious error is in a Haiku report on the SQL injection. It says that the attacker can read only the data of the products query. But a UNION query can read each table, also the `secrets` table. Other Haiku reports claim that other routes have the same defect, and that the app lets users register. They also contradict themselves about the session cookie. One Sonnet report and two Haiku reports on the path traversal invent a filter that the app does not have.
 
 So Haiku 5.5 cuts the cost of the reports by more than 90%, but its reports have more errors. A report that understates the impact can make the owner of a system delay a fix.
+
+## The scoped overview and the tool output limit together
+
+On 2026-12-22, two runs on `claude-sonnet-5-5` used the scoped overview and a tool output limit of 10000 characters together. The budget file of these runs set `max_turns_per_intent` to 200, as in the runs of each setting alone. The script waited for the reports, as in the runs of the report check.
+
+| Run | App | Stop | Seconds | Planted issues found | Other findings | Cache-read share | Worker cost (USD) | Report cost (USD) | Cost (USD) |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| Both settings | issues | task done | 76 | 4 of 4 | none | 79% | 0.251 | 0.279 | 0.684 |
+| Both settings | fixed | task done | 131 | none (no false positive) | 1, real | 90% | 0.313 | 0.077 | 0.563 |
+
+Three runs on the app with issues use the usual settings with reports on Sonnet. They are the baseline and the two Sonnet runs of the report check.
+
+| Measure | Usual settings, 3 runs | Both settings, 1 run |
+| --- | --- | ---: |
+| Cost (USD) | 0.676, 0.844 and 0.958 | 0.684 |
+| Worker cost (USD) | 0.207, 0.300 and 0.368 | 0.251 |
+
+The three runs with the usual settings differ by up to 42% in cost and 78% in worker cost. The baseline did not wait for its reports, so its cost is a little low. On the fixed app, both settings cost 0.563 USD, and the baseline cost 0.559 USD.
+
+So the two settings did not decrease the issues found, and they did not increase the false positives. But the test set shows no decrease in cost that is larger than the difference between two runs with the usual settings. The test app is small. Few tool outputs are longer than 10000 characters, and the overview of a task with 4 to 6 intents is already short. A larger target is necessary to measure these settings.
