@@ -67,17 +67,18 @@ try:
         time.sleep(1)
     else:
         raise RuntimeError('Lantern did not become healthy')
-    expect(api('/'), 200)
+    expect(api('/'), 404)
     expect(api('/api/tasks'), 401)
     password = 'Lantern-smoke-fixture-2026!'
     token = expect(api('/api/auth/init', 'POST', {'password': password}), 200)['token']
-    expect(api('/api/auth/login', 'POST', {'username': 'LANTERN', 'password': 'wrong', 'captcha': 'smoke-canary'}), 401)
+    expect(api('/api/auth/login', 'POST', {'username': 'LANTERN', 'password': 'wrong'}), 401)
+    # The CUE contract of the login request is closed: an unknown field gets 400.
+    expect(api('/api/auth/login', 'POST', {'username': 'LANTERN', 'password': password, 'captcha': 'smoke-canary'}), 400)
     expect(api('/api/auth/login', 'POST', {'username': 'LANTERN', 'password': password}), 200)
     expect(api('/api/tasks', token=token), 200)
-    update = expect(api('/api/update/check?force=1', token=token), 200)
-    assert update['disabled'] is True and update['has_update'] is False
-    expect(api('/api/update/apply', 'POST', {}, token), 403)
-    expect(api('/api/update/rollback', 'POST', {}, token), 403)
+    # Lantern has no updater: its routes do not exist.
+    expect(api('/api/update/check?force=1', token=token), 404)
+    expect(api('/api/update/apply', 'POST', {}, token), 404)
     print(docker('exec', app, 'node', '/ci/api-recon-smoke.js').stdout.strip())
     print(docker('exec', app, 'node', '/ci/browser-mcp-smoke.cjs').stdout.strip())
     raw_scan = docker('exec', app, 'nmap', '-sS', '-p', '8787', '127.0.0.1').stdout
@@ -95,7 +96,7 @@ try:
     else:
         raise RuntimeError('Lantern did not become healthy after restart')
     expect(api('/api/tasks', token=token), 200)
-    print('Runtime smoke: embedded UI, PostgreSQL, auth, updater, browsers, raw scan, shutdown and persisted JWT passed')
+    print('Runtime smoke: no web console, PostgreSQL, auth, no updater, browsers, raw scan, shutdown and persisted JWT passed')
 except Exception:
     for container in (app, pg):
         print(docker('logs', '--tail', '80', container, check=False).stderr, file=sys.stderr)

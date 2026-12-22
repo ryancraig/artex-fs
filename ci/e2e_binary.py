@@ -1,14 +1,9 @@
 """End-to-end check of the headless API served by a real Lantern binary.
 
-Boots the binary against a throwaway data directory and the PostgreSQL database
-in LANTERN_PG_DSN, then exercises the paths that a remote operator actually hits:
-the static export, compression, ETag revalidation, authentication, task
-creation, and graceful shutdown.
-
-The compression/caching assertions are the regression guard for the direct
-:8787 deployment bug: an embed.FS served through http.ServeFileFS ships the
-multi-megabyte uncompressed bundle with no validator, so every navigation
-re-downloads it and the UI appears to time out on a slow link.
+Starts the binary with a temporary data folder and the PostgreSQL database in
+LANTERN_PG_DSN. Then it checks the paths that a remote operator uses: no web
+console at the root path, authentication, the scope check on task creation,
+task creation, no updater, and a clean shutdown.
 
 Usage: python3 ci/e2e_binary.py /path/to/lantern
 Requires: LANTERN_PG_DSN pointing at an empty database.
@@ -114,18 +109,26 @@ def main():
             token = api(base, '/auth/init', 'POST', {'password': 'LANTERN-e2e-fixture-2026!'})['token']
             login = api(base, '/auth/login', 'POST', {'username': 'LANTERN', 'password': 'LANTERN-e2e-fixture-2026!'})
             assert login.get('token'), 'login returned no token'
-            task = api(base, '/tasks', 'POST', {
+            fixture = {
                 'name': 'e2e task',
                 'description': 'local fixture',
                 'goal': 'verify the API',
+            }
+            # A task with no scope is refused (ADR-0011).
+            status, _, raw = request(base, '/api/tasks', 'POST', fixture, token)
+            assert status == 400 and b'no scope' in raw, f'task without scope: expected 400, got {status}: {raw[:200]!r}'
+            task = api(base, '/tasks', 'POST', {
+                **fixture,
+                'scope': {'allowed_cidrs': ['127.0.0.1/32']},
             }, token=token)
             listed = api(base, '/tasks', token=token)
             items = listed.get('tasks', listed) if isinstance(listed, dict) else listed
             assert any(str(item.get('id')) == str(task['id']) for item in items), 'created task not listed'
 
-            # The updater stays disabled regardless of version.
-            update = api(base, '/update/check?force=1', token=token)
-            assert update.get('disabled') is True and update.get('has_update') is False, update
+            # Lantern has no updater: its routes do not exist.
+            for path in ('/api/update/check?force=1', '/api/update/apply'):
+                status, _, _ = request(base, path, token=token)
+                assert status == 404, f'{path}: expected 404, got {status}'
 
             # Graceful shutdown: SIGTERM must end the process, not hang.
             process.send_signal(signal.SIGTERM)
