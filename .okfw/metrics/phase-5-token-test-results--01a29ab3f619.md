@@ -35,6 +35,8 @@ Each cost is the list price of the recorded tokens. Before commit `fix(llmrec)` 
 | 2026-12-22 | Fixed app | cache fix `3e47dd8` | task done | 97 | none (no false positive) | 1, real | 86% | 111,379 | 0.501 |
 | 2026-12-22 | App with issues, `claude-opus-5-5` | `42d50bc` | task done | 164 | 4 of 4 | 1, real | 85% | 273,257 | 2.729 |
 | 2026-12-22 | Fixed app, `claude-opus-5-5` | `42d50bc` | cost limit | 613 | none (no false positive) | 3, real | 89% | 267,777 | 2.892 |
+| 2026-12-22 | App with issues, `claude-opus-5-5`, reports on `claude-haiku-5-5` | `a1a4b0c` | task done | 184 | 4 of 4 | 3, real | 86% | 306,396 | 1.794 |
+| 2026-12-22 | Fixed app, `claude-opus-5-5`, reports on `claude-haiku-5-5` | `a1a4b0c` | task done | 389 | none (no false positive) | 3, real | 88% | 281,694 | 2.516 |
 
 All runs used effort `medium` and 2 workers. The model is `claude-sonnet-5-5` where the table names no model. Opus 5.5 thinks adaptively, because it cannot turn thinking off. The "other" finding of each Sonnet run is the login form with no lockout. The test app has this issue in both forms, so it is not a false positive. On the fixed app, Opus also found that the HTML responses have no security headers and that a session token never expires. Both are true of the test app.
 
@@ -67,4 +69,20 @@ After the fix, the task did more work, finished on its own and cost 31% less. Ca
 | Fixed app | done after 97 s, 0.50 USD | stopped at the 3 USD limit after 613 s |
 
 Both models found all planted issues. Opus cost 3.4 times as much on the app with issues, and it did not stop on the fixed app. It found more low-severity issues there. The finding reports took 43% of the Opus cost on the app with issues.
+
+## Reports on a lower-cost model and the stop with no new findings
+
+Commit `a1a4b0c` added the `agents` entry of the model routing and `stop_after_idle_intents` (default 10).
+
+| Measure | Opus 5.5 before | Opus 5.5, reports on Haiku 5.5 |
+| --- | ---: | ---: |
+| Planted issues found (of 4) | 4 | 4 |
+| False positives on the fixed app | 0 | 0 |
+| Cost of the reports (USD), app with issues | 1.170 | 0.036 |
+| Cost (USD), app with issues | 2.729 | 1.794 |
+| Fixed app | stopped at the 3 USD limit after 613 s | done after 389 s, 2.52 USD |
+
+Haiku 5.5 wrote each report with all the sections that the reporter prompt asks for. On the fixed app, it found a login CSRF. The app accepts a form login with no token and no origin check, so this finding is real.
+
+In both runs, the planner judged the goal met before 10 intents ended with no new finding. So no live run started the new stop. A run against the fake API, where no intent finds anything, started it after 12 intents. That task ended as `done` with the stop reason `no_new_findings`.
 
