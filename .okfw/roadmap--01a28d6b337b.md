@@ -23,7 +23,7 @@ This roadmap tracks the seven phases that harden Lantern into a headless securit
 - [x] Phase 4: Add openssh-client and openssl to the runtime image, add typed credentials, and add the SSHadowForge posture skill and compose overlay.
 - [ ] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
 - [ ] Phase 6: Refactor legacy Go packages and documentation to pass semscope and lexiscope across the full repository.
-- [ ] Phase 7: Retest all open findings of a task in one call, put the verdicts in the reports, and accept `fixed` only with recorded traffic.
+- [x] Phase 7: Retest all open findings of a task in one call, put the verdicts in the reports, and accept `fixed` only with recorded traffic.
 
 ## Reopened work
 
@@ -44,6 +44,8 @@ These items are complete:
 - An intent can have a `tier`, and `LANTERN_MODEL_ROUTING` maps tiers, compaction and titles to LLM profiles. Refer to ADR-0014.
 - The scoped worker overview keeps the intent chain of the worker. Refer to ADR-0014.
 - Claude requests cache the conversation history, each call records its cost, and a refusal pauses the task. Refer to ADR-0014.
+- Each non-test Go file passes semscope and golangci-lint, and each path keeps its own assertion floor. Refer to ADR-0006. The test files of `server` are not in the gates yet.
+- One call retests the open findings of a task, and a `fixed` verdict needs traffic that the retest recorded. Refer to ADR-0015.
 
 ## Links
 

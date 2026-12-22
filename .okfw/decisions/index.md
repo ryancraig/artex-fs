@@ -18,4 +18,5 @@
 * [ADR-0012: Lantern identity in outbound requests](adr-0012-lantern-identity-in-outbound-requests--01a29a14b82a.md) - Requests identify Lantern by default, and a pool of browser values is an option.
 * [ADR-0013: ACP on the MCP endpoint only](adr-0013-acp-on-the-mcp-endpoint-only--01a29a5e7ea1.md) - ACP protects /mcp only: Lantern checks the Oathkeeper JWT and asks keto-cue for each tool.
 * [ADR-0014: Token use, budgets and model routing](adr-0014-token-use-budgets-and-model-routing--01a29ab34d4d.md) - Lantern caches Claude history, records cost, applies run budgets and routes tiers to LLM profiles.
+* [ADR-0015: Batch retest and proof of repair](adr-0015-batch-retest-and-proof-of-repair--01a29ccf0f8b.md) - One call retests the open findings of a task, and a fixed verdict needs traffic that the retest recorded.
 

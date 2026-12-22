@@ -109,6 +109,20 @@ bin/lantern-gate -input findings.sarif.json -policy policy.json -suppressions su
 
 The exit code is `0` when the policy passes and `2` when a finding fails it.
 
+## Retest after a fix
+
+When a team fixes the findings of a task, one call retests the open findings:
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"tested_version":"v2.4.1"}' \
+  http://127.0.0.1:8787/api/tasks/42/retests
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/api/tasks/42/retests
+```
+
+The MCP tools `retest_task_findings` and `list_task_retests` do the same. At most 2 retests run at the same time, and the run budget of the task covers them. Each retest first sends the original request again through the recording proxy. A `fixed` verdict needs the IDs of traffic that the retest recorded.
+
+Reports show the last retest of each finding. With `"require_verified_fix": true` in the policy, `lantern-gate` blocks a finding with the status `fixed` or `resolved` unless a retest proved the fix with traffic. [ADR-0015](.okfw/decisions/adr-0015-batch-retest-and-proof-of-repair--01a29ccf0f8b.md) gives the rules.
+
 ## Build and test
 
 ```bash
