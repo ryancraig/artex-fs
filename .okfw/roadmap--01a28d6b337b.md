@@ -22,7 +22,7 @@ This roadmap tracks the seven phases that harden Lantern into a headless securit
 - [x] Phase 3: Build OASIS SARIF 2.1.0 output, versioned PentestReport envelopes, CUE policy gates, suppressions, and the lantern-gate CLI.
 - [x] Phase 4: Add openssh-client and openssl to the runtime image, add typed credentials, and add the SSHadowForge posture skill and compose overlay.
 - [x] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
-- [ ] Phase 6: Refactor legacy Go packages and documentation to pass semscope and lexiscope across the full repository.
+- [x] Phase 6: Refactor legacy Go packages and documentation to pass semscope and lexiscope across the full repository.
 - [x] Phase 7: Retest all open findings of a task in one call, put the verdicts in the reports, and accept `fixed` only with recorded traffic.
 
 ## Reopened work
@@ -45,6 +45,7 @@ A review on 2026-12-21 found that phases 2 and 5 were not complete. No item is o
 - One call retests the open findings of a task, and a `fixed` verdict needs traffic that the retest recorded. Refer to ADR-0015.
 - The token test set measured the scoped worker overview, a tool output limit of 10000 characters and the model routing. The finding reports stay on the main model, and the other settings stay off. Refer to ADR-0014 and the note "Phase 5 token test results".
 - A planner round that stalls the task starts the next round at once (BUG-010). A budget file that sets no turn limit keeps the turn limit of the worker (BUG-011). Refer to ADR-0014.
+- Each folder with Go files passes semscope, lexiscope and golangci-lint, and the gate fails for a Go folder that is not in `.lint-clean`. The full scans cover all Go code and the active documentation. Refer to ADR-0006.
 
 ## Links
 

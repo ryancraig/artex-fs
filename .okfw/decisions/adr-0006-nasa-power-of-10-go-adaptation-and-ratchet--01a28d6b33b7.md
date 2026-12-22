@@ -41,6 +41,13 @@ A review removed 51 of these. The real average of the clean paths then was 1.87.
 - When a path joins `.lint-clean`, `scripts/assert-floors.sh add` writes its floor: its average at that time, cut to two decimals. A path that joins does not change the floor of another path.
 - A commit can raise a floor when it adds real assertions. No commit lowers a floor.
 
+### Phase 6 (2026-12-22)
+
+- Each folder with Go files is in `.lint-clean`. The last one, `internal/refusal`, joined with a floor of 1.00.
+- `scripts/lint-semscope.sh` fails when a folder with Go files is not in `.lint-clean`. So a new package cannot skip the gates.
+- With `SEMSCOPE_ALL=1`, semscope scans each folder with Go files, with the rule 5 minimum of 1 and the floors. The rules of this ADR are for Go, so the full scan does not include the Python scripts of `skills`, `eval` and `ci`.
+- With `DOC_LINT_ALL=1`, lexiscope scans the active documentation and each Go folder. Records stay out: the changelog, the audit reports, the record of the upstream imports and the code of conduct.
+
 ## Consequences
 
 - New code never adds Power of 10 debt, and cleaned packages never regress.
