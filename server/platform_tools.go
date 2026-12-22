@@ -32,12 +32,14 @@ func (s *Server) platformTools() []actool.CoreTool {
 	}
 }
 
-// platformToolKeys are the tool keys the Auto agent gets bound by default.
-var platformToolKeys = []string{
-	"create_skill", "update_skill_file",
-	"create_custom_tool", "update_custom_tool",
-	"create_mcp", "update_mcp",
-	"delete_assets_by_host",
+// platformToolKeys gives the tool keys the Auto agent gets bound by default.
+func platformToolKeys() []string {
+	return []string{
+		"create_skill", "update_skill_file",
+		"create_custom_tool", "update_custom_tool",
+		"create_mcp", "update_mcp",
+		"delete_assets_by_host",
+	}
 }
 
 // ---- assets ----

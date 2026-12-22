@@ -280,7 +280,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 	return func(yield func(llm.StreamEvent, error) bool) { // semscope: allow(NASA-P10-09) iter.Seq2 yield required by llm.Provider
 		for event, err := range inner {
 			if err != nil {
-				r.noteRefusal(err)
+				r.noteRefusal(ctx, err)
 			}
 			if !yield(event, err) {
 				return
@@ -298,7 +298,7 @@ func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
 	msg, stop, usage, err := completeTaskLLM(ctx, r.taskID, req, r)
 	if err != nil {
-		r.noteRefusal(err)
+		r.noteRefusal(ctx, err)
 	}
 	return msg, stop, usage, err
 }

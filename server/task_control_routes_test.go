@@ -16,7 +16,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 	defer m.Close()
 
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := New(context.Background(), m, td, td, td, BuildInfo{})
 	h := s.Handler()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {

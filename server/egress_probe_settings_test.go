@@ -36,7 +36,7 @@ func TestEgressProbeSettingsPersistence(t *testing.T) {
 	}
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := New(ctx, m, dir, dir, dir)
+	s := New(ctx, m, dir, dir, dir, BuildInfo{})
 	defer func() {
 		cancel()
 		s.Close()

@@ -26,7 +26,7 @@ func canonicalTaskID(raw string) (string, bool) {
 // and the FIFO repair. Each lifecycle path checks the delete flag again after
 // it gets concMu. So, after this returns, no path can commit a state that
 // contradicts the delete.
-func (s *Server) beginTaskDelete(taskID string) bool {
+func (s *Server) beginTaskDelete(ctx context.Context, taskID string) bool {
 	assert.That(s != nil && s.engine != nil, "server and engine must not be nil")
 	assert.That(taskID != "", "task id must not be empty")
 	s.concMu.Lock()
@@ -38,7 +38,7 @@ func (s *Server) beginTaskDelete(taskID string) bool {
 	if ok {
 		// A user delete/archive action is an explicit override of proxy recovery.
 		if s.m != nil && s.m.pg != nil {
-			if err := s.m.ClearPauseReason(taskID); err != nil {
+			if err := s.m.ClearPauseReason(ctx, taskID); err != nil {
 				log.Printf("[task-delete] task %s: clear pause reason: %v", taskID, err)
 			}
 		}
@@ -96,7 +96,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, bodyErrorStatus(err), "invalid JSON: "+err.Error())
 		return
 	}
-	if !s.beginTaskDelete(id) {
+	if !s.beginTaskDelete(context.WithoutCancel(r.Context()), id) {
 		writeErr(w, http.StatusConflict, "task is being deleted")
 		return
 	}

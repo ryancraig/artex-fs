@@ -158,17 +158,17 @@ func (s *Server) handleProxyFailure(taskID string, cause error) {
 	if probe := s.runProxyProbe(s.ctx, s.m.GlobalProxy(), "", s.m.egressProbes(), 10*time.Second); probe.OK {
 		return
 	}
-	s.pauseProxyTask(taskID, cause)
+	s.pauseProxyTask(serverContext(s), taskID, cause)
 }
 
-func (s *Server) pauseProxyTask(taskID string, cause error) {
+func (s *Server) pauseProxyTask(ctx context.Context, taskID string, cause error) {
 	if strings.TrimSpace(s.m.GlobalProxy()) == "" {
 		return
 	}
 	maxAttempts, interval := s.proxyReconnectConfig()
 	now := time.Now().Add(interval).Unix()
 	lastError := truncateProxyError(cause)
-	transitioned, err := s.m.ApplyProxyPauseWithCallback(taskID, func() {
+	transitioned, err := s.m.ApplyProxyPauseWithCallback(ctx, taskID, func() {
 		if s.engine != nil {
 			s.engine.Pause(taskID, agent.AbortPausedByProxy)
 		}
@@ -220,7 +220,7 @@ func (s *Server) handleProxyTrafficFailure(cause error) {
 		if isTerminalStatus(st.Status) || st.Paused || s.engine.IsDeleting(t.ID) {
 			continue
 		}
-		s.pauseProxyTask(t.ID, cause)
+		s.pauseProxyTask(serverContext(s), t.ID, cause)
 	}
 }
 
@@ -237,7 +237,7 @@ func (s *Server) handleProxyToolFailure(ctx context.Context, cause error) {
 		return
 	}
 	if info := agent.RunInfoFrom(ctx); info.TaskID > 0 {
-		s.pauseProxyTask(fmt.Sprint(info.TaskID), cause)
+		s.pauseProxyTask(ctx, fmt.Sprint(info.TaskID), cause)
 	}
 }
 
@@ -404,7 +404,7 @@ func (s *Server) proxyResumeAllowedBySchedule(ctx context.Context, t *Task) bool
 		return false
 	}
 	if !inside {
-		if err := s.m.ConvertProxyPauseToSchedule(t.ID); err != nil {
+		if err := s.m.ConvertProxyPauseToSchedule(ctx, t.ID); err != nil {
 			log.Printf("[proxy] schedule pause task %s: %v", t.ID, err)
 		}
 		return false
@@ -422,7 +422,7 @@ func (s *Server) resumeProxyTask(ctx context.Context, t *Task, guard proxyReconn
 			afterAdmission()
 		}
 	} else {
-		err = s.m.ClearPauseReason(t.ID)
+		err = s.m.ClearPauseReason(ctx, t.ID)
 	}
 	if err != nil {
 		// The admit step checks the saved reason again under concMu. So a

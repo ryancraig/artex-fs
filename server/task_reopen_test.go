@@ -339,7 +339,7 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	td := t.TempDir()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td, td, td, BuildInfo{})
 	planner, worker := new(agent.Planner), new(agent.Worker)
 	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
 		return planner, worker
@@ -424,7 +424,7 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	td := t.TempDir()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td, td, td, BuildInfo{})
 
 	// Verify auto gets resume_task, set_task_goals, add_task_intent via ResolveTools.
 	hostTools, _ := s.hostTools()

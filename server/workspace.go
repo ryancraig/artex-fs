@@ -398,19 +398,7 @@ func (s *Server) findSessionPreview(rawPath string) (string, bool) {
 	if len(matches) == 0 {
 		return "", false
 	}
-	var newest string
-	var newestTime int64
-	for _, candidate := range matches {
-		info, statErr := os.Stat(filepath.Clean(candidate))
-		if statErr != nil || info.IsDir() {
-			continue
-		}
-		mtime := info.ModTime().UnixNano()
-		if newest == "" || mtime > newestTime {
-			newest, newestTime = candidate, mtime
-		}
-	}
-	return newest, newest != ""
+	return newestFileIn(root, matches)
 }
 
 // archiveFindingScreenshots copies the screenshots that a report names into
@@ -472,6 +460,34 @@ func copyWorkspaceFile(source, target string) (err error) {
 	return err
 }
 
+// newestFileIn gives the newest regular file of matches, which are paths in
+// root. It reads through os.Root, so a match can never point out of root.
+func newestFileIn(root string, matches []string) (string, bool) {
+	assert.That(root != "", "root must not be empty")
+	dataRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return "", false
+	}
+	defer closeTaskRoot(dataRoot)
+	var newest string
+	var newestTime int64
+	for _, candidate := range matches {
+		inside, relErr := filepath.Rel(root, candidate)
+		if relErr != nil {
+			continue
+		}
+		info, statErr := dataRoot.Stat(inside)
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+		mtime := info.ModTime().UnixNano()
+		if newest == "" || mtime > newestTime {
+			newest, newestTime = candidate, mtime
+		}
+	}
+	return newest, newest != ""
+}
+
 // resolveSessionScreenshot finds the newest session file at the relative path rel.
 func (s *Server) resolveSessionScreenshot(rel string) (string, bool) {
 	assert.That(s != nil && s.m != nil && rel != "", "server manager and path must be set")
@@ -479,18 +495,7 @@ func (s *Server) resolveSessionScreenshot(rel string) (string, bool) {
 	if err != nil || len(matches) == 0 {
 		return "", false
 	}
-	var newest string
-	var newestTime int64
-	for _, candidate := range matches {
-		info, statErr := os.Stat(filepath.Clean(candidate))
-		if statErr != nil || info.IsDir() {
-			continue
-		}
-		if newest == "" || info.ModTime().UnixNano() > newestTime {
-			newest, newestTime = candidate, info.ModTime().UnixNano()
-		}
-	}
-	return newest, newest != ""
+	return newestFileIn(filepath.Clean(s.m.dir), matches)
 }
 
 // POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).

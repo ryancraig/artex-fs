@@ -214,7 +214,7 @@ func (s *Server) pauseActiveTask(ctx context.Context, t *Task, lifecycle taskLif
 	assert.That(pauseCause != nil, "pause cause must be set")
 	s.engine.Pause(t.ID, pauseCause)
 	reason := pauseReasonFor(pauseCause)
-	if err := s.m.ApplyTaskPauseOriginReason(t.ID, reason, errors.Is(pauseCause, agent.AbortPausedBySchedule)); err != nil {
+	if err := s.m.ApplyTaskPauseOriginReason(ctx, t.ID, reason, errors.Is(pauseCause, agent.AbortPausedBySchedule)); err != nil {
 		// A proxy pause can commit while this control request fails. Do not undo
 		// it. The saved reason tells which Engine barrier must stay.
 		stillProxyPaused := t.lifecycleSnapshot().PauseReason == "paused_by_proxy"

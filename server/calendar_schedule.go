@@ -382,7 +382,7 @@ func (sc *Scheduler) controlScheduledTask(ctx context.Context, item *db.TaskSche
 	// during reconnect. Convert it to a schedule pause so a later probe
 	// cannot resume work outside the configured window.
 	if !open && state.Paused && state.PauseReason == "paused_by_proxy" {
-		if err := sc.s.m.ConvertProxyPauseToSchedule(strconv.FormatInt(id, 10)); err != nil {
+		if err := sc.s.m.ConvertProxyPauseToSchedule(ctx, strconv.FormatInt(id, 10)); err != nil {
 			return fmt.Sprintf("Task #%d: %s", id, err)
 		}
 		return ""

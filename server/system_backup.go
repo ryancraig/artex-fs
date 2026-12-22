@@ -15,8 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -58,7 +56,7 @@ const (
 // backupCopyChunkBytes is the maximum size of each DB COPY tar entry in the
 // stream. So large tables send compressed bytes to the client at regular
 // intervals, with no temporary disk files and no proxy timeouts.
-var backupCopyChunkBytes = 8 << 20
+const defaultBackupCopyChunkBytes = 8 << 20
 
 // backupSkippedPath tells if the data-dir path (slash form, relative) holds
 // temporary staging state and not data. The walk also skips top-level dot entries.
@@ -86,11 +84,6 @@ type backupManifest struct {
 	Skills    []string           `json:"skills"`
 }
 
-// backupMu lets only one export or restore upload run at a time. Two restores
-// at the same time can corrupt the pending directory. An operator never wants
-// an export at the same time as a restore upload.
-var backupMu sync.Mutex
-
 // BackupRestoreResult is the outcome of the boot-time restore, reported to the
 // UI after the restart that applied it.
 type BackupRestoreResult struct {
@@ -102,23 +95,10 @@ type BackupRestoreResult struct {
 	Created time.Time `json:"backup_created_at,omitempty"`
 }
 
-// bootRestore holds the result of the restore at boot, for the status endpoint.
-var bootRestore atomic.Pointer[BackupRestoreResult]
-
-// SetBootRestoreResult keeps the result of ApplyPendingRestore. Main calls it
-// one time.
-func SetBootRestoreResult(result *BackupRestoreResult) {
-	bootRestore.Store(result)
-}
-
-func bootRestoreResult() *BackupRestoreResult {
-	return bootRestore.Load()
-}
-
 // GET /api/system/backup/status
 func (s *Server) backupStatus(w http.ResponseWriter, _ *http.Request) {
 	_, err := os.Stat(filepath.Join(s.m.dir, backupPendingDir))
-	writeJSON(w, 200, map[string]any{"pending": err == nil, "last_restore": bootRestoreResult()})
+	writeJSON(w, 200, map[string]any{"pending": err == nil, "last_restore": s.build.BootRestore})
 }
 
 // GET|HEAD /api/system/backup/export streams the backup package. Errors after
@@ -127,12 +107,12 @@ func (s *Server) backupExport(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
-	if !backupMu.TryLock() {
+	if !s.backupMu.TryLock() {
 		w.Header().Set("X-Lantern-Error-Code", "backup_busy")
 		writeProductError(w, 409, "backup_busy", "a backup or restore is already in progress", nil)
 		return
 	}
-	defer backupMu.Unlock()
+	defer s.backupMu.Unlock()
 	active, err := s.m.pg.CountActiveTasks(r.Context())
 	if err != nil {
 		log.Printf("[backup] failed to check for running tasks: %v", err)
@@ -171,10 +151,13 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 	}
 	tw := tar.NewWriter(encoder)
 	manifest := backupManifest{
-		Format: backupFormat, Version: BuildVersion, CreatedAt: time.Now().UTC(),
+		Format: backupFormat, Version: s.buildVersion(), CreatedAt: time.Now().UTC(),
 		DataDir: s.m.dir, Separator: string(filepath.Separator), Entries: []string{}, Skills: []string{},
 	}
-	chunkMax := backupCopyChunkBytes
+	chunkMax := s.backupChunkBytes
+	if chunkMax <= 0 {
+		chunkMax = defaultBackupCopyChunkBytes
+	}
 	if chunkMax <= 0 {
 		chunkMax = 8 << 20
 	}
@@ -558,11 +541,11 @@ func (s *Server) backupRestore(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
-	if !backupMu.TryLock() {
+	if !s.backupMu.TryLock() {
 		writeProductError(w, 409, "backup_busy", "a backup or restore is already in progress", nil)
 		return
 	}
-	defer backupMu.Unlock()
+	defer s.backupMu.Unlock()
 	manifest, restoreID, err := s.stageBackupUpload(r.Context(), r.Body)
 	if err != nil {
 		log.Printf("[backup] restore package validation failed: %v", err)

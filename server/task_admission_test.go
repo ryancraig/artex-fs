@@ -149,7 +149,7 @@ func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 		_, _ = m.DeleteTask(context.Background(), holder.ID, DeleteTaskOptions{})
 		_, _ = m.DeleteTask(context.Background(), queuedTask.ID, DeleteTaskOptions{})
 	}()
-	if err := m.EnqueueTask(queuedTask.ID, "bootstrap"); err != nil {
+	if err := m.EnqueueTask(context.Background(), queuedTask.ID, "bootstrap"); err != nil {
 		t.Fatal(err)
 	}
 	firstQueuedAt := queuedTask.QueuedAt
@@ -377,7 +377,7 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 		_, _ = m.DeleteTask(context.Background(), incoming.ID, DeleteTaskOptions{})
 	}()
 	s := newAdmissionTestServer(m, nil)
-	if err := m.EnqueueTask(older.ID, "resume"); err != nil {
+	if err := m.EnqueueTask(context.Background(), older.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
 	s.engine.Pause(older.ID, agent.AbortPausedByOrchestrator)
@@ -420,7 +420,7 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 	}()
 	s := newAdmissionTestServer(m, func(task *Task) bool { return task.ID != unavailable.ID })
 	s.engine.started.Store(unavailable.ID, true)
-	if err := m.EnqueueTask(ready.ID, "resume"); err != nil {
+	if err := m.EnqueueTask(context.Background(), ready.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
 	s.engine.Pause(ready.ID, agent.AbortPausedByOrchestrator)
@@ -461,7 +461,7 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 	available := map[string]bool{active.ID: true, waiting.ID: true}
 	s := newAdmissionTestServer(m, func(task *Task) bool { return available[task.ID] })
 	s.engine.started.Store(active.ID, true)
-	if err := m.EnqueueTask(waiting.ID, "resume"); err != nil {
+	if err := m.EnqueueTask(context.Background(), waiting.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
 	s.engine.Pause(waiting.ID, agent.AbortPausedByOrchestrator)
@@ -770,7 +770,7 @@ func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
-	if err := m.EnqueueTask(task.ID, "bootstrap"); err != nil {
+	if err := m.EnqueueTask(context.Background(), task.ID, "bootstrap"); err != nil {
 		t.Fatal(err)
 	}
 

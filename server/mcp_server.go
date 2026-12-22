@@ -183,7 +183,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Method {
 	case "initialize":
-		writeMCPInitialize(w, req)
+		writeMCPInitialize(w, req, s.buildVersion())
 	case "ping":
 		writeMCPResult(w, req.ID, map[string]any{})
 	case "tools/list":
@@ -261,7 +261,7 @@ func readMCPRequest(w http.ResponseWriter, r *http.Request) (req mcpRPCRequest, 
 
 // writeMCPInitialize answers initialize. It agrees to the protocol version of the
 // client when the server can speak it, else it offers the newest version.
-func writeMCPInitialize(w http.ResponseWriter, req mcpRPCRequest) {
+func writeMCPInitialize(w http.ResponseWriter, req mcpRPCRequest, buildVersion string) {
 	assert.That(w != nil, "writer must not be nil")
 	var p struct {
 		ProtocolVersion string `json:"protocolVersion"`
@@ -279,7 +279,7 @@ func writeMCPInitialize(w http.ResponseWriter, req mcpRPCRequest) {
 	writeMCPResult(w, req.ID, map[string]any{
 		"protocolVersion": version,
 		"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-		"serverInfo":      map[string]any{"name": "lantern", "title": "Lantern", "version": BuildVersion},
+		"serverInfo":      map[string]any{"name": "lantern", "title": "Lantern", "version": buildVersion},
 		"instructions":    mcpInstructions,
 	})
 }

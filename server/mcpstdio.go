@@ -120,7 +120,8 @@ type stdioMCPClient struct {
 // MCP handshake with it.
 func newStdioMCPClient(ctx context.Context, server, workDir, command string, env map[string]string, args ...string) (*stdioMCPClient, error) {
 	assert.That(ctx != nil && command != "", "context and command must be set")
-	cmd := exec.Command(command, args...)
+	// The child outlives the handshake context, so its end does not kill it.
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), command, args...)
 	if strings.TrimSpace(workDir) != "" {
 		cmd.Dir = workDir
 	}

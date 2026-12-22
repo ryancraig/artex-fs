@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -25,17 +26,17 @@ type refusalAudit struct {
 // noteRefusal pauses the task when err holds a refusal. Lantern does not send a
 // declined request again: the same conversation gets the same answer, and each
 // try costs money.
-func (r *taskLLMRuntime) noteRefusal(err error) {
+func (r *taskLLMRuntime) noteRefusal(ctx context.Context, err error) {
 	assert.That(r != nil, "the runtime must not be nil")
 	ref := refusal.From(err)
 	if ref == nil || r.s == nil {
 		return
 	}
-	r.s.pauseTaskForRefusal(r.taskID, r.agentKey, ref)
+	r.s.pauseTaskForRefusal(ctx, r.taskID, r.agentKey, ref)
 }
 
 // pauseTaskForRefusal pauses a running task and records the refusal in its activity.
-func (s *Server) pauseTaskForRefusal(taskID, role string, ref *refusal.Error) {
+func (s *Server) pauseTaskForRefusal(ctx context.Context, taskID, role string, ref *refusal.Error) {
 	assert.That(s != nil && ref != nil, "server and refusal must not be nil")
 	assert.That(taskID != "" && role != "", "a refusal pause has a task and a role")
 	metadata, err := json.Marshal(refusalAudit{Role: role, Model: ref.Model, Category: ref.Category,
@@ -43,7 +44,7 @@ func (s *Server) pauseTaskForRefusal(taskID, role string, ref *refusal.Error) {
 	if err != nil {
 		log.Printf("[llm] encode the refusal of task %s: %v", taskID, err)
 	}
-	s.pauseTaskFor(taskID, taskAutoPause{
+	s.pauseTaskFor(ctx, taskID, taskAutoPause{
 		cause:    agent.AbortPausedByRefusal,
 		reason:   pauseReasonRefusal,
 		kind:     "llm_refusal",

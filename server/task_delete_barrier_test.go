@@ -68,7 +68,7 @@ func TestBeginTaskDeleteSerializesWithLifecycleLock(t *testing.T) {
 	s := &Server{engine: NewEngine(nil)}
 	s.concMu.Lock()
 	done := make(chan bool, 1)
-	go func() { done <- s.beginTaskDelete("42") }()
+	go func() { done <- s.beginTaskDelete(context.Background(), "42") }()
 
 	select {
 	case <-done:
@@ -160,7 +160,7 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 	// An engine-only pause is not authoritative. The committed task is running,
 	// so aborting deletion must clear this stale in-memory barrier.
 	s.engine.Pause(task.ID, agent.AbortPausedByUser)
-	if !s.beginTaskDelete(task.ID) {
+	if !s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("install first delete barrier")
 	}
 	s.abortTaskDelete(task.ID)
@@ -170,10 +170,10 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 
 	// A queued row must retain its execution barrier even when BeginDelete saw the
 	// engine as running. This specifically guards against restoring a stale snapshot.
-	if err := m.EnqueueTask(task.ID, "resume"); err != nil {
+	if err := m.EnqueueTask(context.Background(), task.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	if !s.beginTaskDelete(task.ID) {
+	if !s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("install second delete barrier")
 	}
 	s.abortTaskDelete(task.ID)

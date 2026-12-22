@@ -418,7 +418,7 @@ func (s *Server) writeFindingsJSONExport(w http.ResponseWriter, fs []*db.Finding
 func (s *Server) writeFindingsSARIFExport(w http.ResponseWriter, fs []*db.Finding, taskID string, now time.Time) {
 	opts := report.SARIFOptions{
 		HTTPIdentity: report.CurrentHTTPIdentity(),
-		ToolVersion:  BuildVersion,
+		ToolVersion:  s.buildVersion(),
 		TaskID:       taskID,
 		GeneratedAt:  now,
 	}

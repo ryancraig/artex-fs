@@ -708,7 +708,7 @@ func (s *Server) mcpExportTaskSARIF(_ context.Context, token *db.APIToken, in js
 	}
 	opts := report.SARIFOptions{
 		HTTPIdentity: report.CurrentHTTPIdentity(),
-		ToolVersion:  BuildVersion,
+		ToolVersion:  s.buildVersion(),
 		TaskID:       t.ID,
 		GeneratedAt:  time.Now().UTC(),
 	}

@@ -43,20 +43,20 @@ func TestARefusalPausesTheTask(t *testing.T) {
 	m.SetTaskControlMutex(&s.concMu)
 
 	// An error that is not a refusal does not pause the task.
-	(&taskLLMRuntime{s: s, taskID: other.ID, agentKey: "worker"}).noteRefusal(errors.New("status 500"))
+	(&taskLLMRuntime{s: s, taskID: other.ID, agentKey: "worker"}).noteRefusal(context.Background(), errors.New("status 500"))
 	if other.lifecycleSnapshot().Paused || s.engine.IsPaused(other.ID) {
 		t.Fatal("a fault that is not a refusal paused the task")
 	}
 
 	ref := &refusal.Error{Model: "claude-sonnet-5-5", Category: "cyber", RequestID: "req_1"}
 	runtime := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "planner"}
-	runtime.noteRefusal(fmt.Errorf("stream: %w", ref))
+	runtime.noteRefusal(context.Background(), fmt.Errorf("stream: %w", ref))
 	got := task.lifecycleSnapshot()
 	if !got.Paused || got.PauseReason != pauseReasonRefusal || !s.engine.IsPaused(task.ID) {
 		t.Fatalf("the task was not paused for the refusal: %+v", got)
 	}
 	// A second refusal of the paused task changes nothing.
-	runtime.noteRefusal(ref)
+	runtime.noteRefusal(context.Background(), ref)
 	if again := task.lifecycleSnapshot(); again.PauseReason != pauseReasonRefusal {
 		t.Fatalf("the pause reason changed: %+v", again)
 	}

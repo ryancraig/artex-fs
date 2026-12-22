@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"log"
 
 	"github.com/infrashift/lantern/agent"
@@ -24,7 +25,7 @@ type taskAutoPause struct {
 
 // pauseTaskFor pauses a running task, stores the pause reason and records the
 // pause in the task activity. It does nothing for a task that has a pause or an end.
-func (s *Server) pauseTaskFor(taskID string, p taskAutoPause) {
+func (s *Server) pauseTaskFor(ctx context.Context, taskID string, p taskAutoPause) {
 	assert.That(s != nil, "server must not be nil")
 	assert.That(p.reason != "" && p.kind != "", "an automatic pause has a reason and a kind")
 	if s.m == nil || s.engine == nil {
@@ -40,7 +41,7 @@ func (s *Server) pauseTaskFor(taskID string, p taskAutoPause) {
 	}
 	log.Printf("[pause] task %s: %s", taskID, p.summary)
 	s.engine.Pause(taskID, p.cause)
-	if err := s.m.ApplyTaskPauseOriginReason(taskID, p.reason, false); err != nil {
+	if err := s.m.ApplyTaskPauseOriginReason(ctx, taskID, p.reason, false); err != nil {
 		log.Printf("[pause] store the pause of task %s: %v", taskID, err)
 	}
 	s.cancelTaskChat(taskID, agent.AbortChatPausedWithTask)
@@ -51,7 +52,7 @@ func (s *Server) pauseTaskFor(taskID string, p taskAutoPause) {
 // pauseTaskForBudget pauses a task that reached a limit of its run budget.
 func (s *Server) pauseTaskForBudget(taskID, reason string) {
 	assert.That(taskID != "" && reason != "", "a budget pause has a task and a reason")
-	s.pauseTaskFor(taskID, taskAutoPause{
+	s.pauseTaskFor(serverContext(s), taskID, taskAutoPause{
 		cause:   agent.AbortPausedByBudget,
 		reason:  pauseReasonBudget,
 		kind:    "budget",

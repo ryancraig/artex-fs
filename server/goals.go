@@ -208,7 +208,7 @@ func (s *Server) admitLockedTask(ctx context.Context, t *Task, req admissionRequ
 	// Still compare and commit the stored status: a terminal change at the same time must win.
 	// It must not show as a successful follow-up admit.
 	if !st.wasTerminal && !st.wasPaused && !st.wasQueued && s.engine.Started(t.ID) && (!st.enabled || st.ready) {
-		if applyErr := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); applyErr != nil {
+		if applyErr := s.m.ApplyTaskAdmission(ctx, t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); applyErr != nil {
 			return false, applyErr
 		}
 		s.startAdmittedTask(ctx, t, "resume")
@@ -279,7 +279,7 @@ func (s *Server) commitAdmission(ctx context.Context, t *Task, mode string, st a
 	if st.wasTerminal {
 		status = "running"
 	}
-	if err := s.m.applyTaskAdmissionWithSchedule(t.ID, st.lifecycle.Status, status, shouldQueue, mode, st.wasQueued, manualUntil, preserveSchedule); err != nil {
+	if err := s.m.applyTaskAdmissionWithSchedule(ctx, t.ID, st.lifecycle.Status, status, shouldQueue, mode, st.wasQueued, manualUntil, preserveSchedule); err != nil {
 		if !st.engineWasPaused && !st.wasPaused && !st.wasQueued {
 			s.engine.Resume(t)
 		}
@@ -369,7 +369,7 @@ func (s *Server) reconcileConcurrency(ctx context.Context) {
 	defer s.concMu.Unlock()
 	enabled, limit := s.m.ConcurrencyLimit()
 	if enabled {
-		s.queueUnavailableTasks()
+		s.queueUnavailableTasks(ctx)
 	}
 	queued := s.queuedTasksInOrder()
 	slots := len(queued)
@@ -382,7 +382,7 @@ func (s *Server) reconcileConcurrency(ctx context.Context) {
 // queueUnavailableTasks puts the running tasks that have no available provider chain into the queue.
 // Such a task cannot do useful work, and it must not keep a limited running slot for all time.
 // So keep it in the queue. A later profile edit or recovery can then admit it through the same FIFO path.
-func (s *Server) queueUnavailableTasks() {
+func (s *Server) queueUnavailableTasks(ctx context.Context) {
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
 		if lifecycle.Queued || lifecycle.Paused || s.engine.IsPaused(task.ID) || s.engine.IsDeleting(task.ID) ||
@@ -392,7 +392,7 @@ func (s *Server) queueUnavailableTasks() {
 		mode := s.resumeAdmissionMode(task)
 		s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
 			"The task currently cannot resolve a runnable Planner/Worker LLM, so its concurrency slot was released; it will continue in queue order once a profile is available again"))
-		if err := s.m.EnqueueTask(task.ID, mode); err != nil {
+		if err := s.m.EnqueueTask(ctx, task.ID, mode); err != nil {
 			s.engine.Resume(task)
 			log.Printf("[concurrency] task %s failed to enqueue after LLM became unavailable: %v", task.ID, err)
 			continue
@@ -463,7 +463,7 @@ func (s *Server) startQueuedTasks(ctx context.Context, queued []queuedTask, enab
 		if !s.engine.beginTaskOperation(task.ID) {
 			continue
 		}
-		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false); err != nil {
+		if err := s.m.ApplyTaskAdmission(ctx, task.ID, lifecycle.Status, lifecycle.Status, false, mode, false); err != nil {
 			s.engine.decInflight(task.ID)
 			continue
 		}

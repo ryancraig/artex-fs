@@ -204,7 +204,7 @@ func TestProxyReconnectSuccessKeepsCompetingUserPauseBarrier(t *testing.T) {
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
-	if _, err := m.ApplyProxyPauseWithCallback(task.ID, func() { s.engine.Pause(task.ID, agent.AbortPausedByProxy) }); err != nil {
+	if _, err := m.ApplyProxyPauseWithCallback(context.Background(), task.ID, func() { s.engine.Pause(task.ID, agent.AbortPausedByProxy) }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -236,7 +236,7 @@ func TestProxyPauseBarrierInstalledBeforeControlUnlock(t *testing.T) {
 	m.globalProxy = "http://proxy.invalid"
 
 	userDone := make(chan error, 1)
-	transitioned, err := m.ApplyProxyPauseWithCallback(task.ID, func() {
+	transitioned, err := m.ApplyProxyPauseWithCallback(context.Background(), task.ID, func() {
 		s.engine.Pause(task.ID, agent.AbortPausedByProxy)
 		if !s.engine.IsPaused(task.ID) {
 			t.Fatal("proxy barrier was not installed in the locked callback")
@@ -290,7 +290,7 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 	if err := m.ApplyProxyPause(exhausted.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ApplyTaskPauseOriginReason(userPaused.ID, "paused_by_user", false); err != nil {
+	if err := m.ApplyTaskPauseOriginReason(context.Background(), userPaused.ID, "paused_by_user", false); err != nil {
 		t.Fatal(err)
 	}
 	exhausted.updateLifecycle(func(v *taskLifecycleState) {
@@ -305,8 +305,8 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 	userBefore := userPaused.lifecycleSnapshot()
 
 	// A no-op proxy pause on an already paused task must not reset either state.
-	s.pauseProxyTask(exhausted.ID, errors.New("another proxy failure"))
-	s.pauseProxyTask(userPaused.ID, errors.New("proxy failure while user paused"))
+	s.pauseProxyTask(context.Background(), exhausted.ID, errors.New("another proxy failure"))
+	s.pauseProxyTask(context.Background(), userPaused.ID, errors.New("proxy failure while user paused"))
 	if got := exhausted.lifecycleSnapshot(); got.ReconnectNextAt != exhaustedBefore.ReconnectNextAt || !got.ReconnectExhausted || got.ReconnectLastError != exhaustedBefore.ReconnectLastError {
 		t.Fatalf("exhausted task was revived: before=%+v after=%+v", exhaustedBefore, got)
 	}
@@ -316,7 +316,7 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 
 	// A genuinely new proxy pause of another running task initializes only that
 	// task's reconnect round.
-	s.pauseProxyTask(other.ID, errors.New("new proxy failure"))
+	s.pauseProxyTask(context.Background(), other.ID, errors.New("new proxy failure"))
 	if got := exhausted.lifecycleSnapshot(); got.ReconnectNextAt != exhaustedBefore.ReconnectNextAt || !got.ReconnectExhausted {
 		t.Fatalf("subsequent proxy pause revived exhausted task: %+v", got)
 	}
@@ -350,7 +350,7 @@ func TestProxyReconnectRoundResetsAfterManualResume(t *testing.T) {
 	if resumed.PauseReason != "" || resumed.ReconnectAttempt != 0 || resumed.ReconnectMax != 0 || resumed.ReconnectNextAt != 0 || resumed.ReconnectExhausted || resumed.ReconnectLastError != "" {
 		t.Fatalf("manual resume retained reconnect state: %+v", resumed)
 	}
-	s.pauseProxyTask(task.ID, errors.New("proxy failed again"))
+	s.pauseProxyTask(context.Background(), task.ID, errors.New("proxy failed again"))
 	paused := task.lifecycleSnapshot()
 	if paused.PauseReason != "paused_by_proxy" || paused.ReconnectAttempt != 0 || paused.ReconnectExhausted {
 		t.Fatalf("new proxy round was not reset: %+v", paused)
@@ -392,7 +392,7 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
 		return egressProbeResult{Error: "initial probe failure"}
 	}
-	s.pauseProxyTask(task.ID, errors.New("initial proxy failure"))
+	s.pauseProxyTask(context.Background(), task.ID, errors.New("initial proxy failure"))
 	task.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectNextAt = 0 })
 	oldRound := task.lifecycleSnapshot().ReconnectGeneration
 	probeStarted := make(chan struct{})
@@ -416,7 +416,7 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	if _, err := s.applyTaskControl(context.Background(), task, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	s.pauseProxyTask(task.ID, errors.New("new proxy failure"))
+	s.pauseProxyTask(context.Background(), task.ID, errors.New("new proxy failure"))
 	newRound := task.lifecycleSnapshot()
 	if newRound.ReconnectGeneration == oldRound || newRound.ReconnectAttempt != 0 || newRound.ReconnectExhausted {
 		t.Fatalf("new proxy round was not established: old=%d new=%+v", oldRound, newRound)

@@ -732,7 +732,7 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 		t.Fatal("side never started")
 	}
 	// The real archive entry point closes this same admission barrier first.
-	if !f.s.beginTaskDelete(task.ID) {
+	if !f.s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("cannot close task admission")
 	}
 	defer f.s.abortTaskDelete(task.ID)
@@ -776,7 +776,7 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	}
 	// Exercise the production startup path, including the deadline coordinator
 	// which registers the shared runtime before the worker loops.
-	f.s.restoreTaskRuntimes()
+	f.s.restoreTaskRuntimes(context.Background())
 	t.Cleanup(func() {
 		for _, task := range f.m.List() {
 			f.s.engine.StopTask(task.ID)

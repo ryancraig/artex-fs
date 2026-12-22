@@ -224,7 +224,7 @@ func (s *Server) requireTaskScope(scope *taskScope) error {
 
 // pauseTaskWithoutScope pauses a restored task that has no allowed target. The
 // operator can set a scope and then resume the task.
-func (s *Server) pauseTaskWithoutScope(t *Task) {
+func (s *Server) pauseTaskWithoutScope(ctx context.Context, t *Task) {
 	assert.That(s != nil && t != nil, "server and task must not be nil")
 	lifecycle := t.lifecycleSnapshot()
 	if lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
@@ -236,7 +236,7 @@ func (s *Server) pauseTaskWithoutScope(t *Task) {
 	}
 	log.Printf("[scope] task %s is paused: %v", t.ID, reason)
 	s.engine.Pause(t.ID, agent.AbortPausedOnReload)
-	if err := s.m.ApplyTaskPauseOriginReason(t.ID, "paused_by_scope", false); err != nil {
+	if err := s.m.ApplyTaskPauseOriginReason(ctx, t.ID, "paused_by_scope", false); err != nil {
 		log.Printf("[scope] store the pause of task %s: %v", t.ID, err)
 	}
 }

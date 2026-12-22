@@ -33,7 +33,7 @@ func newScopeFixture(t *testing.T, dir string) *scopeFixture {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); m.Close() })
-	s := New(ctx, m, dir, dir, dir)
+	s := New(ctx, m, dir, dir, dir, BuildInfo{})
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)

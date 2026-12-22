@@ -1243,11 +1243,12 @@ func (s *Server) seedAutoDefaultBindings() {
 	if s.settingFlagSet(flag) {
 		return
 	}
-	keys := make([]string, 0, len(platformToolKeys)+12)
+	platform := platformToolKeys()
+	keys := make([]string, 0, len(platform)+12)
 	for _, t := range s.orchestrationTools() {
 		keys = append(keys, t.Name())
 	}
-	keys = append(keys, platformToolKeys...)
+	keys = append(keys, platform...)
 	// Asset tools: when Auto operates the platform, it often must see or record
 	// assets and manage the company scope.
 	keys = append(keys, "insert_assets", "add_company_scope", "list_assets")

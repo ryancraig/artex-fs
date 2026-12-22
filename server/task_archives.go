@@ -145,7 +145,7 @@ func (s *Server) runOneTaskArchiveJob(ctx context.Context) error {
 // package file, the staged files, and the delete barrier, in that order.
 func (s *Server) archiveTask(ctx context.Context, job *pgdb.TaskArchive) (runErr error) {
 	taskID := strconv.FormatInt(job.TaskID, 10)
-	if !s.beginTaskDelete(taskID) {
+	if !s.beginTaskDelete(ctx, taskID) {
 		return errors.New("task has another archive or delete operation in progress")
 	}
 	committed := false

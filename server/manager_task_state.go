@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -44,9 +45,9 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 // preservePosition applies only when the row is already queued. A repeated
 // admit keeps its FIFO timestamp. A task that a user paused and that goes back
 // into the queue gets a new tail position.
-func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
+func (m *Manager) ApplyTaskAdmission(ctx context.Context, id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
 	assert.That(m != nil, "manager must not be nil")
-	return m.applyTaskAdmissionWithSchedule(id, expectedStatus, status, queued, mode, preservePosition, nil, false)
+	return m.applyTaskAdmissionWithSchedule(ctx, id, expectedStatus, status, queued, mode, preservePosition, nil, false)
 }
 
 // applyTaskAdmission records the schedule override of a manual task control in
@@ -54,7 +55,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 // the FIFO keeps the override.
 func (m *Manager) applyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool, manualUntil *time.Time) error {
 	assert.That(m != nil, "manager must not be nil")
-	return m.applyTaskAdmissionWithSchedule(id, expectedStatus, status, queued, mode, preservePosition, manualUntil, false)
+	return m.applyTaskAdmissionWithSchedule(context.Background(), id, expectedStatus, status, queued, mode, preservePosition, manualUntil, false)
 }
 
 // taskAdmissionRow holds the columns that the admit UPDATE returns.
@@ -102,7 +103,7 @@ func clearReconnectState(state *taskLifecycleState) {
 	state.ReconnectExhausted, state.ReconnectLastError = false, ""
 }
 
-func (m *Manager) applyTaskAdmissionWithSchedule(id, expectedStatus, status string, queued bool, mode string, preservePosition bool, manualUntil *time.Time, preserveSchedule bool) error {
+func (m *Manager) applyTaskAdmissionWithSchedule(ctx context.Context, id, expectedStatus, status string, queued bool, mode string, preservePosition bool, manualUntil *time.Time, preserveSchedule bool) error {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -117,7 +118,7 @@ func (m *Manager) applyTaskAdmissionWithSchedule(id, expectedStatus, status stri
 	} else {
 		mode = ""
 	}
-	row, err := m.commitTaskAdmission(n, status, queued, mode, preservePosition, expectedStatus, manualUntil, preserveSchedule)
+	row, err := m.commitTaskAdmission(ctx, n, status, queued, mode, preservePosition, expectedStatus, manualUntil, preserveSchedule)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 	}
@@ -133,11 +134,11 @@ func (m *Manager) applyTaskAdmissionWithSchedule(id, expectedStatus, status stri
 }
 
 // commitTaskAdmission runs the admit UPDATE of task n and returns its row.
-func (m *Manager) commitTaskAdmission(n int64, status string, queued bool, mode string, preservePosition bool, expectedStatus string, manualUntil *time.Time, preserveSchedule bool) (taskAdmissionRow, error) {
+func (m *Manager) commitTaskAdmission(ctx context.Context, n int64, status string, queued bool, mode string, preservePosition bool, expectedStatus string, manualUntil *time.Time, preserveSchedule bool) (taskAdmissionRow, error) {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	assert.That(n > 0, "task id must be positive")
 	var row taskAdmissionRow
-	err := m.pg.QueryRow(`UPDATE tasks
+	err := m.pg.QueryRowContext(context.WithoutCancel(ctx), `UPDATE tasks
 	SET status=$2,
 	    completed_at=CASE
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
@@ -192,12 +193,12 @@ func (m *Manager) ApplyTaskPause(id string) error { return m.ApplyTaskPauseOrigi
 // or else as the user.
 func (m *Manager) ApplyTaskPauseOrigin(id string, scheduled bool) error {
 	assert.That(m != nil, "manager must not be nil")
-	return m.ApplyTaskPauseOriginReason(id, map[bool]string{true: "paused_by_schedule", false: "paused_by_user"}[scheduled], scheduled)
+	return m.ApplyTaskPauseOriginReason(context.Background(), id, map[bool]string{true: "paused_by_schedule", false: "paused_by_user"}[scheduled], scheduled)
 }
 
 // ApplyTaskPauseOriginReason persists a pause cause and keeps it on the live handle.
 // reason is a stable API value such as user, schedule, orchestrator, or proxy.
-func (m *Manager) ApplyTaskPauseOriginReason(id, reason string, scheduled bool) error {
+func (m *Manager) ApplyTaskPauseOriginReason(ctx context.Context, id, reason string, scheduled bool) error {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	assert.That(reason != "", "pause reason must not be empty")
 	m.taskStateMu.Lock()
@@ -209,7 +210,7 @@ func (m *Manager) ApplyTaskPauseOriginReason(id, reason string, scheduled bool) 
 	var mode string
 	var activeRunSeconds int64
 	var segmentStartedAt sql.NullTime
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(context.WithoutCancel(ctx), `UPDATE tasks
 		SET paused=true, pause_reason=$3, queued=false, queued_at=NULL, schedule_paused=$2, schedule_manual_until=NULL,
 		    active_run_seconds=active_run_seconds + CASE WHEN run_segment_started_at IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - run_segment_started_at)))::bigint) ELSE 0 END,
 		    run_segment_started_at=NULL
@@ -243,7 +244,7 @@ func (m *Manager) ApplyTaskPauseOriginReason(id, reason string, scheduled bool) 
 // reconnect auto-resume. Already-paused tasks keep their original reason.
 func (m *Manager) ApplyProxyPause(id string) error {
 	assert.That(m != nil, "manager must not be nil")
-	_, err := m.ApplyProxyPauseWithCallback(id, nil)
+	_, err := m.ApplyProxyPauseWithCallback(context.Background(), id, nil)
 	return err
 }
 
@@ -252,7 +253,7 @@ func (m *Manager) ApplyProxyPause(id string) error {
 // holds the task-control mutex of the Server. The callback runs after the DB
 // and the live lifecycle state commit. So callers can install the Engine
 // barrier before a concurrent user or orchestrator pause sees the new state.
-func (m *Manager) ApplyProxyPauseWithCallback(id string, callback func()) (transitioned bool, err error) { // semscope: allow(NASA-P10-09) the callback must run while this function holds the task-control mutex
+func (m *Manager) ApplyProxyPauseWithCallback(ctx context.Context, id string, callback func()) (transitioned bool, err error) { // semscope: allow(NASA-P10-09) the callback must run while this function holds the task-control mutex
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	if m.controlMu != nil {
 		m.controlMu.Lock()
@@ -267,7 +268,7 @@ func (m *Manager) ApplyProxyPauseWithCallback(id string, callback func()) (trans
 	var mode string
 	var active int64
 	var started sql.NullTime
-	err = m.pg.QueryRow(`UPDATE tasks SET paused=true, pause_reason='paused_by_proxy', queued=false, queued_at=NULL,
+	err = m.pg.QueryRowContext(context.WithoutCancel(ctx), `UPDATE tasks SET paused=true, pause_reason='paused_by_proxy', queued=false, queued_at=NULL,
  active_run_seconds=active_run_seconds + CASE WHEN run_segment_started_at IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - run_segment_started_at)))::bigint) ELSE 0 END,
  run_segment_started_at=NULL WHERE id=$1 AND deleted_at IS NULL AND paused=false AND status NOT IN ('done','failed','timeout')
  RETURNING COALESCE(queue_mode,''), active_run_seconds, run_segment_started_at`, n).Scan(&mode, &active, &started)
@@ -299,9 +300,9 @@ func (m *Manager) ApplyProxyPauseWithCallback(id string, callback func()) (trans
 
 // ClearPauseReason removes auto-resume eligibility, and does not change the
 // lifecycle.
-func (m *Manager) ClearPauseReason(id string) error {
+func (m *Manager) ClearPauseReason(ctx context.Context, id string) error {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
-	if _, err := m.pg.Exec(`UPDATE tasks SET pause_reason='' WHERE id=$1 AND pause_reason='paused_by_proxy'`, id); err != nil {
+	if _, err := m.pg.ExecContext(context.WithoutCancel(ctx), `UPDATE tasks SET pause_reason='' WHERE id=$1 AND pause_reason='paused_by_proxy'`, id); err != nil {
 		return err
 	}
 	m.mu.RLock()
@@ -319,7 +320,7 @@ func (m *Manager) ClearPauseReason(id string) error {
 // ConvertProxyPauseToSchedule records that a calendar window ended while a
 // task waited for proxy recovery. It keeps the Engine pause barrier and removes
 // proxy auto-resume eligibility until the next window.
-func (m *Manager) ConvertProxyPauseToSchedule(id string) error {
+func (m *Manager) ConvertProxyPauseToSchedule(ctx context.Context, id string) error {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -327,7 +328,7 @@ func (m *Manager) ConvertProxyPauseToSchedule(id string) error {
 	if err != nil {
 		return err
 	}
-	res, err := m.pg.Exec(`UPDATE tasks SET pause_reason='paused_by_schedule', schedule_paused=true WHERE id=$1 AND paused=true AND pause_reason='paused_by_proxy' AND status NOT IN ('done','failed','timeout')`, n)
+	res, err := m.pg.ExecContext(context.WithoutCancel(ctx), `UPDATE tasks SET pause_reason='paused_by_schedule', schedule_paused=true WHERE id=$1 AND paused=true AND pause_reason='paused_by_proxy' AND status NOT IN ('done','failed','timeout')`, n)
 	if err != nil {
 		return err
 	}
@@ -351,7 +352,7 @@ func (m *Manager) ConvertProxyPauseToSchedule(id string) error {
 }
 
 // EnqueueTask persists the concurrency hold and syncs the in-memory handle.
-func (m *Manager) EnqueueTask(id, mode string) error {
+func (m *Manager) EnqueueTask(ctx context.Context, id, mode string) error {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -366,7 +367,7 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 	var activeRunSeconds int64
 	var segmentStartedAt sql.NullTime
 	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(context.WithoutCancel(ctx), `UPDATE tasks
 		SET queued=true,
 		    queued_at=CASE WHEN queued THEN COALESCE(queued_at, now()) ELSE now() END,
 		    active_run_seconds=active_run_seconds + CASE WHEN run_segment_started_at IS NOT NULL THEN GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - run_segment_started_at)))::bigint) ELSE 0 END,

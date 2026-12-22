@@ -98,11 +98,10 @@ func main() {
 func run() int {
 	flags := parseCLIFlags()
 	assert.That(flags.addr != "", "flags.addr must be set")
-	server.BuildVersion = version
 	if err := os.Setenv(httpidentity.EnvVersion, version); err != nil {
 		log.Printf("set %s: %v", httpidentity.EnvVersion, err)
 	}
-	assert.That(server.BuildVersion != "", "BuildVersion must be set")
+	assert.That(version != "", "version must be set")
 	printBanner(flags.addr)
 	server.StartLogCapture()
 
@@ -116,9 +115,8 @@ func run() int {
 		log.Printf("[backup] restore did not complete: %v", err)
 		return 1
 	}
-	server.SetBootRestoreResult(restoreResult)
 	assert.That(flags.dataDir != "", "data directory must not be empty")
-	return serveRuntime(flags, skillDir)
+	return serveRuntime(flags, skillDir, server.BuildInfo{Version: version, BootRestore: restoreResult})
 }
 
 func verifyConfigFile() bool {
@@ -150,7 +148,7 @@ func resolveSkillDir() string {
 	return skillDir
 }
 
-func serveRuntime(flags cliFlags, skillDir string) int {
+func serveRuntime(flags cliFlags, skillDir string, build server.BuildInfo) int {
 	assert.That(flags.addr != "" && skillDir != "", "runtime flags and skillDir must be set")
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -166,7 +164,7 @@ func serveRuntime(flags cliFlags, skillDir string) int {
 
 	log.Printf("[config] skill directory: %s", skillDir)
 	log.Printf("[config] tool resource limits: %s", toolguard.FromEnv().Summary())
-	srv := server.New(ctx, mgr, skillDir, flags.dataDir, config.BaseDir())
+	srv := server.New(ctx, mgr, skillDir, flags.dataDir, config.BaseDir(), build)
 	defer srv.Close()
 	server.ScrubStartupSecrets()
 

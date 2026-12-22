@@ -20,22 +20,35 @@ import (
 	"github.com/infrashift/lantern/report"
 )
 
-// BuildVersion is the backend application version, injected from cmd/lantern at
-// startup (which in turn gets it from -ldflags "-X main.version=<tag>").
-// Defaults to "dev" for local builds. Exposed via the authenticated GET /api/version.
-var BuildVersion = "dev"
+// defaultBuildVersion is the version of a local build with no version tag.
+const defaultBuildVersion = "dev"
+
+// BuildInfo is what cmd/lantern knows at startup and gives to New.
+type BuildInfo struct {
+	// Version comes from -ldflags "-X main.version=<tag>". An empty value
+	// becomes "dev". GET /api/version, MCP and reports show it.
+	Version string
+	// BootRestore is the result of the backup restore at boot, or nil.
+	BootRestore *BackupRestoreResult
+}
 
 // Server exposes the Lantern backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	scheduleMu sync.Mutex
-	m          *Manager
-	engine     *Engine
-	ctx        context.Context
-	dataDir    string
-	metricsMu  sync.Mutex
-	lastCPUUse uint64
-	lastCPUAt  time.Time
+	build BuildInfo
+	// backupMu lets only one export or restore upload run at a time. Two
+	// restores at the same time can corrupt the pending directory.
+	backupMu sync.Mutex
+	// backupChunkBytes is the maximum size of each COPY tar entry of an export.
+	backupChunkBytes int
+	scheduleMu       sync.Mutex
+	m                *Manager
+	engine           *Engine
+	ctx              context.Context
+	dataDir          string
+	metricsMu        sync.Mutex
+	lastCPUUse       uint64
+	lastCPUAt        time.Time
 
 	skillDir  string // root directory for skill subdirectories
 	keyDir    string // directory with jwt.key and the restore HMAC, outside dataDir
@@ -173,16 +186,25 @@ type triggeredRun struct {
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
 }
 
+// buildVersion gives the version of the build, or "dev" when no one set it.
+func (s *Server) buildVersion() string {
+	assert.That(s != nil, "server must not be nil")
+	if s.build.Version == "" {
+		return defaultBuildVersion
+	}
+	return s.build.Version
+}
+
 // New makes the Server of m. It loads or makes the JWT key, and checks the CUE
 // contracts and the hardening settings. Then it connects the engine, seeds the
 // database defaults, and starts the background services under ctx.
-func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string) *Server {
+func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, build BuildInfo) *Server {
 	assert.That(ctx != nil && m != nil, "context and manager must not be nil")
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, keyDir: keyDir, jwtKey: key, chatBusy: map[string]bool{},
+	s := &Server{build: build, backupChunkBytes: defaultBackupCopyChunkBytes, m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, dataDir: dataDir, keyDir: keyDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
@@ -221,7 +243,7 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string) *Ser
 		s.startDatabaseServices(ctx, logCtx)
 	}
 	s.applyStartupLLM()
-	s.restoreTaskRuntimes()
+	s.restoreTaskRuntimes(ctx)
 	s.ensureProxySupervisor()
 	s.proxyPoolWG.Add(1)
 	go func() { defer s.proxyPoolWG.Done(); s.runProxyPoolSupervisor(ctx) }()
@@ -326,23 +348,23 @@ func (s *Server) Close() {
 // restoreTaskRuntimes starts the deadline and worker loops of the restored tasks.
 // They use the same context as new tasks, with the side-question checkpoint
 // publisher that startup added.
-func (s *Server) restoreTaskRuntimes() {
+func (s *Server) restoreTaskRuntimes(ctx context.Context) {
 	m := s.m
 	// Load the tasks on disk again, so the task list stays after a restart. Also
 	// restore the saved pause state: a task paused before the restart stays paused.
 	for _, t := range m.LoadExisting() {
 		s.restoreTaskState(t)
 	}
-	go newScheduler(s).Run(s.ctx)
+	go newScheduler(s).Run(ctx)
 	// Restore each task that the scheduler admitted before the shutdown. When only
 	// the active UI task started, the other tasks out of the queue used concurrency
 	// slots without live loops. That could block the saved FIFO forever. Paused
 	// loops stay idle; the scheduler admits queued tasks later, when slots are free.
 	for _, t := range m.List() {
-		s.pauseTaskWithoutScope(t)
+		s.pauseTaskWithoutScope(ctx, t)
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
-			s.engine.Run(s.ctx, t)
+			s.engine.Run(s.runParentContext(ctx), t)
 		}
 	}
 }
@@ -827,7 +849,7 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 // version is behind the normal JWT middleware and the optional Basic Auth gate.
 func (s *Server) version(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, map[string]any{"version": BuildVersion})
+	writeJSON(w, 200, map[string]any{"version": s.buildVersion()})
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {

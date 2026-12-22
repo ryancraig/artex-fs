@@ -97,9 +97,7 @@ func TestBackupExportRestoreRoundTrip(t *testing.T) {
 	}
 
 	// Force small chunk size so multi-part COPY streaming is exercised end-to-end.
-	prevChunk := backupCopyChunkBytes
-	backupCopyChunkBytes = 128
-	t.Cleanup(func() { backupCopyChunkBytes = prevChunk })
+	exporter.backupChunkBytes = 128
 
 	exported := httptest.NewRecorder()
 	exporter.backupExport(exported, httptest.NewRequest("GET", "/api/system/backup/export", nil))

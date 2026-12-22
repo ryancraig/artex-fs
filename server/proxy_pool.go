@@ -766,7 +766,7 @@ func (s *Server) reconcileProxyPoolAfterProbe(ctx context.Context, activeConfirm
 	}
 	enabled, allCooling := proxyCoolingState(entries)
 	if id == "" && enabled > 0 && allCooling && (activeID != "" || strings.TrimSpace(s.m.GlobalProxy()) != "") {
-		s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
+		s.pauseAllProxyTasks(ctx, errors.New("the proxy pool has no healthy members"))
 	}
 	return false
 }
@@ -857,13 +857,13 @@ func (s *Server) handleProxyPoolFailure(ctx context.Context, cause error) bool {
 	return false
 }
 
-func (s *Server) pauseAllProxyTasks(cause error) {
+func (s *Server) pauseAllProxyTasks(ctx context.Context, cause error) { // semscope: allow(NASA-P10-01) the cycle passes through "go s.runProxyReconnect" in ensureProxySupervisor, which starts at most once: no stack grows
 	for _, t := range s.m.List() {
 		st := t.lifecycleSnapshot()
 		if isTerminalStatus(st.Status) || st.Paused || (s.engine != nil && s.engine.IsDeleting(t.ID)) {
 			continue
 		}
-		s.pauseProxyTask(t.ID, cause)
+		s.pauseProxyTask(ctx, t.ID, cause)
 	}
 }
 
@@ -1049,7 +1049,7 @@ type proxyRouteChange struct {
 // route, as rc tells.
 func (s *Server) applyProxyRouteChange(ctx context.Context, rc proxyRouteChange, proxyGuards map[string]proxyReconnectGuard) {
 	if rc.needPause {
-		s.pauseAllProxyTasks(errors.New("the proxy pool has no healthy members"))
+		s.pauseAllProxyTasks(ctx, errors.New("the proxy pool has no healthy members"))
 	}
 	if rc.switched {
 		s.proxyReconnectSuccess(ctx)

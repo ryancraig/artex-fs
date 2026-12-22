@@ -62,6 +62,19 @@ linters:
       - path: server/(task_files|system_backup)\.go
         source: panic\(http\.ErrAbortHandler\)
         linters: [forbidigo]
+      # The login cookie drops Secure only for a request over plain HTTP with no
+      # X-Forwarded-Proto: https. Without that, login over plain HTTP fails. A
+      # client header can only make the cookie stricter.
+      - path: server/basic_auth\.go
+        source: cookie := &http\.Cookie\{
+        linters: [gosec]
+        text: G124
+      # An MCP server over stdio is a command that the operator configures. Running
+      # that command is the feature; the operator owns the trust decision.
+      - path: server/mcpstdio\.go
+        source: cmd := exec\.CommandContext\(context\.WithoutCancel\(ctx\), command, args\.\.\.\)
+        linters: [gosec]
+        text: G204
       - path: _test\.go
         linters: [forbidigo, gochecknoglobals, funlen]
 issues:
