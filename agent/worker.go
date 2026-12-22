@@ -331,6 +331,11 @@ func isWorkerScopedOverviewEnabled() bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
+// effectiveWorkerMaxTurns returns the turn limit of a worker. A limit that the
+// worker agent sets comes first. Else the max_turns_per_intent of
+// LANTERN_RUN_BUDGET applies when the file sets it. Its default 0 keeps the
+// configured value, so a budget file that sets only other limits does not
+// limit the turns of a worker.
 func effectiveWorkerMaxTurns(configured int) int {
 	if configured > 0 || strings.TrimSpace(os.Getenv(envRunBudgetPath)) == "" {
 		return configured

@@ -247,11 +247,10 @@ def main():
         env.pop('LANTERN_WORKER_SCOPED_OVERVIEW', None)
     if args.tool_output_chars:
         budget = pathlib.Path(data) / 'budget.json'
-        # A budget file also sets max_turns_per_intent, which is 30 by default, while a
-        # worker with no budget file has no turn limit. 200 is the schema maximum, so
-        # only the tool output limit changes.
-        budget.write_text(json.dumps({'tool_output_chars': args.tool_output_chars,
-                                      'max_turns_per_intent': 200}))
+        # Before the fix of BUG-011, a budget file also limited each worker to 30
+        # turns. The default of max_turns_per_intent is now 0, so this file changes
+        # only the tool output limit.
+        budget.write_text(json.dumps({'tool_output_chars': args.tool_output_chars}))
         env['LANTERN_RUN_BUDGET'] = str(budget)
     else:
         env.pop('LANTERN_RUN_BUDGET', None)

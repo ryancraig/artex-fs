@@ -161,7 +161,9 @@ import "strings"
 #ProfileName: string & =~"^[^\\x00-\\x1f]{1,200}$"
 
 #RunBudget: {
-	max_turns_per_intent:  int & >=1 & <=200 | *30
+	// The turn limit of a worker. 0 keeps the limit of the worker agent, which
+	// is no limit when the agent sets none.
+	max_turns_per_intent:  int & >=0 & <=200 | *0
 	max_tokens_per_intent: int & >=0 | *0
 	max_task_tokens:       int & >=0 | *0
 	max_cost_usd:          number & >=0 | *0

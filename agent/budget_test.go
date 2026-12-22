@@ -14,7 +14,7 @@ func TestParseRunBudgetDefaultsAndTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRunBudget defaults failed: %v", err)
 	}
-	if b.MaxTurnsPerIntent != 30 || b.ToolOutputChars != defaultToolOutChars || b.StopAfterIdleIntents != 10 {
+	if b.MaxTurnsPerIntent != 0 || b.ToolOutputChars != defaultToolOutChars || b.StopAfterIdleIntents != 10 {
 		t.Fatalf("unexpected defaults: %+v", b)
 	}
 	if off, offErr := ParseRunBudget([]byte(`{"stop_after_idle_intents":0}`)); offErr != nil || off.StopAfterIdleIntents != 0 {
@@ -64,6 +64,20 @@ func TestWorkerScopedOverviewAndBudgetTurns(t *testing.T) {
 	}
 	if got := effectiveWorkerMaxTurns(12); got != 12 {
 		t.Fatalf("expected explicit turns 12 preserved, got %d", got)
+	}
+	// A budget file that does not set max_turns_per_intent keeps the limit
+	// of the worker agent: no limit when the agent sets none.
+	if err := os.WriteFile(budgetPath, []byte(`{"tool_output_chars":10000}`), 0o600); err != nil {
+		t.Fatalf("write budget: %v", err)
+	}
+	if got := effectiveWorkerMaxTurns(0); got != 0 {
+		t.Fatalf("a budget file with no turn limit gave %d turns, want 0 (no limit)", got)
+	}
+	if got := workerToolOutputChars(); got != 10000 {
+		t.Fatalf("the tool output limit is %d, want 10000", got)
+	}
+	if err := os.WriteFile(budgetPath, []byte(`{"max_turns_per_intent":18}`), 0o600); err != nil {
+		t.Fatalf("write budget: %v", err)
 	}
 	if got := workerToolOutputChars(); got != defaultToolOutChars {
 		t.Fatalf("the tool output limit is %d, want the default %d", got, defaultToolOutChars)
