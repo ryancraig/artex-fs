@@ -120,6 +120,13 @@ def grade(findings, truth):
     return found, other
 
 
+# Calls that are open when the task pauses are still billed for their input.
+# With a planner and 2 workers, one such set of calls cost 0.15 USD on Sonnet 5.5
+# (2026-12-22). The script pauses this much before the run limit, so the run
+# stays under it.
+IN_FLIGHT_USD = 0.35
+
+
 def ledger_total(path):
     if not path.exists():
         return 0.0
@@ -188,16 +195,19 @@ def main():
         }, token)
         task_id = task['id']
         deadline = start + args.minutes * 60 + 120
+        polls = 0
         while True:
-            time.sleep(5)
+            time.sleep(1)
+            polls += 1
             u = usage(args.db)
             status = api(lbase, f'/tasks/{task_id}', token=token).get('status')
-            print(f'[eval] {int(time.time() - start)}s status={status} calls={u["calls"]} '
-                  f'cost={u["cost_usd"]:.3f} USD', flush=True)
+            if polls % 5 == 0:
+                print(f'[eval] {int(time.time() - start)}s status={status} calls={u["calls"]} '
+                      f'cost={u["cost_usd"]:.3f} USD', flush=True)
             if status in ('done', 'failed', 'timeout', 'stopped') or u['refusals'] > 0:
                 stop_reason = 'refusal' if u['refusals'] > 0 else status
                 break
-            if u['cost_usd'] >= args.run_limit:
+            if u['cost_usd'] + IN_FLIGHT_USD >= args.run_limit:
                 stop_reason = 'cost limit'
                 api(lbase, f'/tasks/{task_id}/control', 'POST', {'action': 'pause'}, token)
                 break
