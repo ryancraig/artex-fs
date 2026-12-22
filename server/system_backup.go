@@ -16,14 +16,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 
 	pgdb "github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// One-click backup / restore (data migration).
+// One-click backup and restore, to move the data to a new host.
 //
 // A backup package is a tar.zst with this layout:
 //
@@ -32,12 +34,13 @@ import (
 //	skills/<name>/…   skill directories
 //	manifest.json     written last: table structure, parts and row counts, source data directory, list of top-level entries
 //
-// Restore takes two steps: the upload is only unpacked into <data>/.restore-pending and checked
-// against the current schema, then a restart is requested. The actual replacement is done by
-// ApplyPendingRestore on the next start, before any component opens the data: at that point the
-// agents, the traffic proxy and the SQLite index have not touched the data directory yet, which
-// is what makes the swap safe. The database is replaced as a whole inside one transaction; on
-// failure the original data is left untouched.
+// A restore has two steps. First, the server unpacks the upload into
+// <data>/.restore-pending, checks it against the current schema and asks for a
+// restart. Then, on the next start, ApplyPendingRestore replaces the data before
+// a component opens it. At that time, the agents, the traffic proxy and the
+// SQLite index did not touch the data directory yet, so the swap is safe. One
+// transaction replaces the full database. If the restore fails, the original
+// data stays the same.
 
 const (
 	backupFormat        = 1
@@ -52,18 +55,19 @@ const (
 	backupTrafficIndex  = "traffic/_index" // live SQLite; exported via SnapshotIndex
 )
 
-// backupCopyChunkBytes bounds each streamed DB COPY tar entry so large tables
-// flush compressed bytes to the client without disk spooling or proxy timeouts.
+// backupCopyChunkBytes is the maximum size of each DB COPY tar entry in the
+// stream. So large tables send compressed bytes to the client at regular
+// intervals, with no temporary disk files and no proxy timeouts.
 var backupCopyChunkBytes = 8 << 20
 
-// backupSkipped lists data-dir paths (slash form, relative) that hold transient
-// staging state rather than data. Top-level dot entries are skipped as well.
-var backupSkipped = map[string]bool{
-	"traffic/_delete_staging":  true,
-	"archives/tasks/.staging":  true,
-	"archives/tasks/.restore":  true,
-	"evidence/.staging":        true,
-	"traffic/_index/.snapshot": true,
+// backupSkippedPath tells if the data-dir path (slash form, relative) holds
+// temporary staging state and not data. The walk also skips top-level dot entries.
+func backupSkippedPath(relative string) bool {
+	switch relative {
+	case "traffic/_delete_staging", "archives/tasks/.staging", "archives/tasks/.restore", "evidence/.staging", "traffic/_index/.snapshot":
+		return true
+	}
+	return false
 }
 
 type backupTableEntry struct {
@@ -82,9 +86,9 @@ type backupManifest struct {
 	Skills    []string           `json:"skills"`
 }
 
-// backupMu serializes export and restore staging: two concurrent restores
-// would race on the pending directory, and an export racing a restore upload
-// is never what the operator meant.
+// backupMu lets only one export or restore upload run at a time. Two restores
+// at the same time can corrupt the pending directory. An operator never wants
+// an export at the same time as a restore upload.
 var backupMu sync.Mutex
 
 // BackupRestoreResult is the outcome of the boot-time restore, reported to the
@@ -98,26 +102,21 @@ type BackupRestoreResult struct {
 	Created time.Time `json:"backup_created_at,omitempty"`
 }
 
-var (
-	bootRestoreMu sync.Mutex
-	bootRestore   *BackupRestoreResult
-)
+// bootRestore holds the result of the restore at boot, for the status endpoint.
+var bootRestore atomic.Pointer[BackupRestoreResult]
 
-// SetBootRestoreResult is called once by main with ApplyPendingRestore's result.
+// SetBootRestoreResult keeps the result of ApplyPendingRestore. Main calls it
+// one time.
 func SetBootRestoreResult(result *BackupRestoreResult) {
-	bootRestoreMu.Lock()
-	defer bootRestoreMu.Unlock()
-	bootRestore = result
+	bootRestore.Store(result)
 }
 
 func bootRestoreResult() *BackupRestoreResult {
-	bootRestoreMu.Lock()
-	defer bootRestoreMu.Unlock()
-	return bootRestore
+	return bootRestore.Load()
 }
 
 // GET /api/system/backup/status
-func (s *Server) backupStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) backupStatus(w http.ResponseWriter, _ *http.Request) {
 	_, err := os.Stat(filepath.Join(s.m.dir, backupPendingDir))
 	writeJSON(w, 200, map[string]any{"pending": err == nil, "last_restore": bootRestoreResult()})
 }
@@ -166,7 +165,10 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	flusher, _ := out.(http.Flusher)
+	var flusher http.Flusher
+	if f, ok := out.(http.Flusher); ok {
+		flusher = f
+	}
 	tw := tar.NewWriter(encoder)
 	manifest := backupManifest{
 		Format: backupFormat, Version: BuildVersion, CreatedAt: time.Now().UTC(),
@@ -183,74 +185,93 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 		manifest: &manifest,
 		chunkMax: chunkMax,
 	}
-	err = s.m.pg.DumpTables(ctx, emitter)
+	if dumpErr := s.m.pg.DumpTables(ctx, emitter); dumpErr != nil {
+		return dumpErr
+	}
+	snapshotTaken, err := s.writeTrafficSnapshot(tw, encoder, flusher)
 	if err != nil {
 		return err
 	}
-	snapshot := ""
-	if tr := s.m.Traffic(); tr != nil {
-		spool, err := os.MkdirTemp(s.m.dir, ".backup-")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(spool)
-		snapshot = filepath.Join(spool, "index.sqlite")
-		if err := tr.SnapshotIndex(snapshot); err != nil {
-			return fmt.Errorf("snapshot traffic index: %w", err)
-		}
-		if err := addBackupFile(tw, snapshot, "files/"+backupTrafficIndex+"/index.sqlite"); err != nil {
-			return err
-		}
-		if err := encoder.Flush(); err != nil {
-			return err
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
+	if err := s.writeBackupData(tw, &manifest, snapshotTaken); err != nil {
+		return err
 	}
+	if err := s.writeBackupSkills(tw, &manifest); err != nil {
+		return err
+	}
+	return writeBackupManifest(tw, encoder, &manifest)
+}
+
+// writeTrafficSnapshot adds a copy of the live traffic index to the package. It
+// returns false when the server has no traffic store.
+func (s *Server) writeTrafficSnapshot(tw *tar.Writer, encoder *zstd.Encoder, flusher http.Flusher) (bool, error) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		return false, nil
+	}
+	spool, err := os.MkdirTemp(s.m.dir, ".backup-")
+	if err != nil {
+		return false, err
+	}
+	defer removeBackupTemp(spool)
+	snapshot := filepath.Join(spool, "index.sqlite")
+	if err := tr.SnapshotIndex(snapshot); err != nil {
+		return false, fmt.Errorf("snapshot traffic index: %w", err)
+	}
+	if err := addBackupFile(tw, snapshot, "files/"+backupTrafficIndex+"/index.sqlite"); err != nil {
+		return false, err
+	}
+	if err := encoder.Flush(); err != nil {
+		return false, err
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return true, nil
+}
+
+// writeBackupData adds the data directory to the package. With snapshotTaken,
+// it skips the live traffic index, because the package has its snapshot.
+func (s *Server) writeBackupData(tw *tar.Writer, manifest *backupManifest, snapshotTaken bool) (err error) {
 	dataRoot, err := os.OpenRoot(s.m.dir)
 	if err != nil {
 		return err
 	}
-	defer dataRoot.Close()
-	err = walkBackupTree(s.m.dir, func(relative string, info fs.FileInfo) (bool, error) {
-		if !strings.Contains(relative, "/") {
-			if strings.HasPrefix(relative, ".") {
-				return false, nil
-			}
-			manifest.Entries = append(manifest.Entries, relative)
+	defer func() {
+		if closeErr := dataRoot.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-		if backupSkipped[relative] || (snapshot != "" && relative == backupTrafficIndex) {
-			return false, nil
-		}
-		return true, addBackupEntryFromRoot(tw, dataRoot, relative, "files/"+relative, info)
-	})
+	}()
+	return walkBackupTree(s.m.dir, &backupDataVisitor{tw: tw, root: dataRoot, manifest: manifest, skipIndex: snapshotTaken})
+}
+
+// writeBackupSkills adds the skill directories to the package. It adds nothing
+// when the skill directory does not exist.
+func (s *Server) writeBackupSkills(tw *tar.Writer, manifest *backupManifest) (err error) {
+	if s.skillDir == "" {
+		return nil
+	}
+	skillRoot, err := os.OpenRoot(s.skillDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if s.skillDir != "" {
-		skillRoot, serr := os.OpenRoot(s.skillDir)
-		if serr == nil {
-			defer skillRoot.Close()
-			err = walkBackupTree(s.skillDir, func(relative string, info fs.FileInfo) (bool, error) {
-				if strings.HasPrefix(relative, ".") {
-					return false, nil
-				}
-				if !strings.Contains(relative, "/") {
-					if !info.IsDir() {
-						return false, nil
-					}
-					manifest.Skills = append(manifest.Skills, relative)
-				}
-				return true, addBackupEntryFromRoot(tw, skillRoot, relative, "skills/"+relative, info)
-			})
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		} else if !errors.Is(serr, fs.ErrNotExist) {
-			return serr
+	defer func() {
+		if closeErr := skillRoot.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
+	}()
+	err = walkBackupTree(s.skillDir, &backupSkillVisitor{tw: tw, root: skillRoot, manifest: manifest})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
+	return nil
+}
+
+// writeBackupManifest writes the manifest as the last entry and closes the tar
+// and zstd streams.
+func writeBackupManifest(tw *tar.Writer, encoder *zstd.Encoder, manifest *backupManifest) error {
 	raw, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
@@ -265,6 +286,13 @@ func (s *Server) writeBackup(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	return encoder.Close()
+}
+
+// removeBackupTemp removes a temporary backup path and logs a failure.
+func removeBackupTemp(path string) {
+	if err := os.RemoveAll(path); err != nil {
+		log.Printf("[backup] remove %s: %v", path, err)
+	}
 }
 
 func backupTableCopyPath(table string, part int) string {
@@ -294,6 +322,7 @@ type copyChunkWriter struct {
 }
 
 func (w *copyChunkWriter) Write(p []byte) (int, error) {
+	assert.That(w.chunkMax > 0, "backup copy chunk size must be positive")
 	total := len(p)
 	for len(p) > 0 {
 		space := w.chunkMax - len(w.buf)
@@ -345,44 +374,102 @@ func (w *copyChunkWriter) flushChunk() error {
 	return nil
 }
 
-// walkBackupTree visits root's descendants in lexical order with slash-form
-// relative paths. visit returns false to skip an entry (and its subtree).
-// Symlinks are skipped: the package format only carries files and directories.
-func walkBackupTree(root string, visit func(relative string, info fs.FileInfo) (bool, error)) error {
-	return filepath.WalkDir(root, func(current string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if current != root && errors.Is(walkErr, fs.ErrNotExist) {
-				return nil // removed while walking (an agent cleaned up)
-			}
-			return walkErr
+// backupVisitor picks the entries of a backup walk. visit returns false to skip
+// an entry and its subtree.
+type backupVisitor interface {
+	visit(relative string, info fs.FileInfo) (bool, error)
+}
+
+// backupDataVisitor adds the entries of the data directory to the package, and
+// lists the top-level entries in the manifest.
+type backupDataVisitor struct {
+	tw        *tar.Writer
+	root      *os.Root
+	manifest  *backupManifest
+	skipIndex bool
+}
+
+func (v *backupDataVisitor) visit(relative string, info fs.FileInfo) (bool, error) {
+	if !strings.Contains(relative, "/") {
+		if strings.HasPrefix(relative, ".") {
+			return false, nil
 		}
-		relative, err := filepath.Rel(root, current)
-		if err != nil || relative == "." {
-			return err
+		v.manifest.Entries = append(v.manifest.Entries, relative)
+	}
+	if backupSkippedPath(relative) || (v.skipIndex && relative == backupTrafficIndex) {
+		return false, nil
+	}
+	return true, addBackupEntryFromRoot(v.tw, v.root, relative, "files/"+relative, info)
+}
+
+// backupSkillVisitor adds the skill directories to the package, and lists the
+// top-level skill names in the manifest.
+type backupSkillVisitor struct {
+	tw       *tar.Writer
+	root     *os.Root
+	manifest *backupManifest
+}
+
+func (v *backupSkillVisitor) visit(relative string, info fs.FileInfo) (bool, error) {
+	if strings.HasPrefix(relative, ".") {
+		return false, nil
+	}
+	if !strings.Contains(relative, "/") {
+		if !info.IsDir() {
+			return false, nil
 		}
-		if entry.Type()&fs.ModeSymlink != 0 {
-			log.Printf("[backup] ignoring symlink: %s", current)
-			return nil
+		v.manifest.Skills = append(v.manifest.Skills, relative)
+	}
+	return true, addBackupEntryFromRoot(v.tw, v.root, relative, "skills/"+relative, info)
+}
+
+// walkBackupTree visits the descendants of root in lexical order with
+// slash-form relative paths. It skips symlinks, because the package format
+// holds only files and directories.
+func walkBackupTree(root string, visitor backupVisitor) error {
+	w := backupWalk{root: root, visitor: visitor}
+	return filepath.WalkDir(root, w.step)
+}
+
+// backupWalk holds the state of one walkBackupTree call.
+type backupWalk struct {
+	root    string
+	visitor backupVisitor
+}
+
+func (w backupWalk) step(current string, entry fs.DirEntry, walkErr error) error {
+	if walkErr != nil {
+		if current != w.root && errors.Is(walkErr, fs.ErrNotExist) {
+			return nil // An agent removed it during the walk.
 		}
-		info, err := entry.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() && !info.Mode().IsRegular() {
-			return nil
-		}
-		keep, err := visit(filepath.ToSlash(relative), info)
-		if err != nil {
-			return err
-		}
-		if !keep && info.IsDir() {
-			return filepath.SkipDir
-		}
+		return walkErr
+	}
+	relative, err := filepath.Rel(w.root, current)
+	if err != nil || relative == "." {
+		return err
+	}
+	if entry.Type()&fs.ModeSymlink != 0 {
+		log.Printf("[backup] ignoring symlink: %s", current)
 		return nil
-	})
+	}
+	info, err := entry.Info()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return nil
+	}
+	keep, err := w.visitor.visit(filepath.ToSlash(relative), info)
+	if err != nil {
+		return err
+	}
+	if !keep && info.IsDir() {
+		return filepath.SkipDir
+	}
+	return nil
 }
 
 func addBackupFile(tw *tar.Writer, path, name string) error {
@@ -393,7 +480,7 @@ func addBackupFile(tw *tar.Writer, path, name string) error {
 	return addBackupEntry(tw, path, name, info)
 }
 
-func addBackupEntryFromRoot(tw *tar.Writer, root *os.Root, rel, name string, info fs.FileInfo) error {
+func addBackupEntryFromRoot(tw *tar.Writer, root *os.Root, rel, name string, info fs.FileInfo) (err error) {
 	header, err := tar.FileInfoHeader(info, "")
 	if err != nil {
 		return err
@@ -407,12 +494,16 @@ func addBackupEntryFromRoot(tw *tar.Writer, root *os.Root, rel, name string, inf
 	// Open through os.Root to prevent symlink-swap TOCTOU escapes (GHSA-mq67-2pqw-xhc6).
 	input, err := root.Open(filepath.FromSlash(rel))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // removed between listing and opening
+		return nil // Something removed the file after the listing.
 	}
 	if err != nil {
 		return err
 	}
-	defer input.Close()
+	defer func() {
+		if closeErr := input.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	openedInfo, err := input.Stat()
 	if err != nil {
 		return err
@@ -421,14 +512,14 @@ func addBackupEntryFromRoot(tw *tar.Writer, root *os.Root, rel, name string, inf
 		return nil
 	}
 	header.Size = openedInfo.Size()
-	if err := tw.WriteHeader(header); err != nil {
-		return err
+	if headerErr := tw.WriteHeader(header); headerErr != nil {
+		return headerErr
 	}
 	_, err = io.CopyN(tw, input, header.Size)
 	return err
 }
 
-func addBackupEntry(tw *tar.Writer, path, name string, info fs.FileInfo) error {
+func addBackupEntry(tw *tar.Writer, path, name string, info fs.FileInfo) (err error) {
 	header, err := tar.FileInfoHeader(info, "")
 	if err != nil {
 		return err
@@ -439,19 +530,23 @@ func addBackupEntry(tw *tar.Writer, path, name string, info fs.FileInfo) error {
 		header.Name += "/"
 		return tw.WriteHeader(header)
 	}
-	input, err := os.Open(path)
+	input, err := os.Open(filepath.Clean(path))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // removed between listing and opening
+		return nil // Something removed the file after the listing.
 	}
 	if err != nil {
 		return err
 	}
-	defer input.Close()
+	defer func() {
+		if closeErr := input.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	if err := tw.WriteHeader(header); err != nil {
 		return err
 	}
-	// Exactly the stat'ed size: a file still being appended to is cut at that
-	// point instead of overflowing its tar entry.
+	// Copy exactly the size from stat. If something appends to the file now,
+	// the copy stops at that size and does not overflow its tar entry.
 	if _, err := io.CopyN(tw, input, header.Size); err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
@@ -498,11 +593,11 @@ func (s *Server) stageBackupUpload(ctx context.Context, body io.Reader) (*backup
 	staged := false
 	defer func() {
 		if !staged {
-			_ = os.RemoveAll(upload)
+			removeBackupTemp(upload)
 		}
 	}()
-	if err := extractTarZst(body, upload, backupMaxFiles); err != nil {
-		return nil, "", fmt.Errorf("unpack failed: %w", err)
+	if unpackErr := extractTarZst(body, upload, backupMaxFiles); unpackErr != nil {
+		return nil, "", fmt.Errorf("unpack failed: %w", unpackErr)
 	}
 	manifest, err := readBackupManifest(upload)
 	if err != nil {
@@ -515,44 +610,67 @@ func (s *Server) stageBackupUpload(ctx context.Context, body io.Reader) (*backup
 	if err := os.WriteFile(filepath.Join(upload, backupRestoreIDFile), []byte(restoreID), archiveFileMode); err != nil {
 		return nil, "", err
 	}
-	if s.keyDir != "" && len(s.jwtKey) > 0 {
-		rawManifest, rerr := os.ReadFile(filepath.Join(upload, backupManifestName))
-		if rerr != nil {
-			return nil, "", fmt.Errorf("read staged manifest for HMAC: %w", rerr)
-		}
-		if herr := WriteRestoreHMAC(s.keyDir, s.jwtKey, rawManifest); herr != nil {
-			return nil, "", fmt.Errorf("write restore HMAC: %w", herr)
-		}
-	}
-	pending := filepath.Join(s.m.dir, backupPendingDir)
-	oldPending := upload + "-old"
-	hadPending := false
-	if _, err := os.Lstat(pending); err == nil {
-		if err := os.Rename(pending, oldPending); err != nil {
-			return nil, "", err
-		}
-		hadPending = true
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := s.writeStagedHMAC(upload); err != nil {
 		return nil, "", err
 	}
-	if err := os.Rename(upload, pending); err != nil {
-		if hadPending {
-			_ = os.Rename(oldPending, pending)
-		}
+	if err := swapPendingDir(upload, filepath.Join(s.m.dir, backupPendingDir)); err != nil {
 		return nil, "", err
 	}
 	staged = true
-	if hadPending {
-		_ = os.RemoveAll(oldPending)
-	}
 	return manifest, restoreID, nil
 }
 
-// readBackupManifest loads and validates the manifest of an extracted package:
-// every name it lists must be a single local path element that actually exists,
-// so a crafted manifest cannot point the restore outside the package.
+// writeStagedHMAC writes the HMAC of the staged manifest, when the server has a
+// key directory and a signing key.
+func (s *Server) writeStagedHMAC(upload string) error {
+	if s.keyDir == "" || len(s.jwtKey) == 0 {
+		return nil
+	}
+	rawManifest, err := os.ReadFile(filepath.Clean(filepath.Join(upload, backupManifestName)))
+	if err != nil {
+		return fmt.Errorf("read staged manifest for HMAC: %w", err)
+	}
+	if err := WriteRestoreHMAC(s.keyDir, s.jwtKey, rawManifest); err != nil {
+		return fmt.Errorf("write restore HMAC: %w", err)
+	}
+	return nil
+}
+
+// swapPendingDir moves upload to pending. First it moves an older pending
+// package to the side. If the move of upload fails, it puts the older package
+// back. After success, it removes the older package.
+func swapPendingDir(upload, pending string) error {
+	oldPending := upload + "-old"
+	hadPending := false
+	_, err := os.Lstat(pending)
+	switch {
+	case err == nil:
+		if moveErr := os.Rename(pending, oldPending); moveErr != nil {
+			return moveErr
+		}
+		hadPending = true
+	case !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	if err := os.Rename(upload, pending); err != nil {
+		if hadPending {
+			if undoErr := os.Rename(oldPending, pending); undoErr != nil {
+				log.Printf("[backup] put back the old pending restore: %v", undoErr)
+			}
+		}
+		return err
+	}
+	if hadPending {
+		removeBackupTemp(oldPending)
+	}
+	return nil
+}
+
+// readBackupManifest loads and checks the manifest of an unpacked package. Each
+// name in it must be one local path element that exists. So a crafted
+// manifest cannot point the restore outside the package.
 func readBackupManifest(root string) (*backupManifest, error) {
-	raw, err := os.ReadFile(filepath.Join(root, backupManifestName))
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(root, backupManifestName)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, errors.New("manifest.json is missing (not a Lantern backup package, or the file is incomplete)")
 	}
@@ -569,31 +687,47 @@ func readBackupManifest(root string) (*backupManifest, error) {
 	if len(manifest.Tables) == 0 {
 		return nil, errors.New("the backup contains no database tables")
 	}
-	for _, table := range manifest.Tables {
+	if err := checkBackupTables(root, manifest.Tables); err != nil {
+		return nil, err
+	}
+	if err := checkBackupNames("entry", manifest.Entries); err != nil {
+		return nil, err
+	}
+	if err := checkBackupNames("skill", manifest.Skills); err != nil {
+		return nil, err
+	}
+	return &manifest, nil
+}
+
+// checkBackupTables checks the name and part count of each table, and that each
+// part file is in the package at root.
+func checkBackupTables(root string, tables []backupTableEntry) error {
+	for _, table := range tables {
 		if !singleElement(table.Name) || len(table.Columns) == 0 {
-			return nil, fmt.Errorf("invalid backup table name: %q", table.Name)
+			return fmt.Errorf("invalid backup table name: %q", table.Name)
 		}
 		parts := max(table.Parts, 1)
 		if table.Parts < 0 || parts > backupMaxFiles {
-			return nil, fmt.Errorf("invalid part count for backup table %s: %d", table.Name, table.Parts)
+			return fmt.Errorf("invalid part count for backup table %s: %d", table.Name, table.Parts)
 		}
 		for part := range parts {
 			if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(backupTableCopyPath(table.Name, part)))); err != nil {
-				return nil, fmt.Errorf("data for table %s is missing", table.Name)
+				return fmt.Errorf("data for table %s is missing", table.Name)
 			}
 		}
 	}
-	for _, name := range manifest.Entries {
+	return nil
+}
+
+// checkBackupNames checks that each name is one path element that does not
+// start with a dot. kind names the list in the error.
+func checkBackupNames(kind string, names []string) error {
+	for _, name := range names {
 		if !singleElement(name) || strings.HasPrefix(name, ".") {
-			return nil, fmt.Errorf("invalid backup entry name: %q", name)
+			return fmt.Errorf("invalid backup %s name: %q", kind, name)
 		}
 	}
-	for _, name := range manifest.Skills {
-		if !singleElement(name) || strings.HasPrefix(name, ".") {
-			return nil, fmt.Errorf("invalid backup skill name: %q", name)
-		}
-	}
-	return &manifest, nil
+	return nil
 }
 
 func singleElement(name string) bool {
@@ -606,8 +740,8 @@ func ApplyPendingRestore(dataDir, skillDir string) (*BackupRestoreResult, error)
 	return ApplyPendingRestoreSigned(dataDir, skillDir, "")
 }
 
-// ApplyPendingRestoreSigned verifies the staged restore manifest against the
-// HMAC stored in keyDir (when non-empty) before applying the backup.
+// ApplyPendingRestoreSigned checks the staged restore manifest against the HMAC
+// in keyDir, if keyDir is not empty. Then it applies the backup.
 func ApplyPendingRestoreSigned(dataDir, skillDir, keyDir string) (*BackupRestoreResult, error) {
 	if abs, err := filepath.Abs(dataDir); err == nil {
 		dataDir = abs
@@ -616,47 +750,65 @@ func ApplyPendingRestoreSigned(dataDir, skillDir, keyDir string) (*BackupRestore
 	previous := filepath.Join(dataDir, backupPreviousDir)
 	if _, err := os.Stat(pending); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			_ = os.RemoveAll(previous) // leftover of a restore that crashed during cleanup
+			removeBackupTemp(previous) // A restore stopped during the cleanup and left this.
 		}
 		cleanBackupUploads(dataDir)
 		return nil, nil
 	}
 	cleanBackupUploads(dataDir)
 	result := &BackupRestoreResult{At: time.Now()}
-	if rawID, err := os.ReadFile(filepath.Join(pending, backupRestoreIDFile)); err == nil {
+	if rawID, err := os.ReadFile(filepath.Clean(filepath.Join(pending, backupRestoreIDFile))); err == nil {
 		result.ID = strings.TrimSpace(string(rawID))
 	}
-	var manifest *backupManifest
-	var err error
-	if strings.TrimSpace(keyDir) != "" {
-		err = verifyPendingRestoreHMAC(pending, keyDir)
-	}
-	if err == nil {
-		manifest, err = readBackupManifest(pending)
-	}
-	if err == nil {
-		result.Source, result.Created = manifest.Version, manifest.CreatedAt
-		log.Printf("[backup] starting backup restore (version %s, created at %s)", manifest.Version, manifest.CreatedAt.Format(time.RFC3339))
-		err = restoreBackupDatabase(pending, dataDir, manifest)
-	}
+	manifest, err := restorePendingDatabase(pending, dataDir, keyDir, result)
 	if err != nil {
-		result.Error = err.Error()
-		log.Printf("[backup] restore failed; current data left unchanged: %v", err)
-		failed := filepath.Join(dataDir, backupFailedDir)
-		_ = os.RemoveAll(failed)
-		if renameErr := os.Rename(pending, failed); renameErr != nil {
-			log.Printf("[backup] could not move the failed restore package away; deleting it: %v", renameErr)
-			_ = os.RemoveAll(pending)
-		}
+		failPendingRestore(dataDir, pending, result, err)
 		return result, nil
 	}
 	if err := installBackupFiles(pending, dataDir, skillDir, manifest); err != nil {
-		// The database is already replaced; do not start the engine on half-installed
-		// files. Returning an error makes main exit non-zero so the supervisor retries.
+		// The database restore is complete. Do not start the engine on files that
+		// are only partly installed. The error makes main exit with a non-zero
+		// code, so the supervisor tries again.
 		result.Error = "the database was restored, but replacing the files failed (it will continue on the next start): " + err.Error()
 		log.Printf("[backup] %s", result.Error)
 		return result, err
 	}
+	return finishPendingRestore(pending, previous, keyDir, result)
+}
+
+// restorePendingDatabase checks the HMAC (when keyDir is not empty) and the manifest
+// of the pending package, and then restores its database.
+func restorePendingDatabase(pending, dataDir, keyDir string, result *BackupRestoreResult) (*backupManifest, error) {
+	if strings.TrimSpace(keyDir) != "" {
+		if err := verifyPendingRestoreHMAC(pending, keyDir); err != nil {
+			return nil, err
+		}
+	}
+	manifest, err := readBackupManifest(pending)
+	if err != nil {
+		return nil, err
+	}
+	result.Source, result.Created = manifest.Version, manifest.CreatedAt
+	log.Printf("[backup] starting backup restore (version %s, created at %s)", manifest.Version, manifest.CreatedAt.Format(time.RFC3339))
+	return manifest, restoreBackupDatabase(pending, dataDir, manifest)
+}
+
+// failPendingRestore records cause in result and moves the pending package to
+// the failed directory. If that move fails, it removes the package.
+func failPendingRestore(dataDir, pending string, result *BackupRestoreResult, cause error) {
+	result.Error = cause.Error()
+	log.Printf("[backup] restore failed; current data left unchanged: %v", cause)
+	failed := filepath.Join(dataDir, backupFailedDir)
+	removeBackupTemp(failed)
+	if renameErr := os.Rename(pending, failed); renameErr != nil {
+		log.Printf("[backup] could not move the failed restore package away; deleting it: %v", renameErr)
+		removeBackupTemp(pending)
+	}
+}
+
+// finishPendingRestore removes the old data, the pending package and the
+// restore HMAC after a restore that is complete.
+func finishPendingRestore(pending, previous, keyDir string, result *BackupRestoreResult) (*BackupRestoreResult, error) {
 	if err := os.RemoveAll(previous); err != nil {
 		log.Printf("[backup] failed to clean up old data: %v", err)
 	}
@@ -666,7 +818,9 @@ func ApplyPendingRestoreSigned(dataDir, skillDir, keyDir string) (*BackupRestore
 		return result, err
 	}
 	if strings.TrimSpace(keyDir) != "" {
-		_ = os.Remove(filepath.Join(keyDir, restoreHMACFileName))
+		if err := os.Remove(filepath.Join(keyDir, restoreHMACFileName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("[backup] remove the restore HMAC: %v", err)
+		}
 	}
 	result.Applied = true
 	log.Printf("[backup] backup restore complete")
@@ -674,12 +828,12 @@ func ApplyPendingRestoreSigned(dataDir, skillDir, keyDir string) (*BackupRestore
 }
 
 func verifyPendingRestoreHMAC(pending, keyDir string) error {
-	keyRaw, err := os.ReadFile(filepath.Join(keyDir, jwtKeyFilename))
+	keyRaw, err := os.ReadFile(filepath.Clean(filepath.Join(keyDir, jwtKeyFilename)))
 	if err != nil {
 		return fmt.Errorf("read signing key for restore verification: %w", err)
 	}
 	key := []byte(strings.TrimSpace(string(keyRaw)))
-	rawManifest, err := os.ReadFile(filepath.Join(pending, backupManifestName))
+	rawManifest, err := os.ReadFile(filepath.Clean(filepath.Join(pending, backupManifestName)))
 	if err != nil {
 		return fmt.Errorf("read pending restore manifest: %w", err)
 	}
@@ -687,17 +841,20 @@ func verifyPendingRestoreHMAC(pending, keyDir string) error {
 }
 
 func cleanBackupUploads(dataDir string) {
-	entries, _ := os.ReadDir(dataDir)
+	entries, err := os.ReadDir(dataDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("[backup] list the data directory for old uploads: %v", err)
+	}
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), backupUploadPrefix) || strings.HasPrefix(entry.Name(), ".backup-") {
-			_ = os.RemoveAll(filepath.Join(dataDir, entry.Name()))
+			removeBackupTemp(filepath.Join(dataDir, entry.Name()))
 		}
 	}
 }
 
-func restoreBackupDatabase(pending, dataDir string, manifest *backupManifest) error {
+func restoreBackupDatabase(pending, dataDir string, manifest *backupManifest) (err error) {
 	marker := filepath.Join(pending, backupDBDoneMarker)
-	if _, err := os.Stat(marker); err == nil {
+	if _, statErr := os.Stat(marker); statErr == nil {
 		return nil
 	}
 	dsn, _, err := pgdb.DSN()
@@ -708,7 +865,11 @@ func restoreBackupDatabase(pending, dataDir string, manifest *backupManifest) er
 	if err != nil {
 		return err
 	}
-	defer pg.Close()
+	defer func() {
+		if closeErr := pg.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	// Created outside schema.sql; a fresh target database does not have them yet.
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		return err
@@ -724,25 +885,37 @@ func restoreBackupDatabase(pending, dataDir string, manifest *backupManifest) er
 			Opener:      backupTablePartsOpener{pending: pending, name: name, parts: parts},
 		}
 	}
+	ctx := context.Background()
 	move := pgdb.PathPrefixMove{From: manifest.DataDir, FromSeparator: manifest.Separator, To: dataDir, ToSeparator: string(filepath.Separator)}
-	if err := pg.RestoreTables(context.Background(), tables, move); err != nil {
+	if err := pg.RestoreTables(ctx, tables, move); err != nil {
 		return err
 	}
-	// A machine-specific interpreter path from the old host would break custom
-	// tools; dropping it lets startup re-detect the local one.
-	if value, ok, _ := pg.GetSetting(settingPythonInterp); ok && strings.TrimSpace(value) != "" {
-		if _, err := os.Stat(strings.TrimSpace(value)); err != nil {
-			if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, settingPythonInterp); err != nil {
-				log.Printf("[backup] failed to clear the stale python interpreter setting: %v", err)
-			}
-		}
-	}
+	clearStalePythonInterp(ctx, pg)
 	return writeArchiveJournal(marker, map[string]any{"at": time.Now()})
+}
+
+// clearStalePythonInterp removes the python interpreter setting when its path
+// is not on this host. An interpreter path from the old host can break custom
+// tools. The next start then finds the local interpreter again.
+func clearStalePythonInterp(ctx context.Context, pg *pgdb.DB) {
+	value, ok, err := pg.GetSetting(settingPythonInterp)
+	if err != nil {
+		log.Printf("[backup] read the python interpreter setting: %v", err)
+	}
+	if !ok || strings.TrimSpace(value) == "" {
+		return
+	}
+	if _, statErr := os.Stat(strings.TrimSpace(value)); statErr == nil {
+		return
+	}
+	if _, err := pg.ExecContext(ctx, `DELETE FROM settings WHERE key=$1`, settingPythonInterp); err != nil {
+		log.Printf("[backup] failed to clear the stale python interpreter setting: %v", err)
+	}
 }
 
 func openBackupTableParts(pending, table string, parts int) (io.ReadCloser, error) {
 	if parts <= 1 {
-		return os.Open(filepath.Join(pending, filepath.FromSlash(backupTableCopyPath(table, 0))))
+		return os.Open(filepath.Clean(filepath.Join(pending, filepath.FromSlash(backupTableCopyPath(table, 0)))))
 	}
 	paths := make([]string, parts)
 	for i := range parts {
@@ -758,11 +931,8 @@ type multiFileReader struct {
 }
 
 func (r *multiFileReader) Read(p []byte) (int, error) {
-	for {
+	for r.current != nil || r.index < len(r.paths) {
 		if r.current == nil {
-			if r.index >= len(r.paths) {
-				return 0, io.EOF
-			}
 			f, err := os.Open(r.paths[r.index])
 			if err != nil {
 				return 0, err
@@ -773,9 +943,9 @@ func (r *multiFileReader) Read(p []byte) (int, error) {
 		n, err := r.current.Read(p)
 		if n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
 			if errors.Is(err, io.EOF) {
-				_ = r.current.Close()
+				closeErr := r.current.Close()
 				r.current = nil
-				return n, nil
+				return n, closeErr
 			}
 			return n, err
 		}
@@ -785,6 +955,7 @@ func (r *multiFileReader) Read(p []byte) (int, error) {
 		}
 		r.current = nil
 	}
+	return 0, io.EOF
 }
 
 func (r *multiFileReader) Close() error {
@@ -801,15 +972,27 @@ func installBackupFiles(pending, dataDir, skillDir string, manifest *backupManif
 	if err := os.MkdirAll(previous, archiveDirMode); err != nil {
 		return err
 	}
-	keep := make(map[string]bool, len(manifest.Entries))
-	for _, name := range manifest.Entries {
+	if err := moveAsideUnlisted(dataDir, previous, manifest.Entries); err != nil {
+		return err
+	}
+	if err := installBackupEntries(pending, dataDir, previous, manifest.Entries); err != nil {
+		return err
+	}
+	return installBackupSkills(pending, skillDir, manifest.Skills)
+}
+
+// moveAsideUnlisted moves each top-level entry of dataDir that is not in
+// entries and does not start with a dot to previous.
+func moveAsideUnlisted(dataDir, previous string, entries []string) error {
+	keep := make(map[string]bool, len(entries))
+	for _, name := range entries {
 		keep[name] = true
 	}
-	entries, err := os.ReadDir(dataDir)
+	current, err := os.ReadDir(dataDir)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
+	for _, entry := range current {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") || keep[name] {
 			continue
@@ -818,15 +1001,23 @@ func installBackupFiles(pending, dataDir, skillDir string, manifest *backupManif
 			return err
 		}
 	}
-	for _, name := range manifest.Entries {
+	return nil
+}
+
+// installBackupEntries moves each top-level entry of the package into dataDir.
+// It first moves an entry with the same name to previous.
+func installBackupEntries(pending, dataDir, previous string, entries []string) error {
+	for _, name := range entries {
 		source := filepath.Join(pending, "files", name)
-		if _, err := os.Lstat(source); errors.Is(err, fs.ErrNotExist) {
-			continue // already installed by an interrupted earlier boot
-		} else if err != nil {
+		_, err := os.Lstat(source)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // A start that stopped before installed it already.
+		}
+		if err != nil {
 			return err
 		}
 		destination := filepath.Join(dataDir, name)
-		if _, err := os.Lstat(destination); err == nil {
+		if _, statErr := os.Lstat(destination); statErr == nil {
 			if err := moveAside(destination, filepath.Join(previous, name)); err != nil {
 				return err
 			}
@@ -835,15 +1026,21 @@ func installBackupFiles(pending, dataDir, skillDir string, manifest *backupManif
 			return err
 		}
 	}
+	return nil
+}
+
+// installBackupSkills moves each skill of the package into skillDir. It copies
+// the skill when the move fails.
+func installBackupSkills(pending, skillDir string, skills []string) error {
 	if skillDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+	if err := os.MkdirAll(skillDir, skillSubdirMode); err != nil {
 		return err
 	}
-	// Skills already present here are kept: built-in skills ship with this
-	// build and must not be downgraded by an older backup's copy.
-	for _, name := range manifest.Skills {
+	// Keep the skills that are already here. Built-in skills come with this
+	// build, and the copy of an older backup must not replace them.
+	for _, name := range skills {
 		source := filepath.Join(pending, "skills", name)
 		destination := filepath.Join(skillDir, name)
 		if _, err := os.Lstat(source); err != nil {
@@ -852,7 +1049,7 @@ func installBackupFiles(pending, dataDir, skillDir string, manifest *backupManif
 		if _, err := os.Lstat(destination); err == nil {
 			continue
 		}
-		if err := os.Rename(source, destination); err != nil {
+		if renameErr := os.Rename(source, destination); renameErr != nil {
 			if err := copyBackupTree(source, destination); err != nil {
 				return fmt.Errorf("install skill %s: %w", name, err)
 			}
@@ -874,7 +1071,7 @@ func moveAside(source, destination string) error {
 // filesystem than the data directory (a Docker bind mount), where rename fails.
 func copyBackupTree(source, destination string) error {
 	temporary := destination + ".restore-tmp"
-	_ = os.RemoveAll(temporary)
+	removeBackupTemp(temporary)
 	err := filepath.WalkDir(source, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -885,29 +1082,38 @@ func copyBackupTree(source, destination string) error {
 		}
 		target := filepath.Join(temporary, relative)
 		if entry.IsDir() {
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, skillSubdirMode)
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		input, err := os.Open(current)
-		if err != nil {
-			return err
-		}
-		defer input.Close()
-		output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(output, input)
-		return errors.Join(copyErr, output.Close())
+		return copyBackupFile(current, target, info.Mode().Perm())
 	})
 	if err != nil {
-		_ = os.RemoveAll(temporary)
+		removeBackupTemp(temporary)
 		return err
 	}
 	return os.Rename(temporary, destination)
+}
+
+// copyBackupFile copies the file source to a new file target with mode perm.
+func copyBackupFile(source, target string, perm fs.FileMode) (err error) {
+	input, err := os.Open(filepath.Clean(source))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := input.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	output, err := os.OpenFile(filepath.Clean(target), os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(output, input)
+	return errors.Join(copyErr, output.Close())
 }
 
 type backupStreamEmitter struct {
