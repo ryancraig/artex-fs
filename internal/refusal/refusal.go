@@ -1,13 +1,13 @@
 // Package refusal reports a request that a Claude model declined.
 //
 // A declined request is a 200 response with the stop reason "refusal". The
-// response gives a category, an explanation and a request ID in the
-// stop_details field and the request-id header. The model library of Lantern
-// does not keep them, so an HTTP transport reads them from the response, and
+// stop_details field gives a category and a text that tells why, and the
+// request-id header gives the ID of the request. The model library of Lantern
+// does not keep them. So an HTTP transport reads them from the response, and
 // the provider changes the refusal into an Error.
 //
 // Lantern does not send a declined request again: the same conversation gets
-// the same answer, and each attempt costs money.
+// the same answer, and each try costs money.
 package refusal
 
 import (
@@ -99,6 +99,7 @@ func WithCapture(ctx context.Context) (context.Context, *Capture) {
 }
 
 func captureFrom(ctx context.Context) *Capture {
+	assert.That(ctx != nil, "the context must not be nil")
 	c, ok := ctx.Value(captureKey{}).(*Capture)
 	if !ok {
 		return nil

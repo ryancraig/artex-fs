@@ -13,6 +13,7 @@ internal/englishguard 1.81
 internal/fingerprint 1.86
 internal/httpidentity 0.87
 internal/modelanswer 1.83
+internal/refusal 1.00
 internal/schema 1.83
 internal/toolcontract 2.00
 internal/toolguard 2.14

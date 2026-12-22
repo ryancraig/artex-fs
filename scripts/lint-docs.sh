@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run lexiscope (ASD-STE100) on .okfw and each clean path in .lint-clean.
-# Set DOC_LINT_ALL=1 to scan active documentation and all Go packages.
+# Set DOC_LINT_ALL=1 to scan active documentation and all Go packages. Records
+# stay out: the changelog, the audit reports, the record of the upstream
+# imports and the code of conduct.
 set -euo pipefail
 
 LEXISCOPE_CMD="${LEXISCOPE:-lexiscope}"
@@ -14,11 +16,13 @@ FLAGS=(
   --exclude '.ephemeral'
 )
 
-if [[ "${DOC_LINT_ALL:-0}" == "1" ]]; then
-  exec "$LEXISCOPE_CMD" scan "${FLAGS[@]}" .okfw NOTICE.md README.md SECURITY.md CONTRIBUTING.md docs agent alerts cmd config db evidence guard intercept internal llmhttp llmpool llmrec mcphttp oast replay report schema server sidequestion traffic
-fi
-
 paths=(".okfw")
+if [[ "${DOC_LINT_ALL:-0}" == "1" ]]; then
+  paths+=(NOTICE.md README.md SECURITY.md CONTRIBUTING.md HTTP_USER_AGENT.md .github/PULL_REQUEST_TEMPLATE.md docs skills)
+  go_dirs=()
+  while IFS= read -r dir; do go_dirs+=("$dir"); done < <(git ls-files '*.go' | awk -F/ 'NF > 1 { print $1 }' | sort -u)
+  paths+=("${go_dirs[@]}")
+fi
 while IFS= read -r line; do
   line="${line%%#*}"
   line="$(echo "$line" | xargs)"

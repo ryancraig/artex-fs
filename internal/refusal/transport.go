@@ -48,6 +48,7 @@ type scanner struct {
 }
 
 func (s *scanner) Read(p []byte) (int, error) {
+	assert.That(s.body != nil, "the body must not be nil")
 	n, err := s.body.Read(p)
 	s.feed(p[:n])
 	if err == io.EOF {
@@ -83,10 +84,12 @@ func (s *scanner) add(part []byte) {
 		return
 	}
 	s.line = append(s.line, part...)
+	assert.That(len(s.line) <= maxLine, "a line stays within maxLine")
 }
 
 // examine reads the stop details from the current line, then starts a new line.
 func (s *scanner) examine() {
+	assert.That(s.capture != nil, "a scanner has a capture")
 	line := bytes.TrimSpace(s.line)
 	s.line, s.skipping = s.line[:0], false
 	if !bytes.Contains(line, []byte(`"stop_details"`)) {

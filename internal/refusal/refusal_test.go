@@ -27,7 +27,7 @@ func (o oneByte) Read(p []byte) (int, error) {
 	return o.r.Read(p[:1])
 }
 
-func roundTrip(t *testing.T, body string, header string, split bool) (*Capture, string) {
+func roundTrip(t *testing.T, body, header string, split bool) (captured *Capture, read string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if header != "" {
@@ -39,7 +39,7 @@ func roundTrip(t *testing.T, body string, header string, split bool) (*Capture, 
 	}))
 	defer srv.Close()
 	ctx, c := WithCapture(t.Context())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +48,8 @@ func roundTrip(t *testing.T, body string, header string, split bool) (*Capture, 
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			t.Error(err)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Error(closeErr)
 		}
 	}()
 	var r io.Reader = resp.Body
@@ -107,7 +107,7 @@ func TestTransportWithoutCapture(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}

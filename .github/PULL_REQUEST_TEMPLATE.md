@@ -16,4 +16,4 @@
 - [ ] The change does not hide Lantern from the owner of a target.
 - [ ] Each new JSON boundary has a closed CUE definition.
 - [ ] Each new dependency has a pinned version.
-- [ ] The change has no engagement data and no secrets.
+- [ ] The change has no data from a pentest of a real system and no secrets.
