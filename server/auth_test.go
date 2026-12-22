@@ -3,6 +3,8 @@ package server
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -83,5 +85,44 @@ func TestValidatePassword(t *testing.T) {
 				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestLoadOrCreateJWTKeyFollowsRelativeLink covers the image layout: keyDir
+// holds jwt.key as a relative link to keys/jwt.key, and keys/ is a volume.
+func TestLoadOrCreateJWTKeyFollowsRelativeLink(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "keys"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("keys", jwtKeyFilename), filepath.Join(base, jwtKeyFilename)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := loadOrCreateJWTKey(base, t.TempDir())
+	if err != nil {
+		t.Fatalf("create the key through the link: %v", err)
+	}
+	stored, err := os.ReadFile(filepath.Join(base, "keys", jwtKeyFilename))
+	if err != nil || string(stored) != string(first) {
+		t.Fatalf("the key is not in keys/: %q, %v", stored, err)
+	}
+	second, err := loadOrCreateJWTKey(base, t.TempDir())
+	if err != nil || string(second) != string(first) {
+		t.Fatalf("read the key again: %q, %v", second, err)
+	}
+}
+
+// TestLoadOrCreateJWTKeyRefusesAbsoluteLink shows why the image link is
+// relative: os.Root refuses each absolute link.
+func TestLoadOrCreateJWTKeyRefusesAbsoluteLink(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "keys"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "keys", jwtKeyFilename), filepath.Join(base, jwtKeyFilename)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateJWTKey(base, t.TempDir()); err == nil {
+		t.Fatal("expected an error for an absolute link")
 	}
 }
