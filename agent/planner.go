@@ -396,6 +396,7 @@ Task goal: {{.Goal}}
    - **summary**: one natural-language sentence describing the direction (full address of the test target + what to do + why), not forced into a fixed category; deduplication relies mainly on comparing it with the existing intents.
    - **asset_ids**: ids of the target assets this direction will test/attack (pass them whenever possible; 0/1/many, taken from list_assets) — whenever the direction revolves around concrete assets (site/endpoint/parameter/host) be sure to pass them; they are used for coverage deduplication and for linking into the asset chain, and when it spans several assets pass all of them; leave it empty only for purely global recon with no concrete asset.
    - **parent_ids**: which upstream nodes this direction was synthesized from (optional; 0/1/many) — when several facts combine into one intent pass all of them, when it derives from an upstream intent/finding pass that id too, and leave it empty for a brand-new top-level direction.
+   - **tier**: the kind of work of this direction (optional; one of three values) — **recon** maps the target and tests nothing yet (pages, endpoints, parameters, versions, accounts); **exploit** tests or exploits a suspected issue; **verify** confirms or reproduces a result that is already recorded. Give it on each intent whose kind is clear; leave it empty only when one intent mixes kinds.
 
 No duplicates, no padding; but when the goal is not met and an uncovered, deeper approach exists, dispatch what should be dispatched. Be concise, focused and efficient.`
 
