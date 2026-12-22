@@ -456,7 +456,7 @@ func findingDTO(n *db.Node) FindingDTO {
 	assert.That(n != nil, "finding node must not be nil")
 	var p findingPayload
 	if err := json.Unmarshal(n.Payload, &p); err != nil {
-		log.Printf("[dto] finding %d payload: %v", n.ID, err)
+		log.Printf("[dto] finding %s payload: %s", strconv.FormatInt(n.ID, 10), strconv.Quote(err.Error()))
 	}
 	d := FindingDTO{
 		ID:        i64s(n.ID),

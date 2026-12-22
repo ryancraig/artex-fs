@@ -59,7 +59,7 @@ linters:
         linters: [forbidigo]
       # net/http aborts a response that started with panic(http.ErrAbortHandler).
       # No other way resets an HTTP/2 stream, so a partial ZIP cannot look complete.
-      - path: server/task_files\.go
+      - path: server/(task_files|system_backup)\.go
         source: panic\(http\.ErrAbortHandler\)
         linters: [forbidigo]
       - path: _test\.go
