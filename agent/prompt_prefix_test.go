@@ -68,8 +68,10 @@ func TestDeferredSystemWithTailEmptyTailMatchesDeferredSystem(t *testing.T) {
 	if !reflect.DeepEqual(got, want) || gb != wb {
 		t.Fatalf("empty tail changed output: %v,%d vs %v,%d", got, gb, want, wb)
 	}
+	// With no deferred block, the boundary still splits the static prompt from
+	// the tail, so workers with different intents share the cached prefix.
 	got, gb = deferredSystemWithTail("SYS", "TAIL", DeferredInfo{})
-	if !reflect.DeepEqual(got, []string{"SYS", "TAIL"}) || gb != 0 {
+	if !reflect.DeepEqual(got, []string{"SYS", "TAIL"}) || gb != 1 {
 		t.Fatalf("no deferred block: got %v,%d", got, gb)
 	}
 }

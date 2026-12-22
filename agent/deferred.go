@@ -11,13 +11,19 @@ import (
 
 // deferredSystem builds system prompt segments and the cache boundary from def.
 // It places globally visible MCP tool names in the final cached segment.
+//
+// The boundary is never 0, because 0 sends no cache breakpoint. Then the API
+// writes a cache entry only at the end of the request. A new request with a
+// different last message then cannot read the tools and the system prompt from
+// the cache. Each planner round and each new worker paid the full write price
+// for them (baseline run, 2026-12-22).
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance + def.CaseGuidance + def.IntelligenceGuidance
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
 		system = []string{sysText}
 		assert.That(len(system) == 1, "plain deferred system must have one segment")
-		return system, 0
+		return system, len(system)
 	}
 	system = []string{sysText, block}
 	boundary = len(system)
