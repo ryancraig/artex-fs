@@ -145,6 +145,9 @@ type Engine struct {
 	tierWorker func(t *Task, tier string) (*agent.Worker, error) // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	// stalled counts the planner rounds in a row that ended with an open goal,
+	// no new intent and no open or running intent (taskID -> int).
+	stalled sync.Map
 
 	// Task-level timeout (see the design document of the task-level timeout and wrap-up):
 	settling     sync.Map // taskID -> bool, the task is in its wrap-up sequence (it starts and claims no new intents)
@@ -355,6 +358,7 @@ func (e *Engine) forgetTaskState(taskID string) {
 	e.paused.Delete(taskID)
 	e.dropCnt.Delete(taskID)
 	e.plannerRound.Delete(taskID)
+	e.stalled.Delete(taskID)
 	e.settling.Delete(taskID)
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
@@ -1092,7 +1096,7 @@ func (e *Engine) runPlannerRound(ctx context.Context, t *Task, src string) {
 	if e.plannerHeld(t) || e.finishGoallessTask(t) {
 		return
 	}
-	if e.stopIdleSearch(ctx, t) {
+	if e.stopIdleSearch(ctx, t) || e.stopStalledSearch(ctx, t) {
 		return
 	}
 	if !e.beginTaskOperation(t.ID) {
@@ -1118,10 +1122,14 @@ func (e *Engine) runPlannerRound(ctx context.Context, t *Task, src string) {
 	// a burst, so there can be more than one. Time and heartbeat wake-ups have none.
 	triggers := t.drainTriggers()
 	taskID := taskIDNumber(t)
+	intentsBefore := e.intentCount(t)
 	e.BeginLLMCall(t.ID)
 	met, reason, err := planner.Plan(ectx, taskID, e.m.assets, t.Store, t.Goal, triggers, emit)
 	e.EndLLMCall(t.ID)
 	e.applyPlanResult(t, met, reason, err, ectx.Err() != nil)
+	if !met && err == nil && ectx.Err() == nil {
+		e.noteStalledRound(t, intentsBefore)
+	}
 	e.touch(t.ID)
 }
 

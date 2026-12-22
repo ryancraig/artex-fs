@@ -548,7 +548,7 @@ func plannerLeadPrompt(ts *db.ExplorationStore, triggers []TriggerEvent) string 
 		return "A concrete change has just happened (see [Actual changes that triggered this round] below); plan the next step accordingly:"
 	}
 	if active, err := ts.HasActiveIntent(); err == nil && !active {
-		return "This round is a **scheduled patrol (heartbeat fired)** wake-up, and there is currently **no open or running intent at all** — no worker is running and no direction is queued, so exploration has stalled. You **must** produce this round one or more new intents that advance toward the goal and **do not duplicate** any existing intent in the graph (producing 0 intents is not allowed); first judge from the situation below whether the goal has been met, and if not, add directions immediately:"
+		return "This round is a wake-up with **no open or running intent at all** (after the scheduled patrol, or right after a round that added no intent) — no worker is running and no direction is queued, so exploration has stalled. You **must** produce this round one or more new intents that advance toward the goal and **do not duplicate** any existing intent in the graph (producing 0 intents is not allowed); first judge from the situation below whether the goal has been met, and if not, add directions immediately:"
 	}
 	return "This round is a **scheduled patrol (heartbeat fired) / no concrete change signal** wake-up — the graph does not necessarily have new changes. While you are here, review the running intents: use steer_work to correct those that have made no progress for a long time or have drifted off course, and kill_work to cut losses on those whose whole direction is wrong; then judge the goals and decide whether to add directions:"
 }
