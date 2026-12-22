@@ -289,6 +289,37 @@ func (t *Traffic) Page(ctx context.Context, f PageQuery, page, size int) (rows [
 	return rows, total, err
 }
 
+// Meta returns the metadata of one exchange. ok is false when the exchange is
+// not in the store.
+func (t *Traffic) Meta(ctx context.Context, id string) (meta ExchangeMeta, ok bool, err error) {
+	assert.That(t != nil && t.db != nil && ctx != nil, "traffic store, db, and context required")
+	err = t.db.QueryRowContext(ctx, `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE id=?`, id).
+		Scan(&meta.ID, &meta.TS, &meta.Host, &meta.Method, &meta.URLTemplate, &meta.URL, &meta.Status, &meta.ContentType, &meta.RespLen, &meta.Path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ExchangeMeta{}, false, nil
+	}
+	if err != nil {
+		return ExchangeMeta{}, false, err
+	}
+	assert.That(meta.ID == id, "the exchange ID must match the query")
+	return meta, true, nil
+}
+
+// LatestMatch returns the ID of the newest exchange with this method and URL
+// that the proxy recorded at or after since, in Unix seconds. It returns ""
+// when there is none.
+func (t *Traffic) LatestMatch(ctx context.Context, method, rawURL string, since int64) (string, error) {
+	assert.That(t != nil && t.db != nil && ctx != nil, "traffic store, db, and context required")
+	assert.That(method != "" && rawURL != "", "method and URL must not be empty")
+	var id string
+	err := t.db.QueryRowContext(ctx, `SELECT id FROM exchanges WHERE method=? AND url=? AND ts>=? ORDER BY ts DESC, rowid DESC LIMIT 1`,
+		method, rawURL, since).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 // Get returns the raw request and response text for one exchange ID.
 func (t *Traffic) Get(ctx context.Context, id string) (req, resp string, err error) {
 	assert.That(t != nil && t.db != nil, "traffic store and db required")

@@ -693,6 +693,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		if !s.startRetestRun(ctx, retestID, result) {
 			return
 		}
+		ctx = s.withRetestTask(ctx, c.ID)
 	}
 	if ctx.Err() != nil {
 		return

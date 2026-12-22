@@ -112,6 +112,8 @@ server/customtool.go
 server/engine.go
 server/finding_cases.go
 server/finding_report.go
+server/finding_retest_batch.go
+server/finding_retest_proof.go
 server/finding_retests.go
 server/forward_proxy.go
 server/goals.go

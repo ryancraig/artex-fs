@@ -141,3 +141,95 @@ func TestSARIFProofLevelReachesThePolicy(t *testing.T) {
 		t.Fatalf("a critical finding with traffic must block at level 2: %+v %v", res, err)
 	}
 }
+
+// verifiedFixReports gives the envelope and the SARIF log of a high finding
+// with the status fixed and the given last retest.
+func verifiedFixReports(t *testing.T, retest *db.FindingRetest) map[string][]byte {
+	t.Helper()
+	f := gateFinding(1, db.SeverityHigh, db.FindingFixed)
+	f.LatestRetest = retest
+	envelope, err := report.BuildPentestReport([]*db.Finding{f}, report.EnvelopeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sarif, err := report.FindingsSARIF([]*db.Finding{f}, report.SARIFOptions{ToolVersion: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string][]byte{"envelope": envelope, "sarif": sarif}
+}
+
+// gateWithPolicy evaluates raw with a policy file.
+func gateWithPolicy(t *testing.T, raw []byte, policy string) gateResult {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(path, []byte(policy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := loadRules(rulePaths{policy: path}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := evaluateJSON(raw, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+// TestRequireVerifiedFix checks the proof-of-repair rule in each format.
+func TestRequireVerifiedFix(t *testing.T) {
+	finished := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	proven := &db.FindingRetest{Status: "completed", Verdict: "fixed", Summary: "the trigger fails", FinishedAt: &finished,
+		ProofTrafficIDs: []string{"1766397600-0001"}, TestedVersion: "v2.4.1"}
+	unproven := &db.FindingRetest{Status: "completed", Verdict: "reproduced", Summary: "still there", FinishedAt: &finished, ProofTrafficIDs: []string{}}
+	cases := []struct {
+		name    string
+		retest  *db.FindingRetest
+		policy  string
+		blocked bool
+	}{
+		{"no rule, no retest", nil, `{}`, false},
+		{"rule, no retest", nil, `{"require_verified_fix":true}`, true},
+		{"rule, retest without proof", unproven, `{"require_verified_fix":true}`, true},
+		{"rule, fix with proof", proven, `{"require_verified_fix":true}`, false},
+	}
+	for _, c := range cases {
+		for format, raw := range verifiedFixReports(t, c.retest) {
+			res := gateWithPolicy(t, raw, c.policy)
+			if (res.Blocking == 1) != c.blocked || res.Passed == c.blocked {
+				t.Errorf("%s, %s: %+v", c.name, format, res)
+			}
+		}
+	}
+}
+
+// TestRetestRecordInReports checks that each format carries the retest.
+func TestRetestRecordInReports(t *testing.T) {
+	finished := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	retest := &db.FindingRetest{Status: "completed", Verdict: "fixed", Summary: "the trigger fails", FinishedAt: &finished,
+		ProofTrafficIDs: []string{"1766397600-0001"}, TestedVersion: "v2.4.1"}
+	reports := verifiedFixReports(t, retest)
+	var env report.PentestReport
+	if err := json.Unmarshal(reports["envelope"], &env); err != nil {
+		t.Fatal(err)
+	}
+	got := env.Findings
+	if len(got) != 1 || got[0].Retest == nil || !got[0].Retest.Verified || got[0].Retest.TestedVersion != "v2.4.1" || got[0].Retest.TestedAt != "2026-12-22T10:00:00Z" {
+		t.Fatalf("envelope retest %+v", got)
+	}
+	var log struct {
+		Runs []struct {
+			Results []struct {
+				Properties map[string]any `json:"properties"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(reports["sarif"], &log); err != nil {
+		t.Fatal(err)
+	}
+	if rec := sarifRetest(log.Runs[0].Results[0].Properties["retest"]); report.UnprovenFix(db.FindingFixed, rec) {
+		t.Fatalf("SARIF retest %+v", rec)
+	}
+}

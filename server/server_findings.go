@@ -364,9 +364,15 @@ func (s *Server) writeFindingsExport(w http.ResponseWriter, r *http.Request, fs 
 		writeFindingExportBody(w, "csv", report.FindingsCSV(fs))
 	case "json":
 		s.writeFindingsJSONExport(w, fs, stamp)
-	case "sarif":
-		s.writeFindingsSARIFExport(w, fs, strings.TrimSpace(q.Get("task_id")), now)
-	case "envelope":
+	case "sarif", "envelope":
+		if err := s.attachLatestRetests(r.Context(), fs); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if format == "sarif" {
+			s.writeFindingsSARIFExport(w, fs, strings.TrimSpace(q.Get("task_id")), now)
+			return
+		}
 		s.writeFindingsEnvelopeExport(w, fs, strings.TrimSpace(q.Get("task_id")), now)
 	default:
 		writeErr(w, 400, "bad format: "+format)

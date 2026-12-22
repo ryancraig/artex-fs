@@ -326,6 +326,10 @@ func buildSARIFResult(f *db.Finding, ruleID string, ruleIdx int, now time.Time, 
 	if f.Location.Weakness != "" {
 		res.Properties["weakness"] = f.Location.Weakness
 	}
+	if rec := NewRetestRecord(f.LatestRetest); rec != nil {
+		assert.That(rec.ProofTrafficIDs != nil, "the gate needs a proof list, not null")
+		res.Properties["retest"] = rec
+	}
 	if f.ExportCaseID > 0 {
 		res.Properties["case_id"] = f.ExportCaseID
 	}
@@ -500,6 +504,10 @@ func isSensitiveHeader(name string) bool {
 	}
 }
 
+// TriageJustification starts the text that explains a SARIF suppression that
+// comes from the triage status of a finding. lantern-gate reads it.
+const TriageJustification = "Lantern triage status: "
+
 func buildSARIFSuppressions(f *db.Finding, fp string, now time.Time, supps *Suppressions) []sarifSuppression {
 	assert.That(f != nil, "finding must not be nil")
 	var out []sarifSuppression
@@ -508,7 +516,7 @@ func buildSARIFSuppressions(f *db.Finding, fp string, now time.Time, supps *Supp
 		out = append(out, sarifSuppression{
 			Kind:          "external",
 			Status:        "accepted",
-			Justification: "Lantern triage status: " + f.Status,
+			Justification: TriageJustification + f.Status,
 		})
 	}
 	if supps != nil {

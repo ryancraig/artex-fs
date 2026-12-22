@@ -9,17 +9,17 @@ import "strings"
 #POELevel: 0 | 1 | 2 | 3
 
 #ReportFinding: {
-	id:              int & >0
-	fingerprint:     string & !=""
-	vulnclass:       string & !=""
-	name:            string & !=""
-	severity:        #Severity
-	status:          string & !=""
-	poe_level:       #POELevel
-	summary:         string & !=""
-	evidence?:       string
-	traffic_count:   int & >=0
-	retest_verdict?: #RetestVerdict
+	id:            int & >0
+	fingerprint:   string & !=""
+	vulnclass:     string & !=""
+	name:          string & !=""
+	severity:      #Severity
+	status:        string & !=""
+	poe_level:     #POELevel
+	summary:       string & !=""
+	evidence?:     string
+	traffic_count: int & >=0
+	retest?:       #RetestRecord
 	assets?: [...string & !=""]
 	location?: #FindingLocation
 }
@@ -60,7 +60,8 @@ import "strings"
 		passed:         bool
 		blocking_count: int & >=0
 		fail_on: [...#Severity]
-		min_poe_level: #POELevel
+		min_poe_level:         #POELevel
+		require_verified_fix?: bool
 	}
 	usage?: {
 		input_tokens:       int & >=0
@@ -73,6 +74,23 @@ import "strings"
 #PolicyGate: {
 	fail_on: [...#Severity] | *["critical", "high"]
 	min_poe_level: #POELevel | *1
+	// A fixed or resolved finding counts as open, unless its last retest
+	// has the verdict fixed and recorded traffic as proof
+	require_verified_fix: bool | *false
+}
+
+// The last completed retest of a finding
+#RetestRecord: {
+	verdict: #RetestVerdict
+	// End of the retest, RFC 3339
+	tested_at: string & !=""
+	// Version or build of the target that the retest tested
+	tested_version?: string & !=""
+	summary:         string & !=""
+	// Traffic that the retest recorded
+	proof_traffic_ids: [...string & !=""]
+	// True when the retest recorded traffic as proof
+	verified: bool
 }
 
 // A finding that agrees with a rule is in the report, but it does not fail the

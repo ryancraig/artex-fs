@@ -1227,6 +1227,12 @@ CREATE TABLE IF NOT EXISTS finding_retests (
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
+-- Proof of a retest: the traffic that it recorded. A fixed verdict has at least one ID.
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS proof_traffic_ids JSONB NOT NULL DEFAULT '[]';
+-- Version or build of the target that the retest tested.
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS tested_version TEXT NOT NULL DEFAULT '';
+-- Set when a batch retest of a task made the retest.
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS batch_id TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
 

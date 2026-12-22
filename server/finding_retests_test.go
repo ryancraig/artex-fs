@@ -143,7 +143,7 @@ func TestRetestActiveStatusLifecycle(t *testing.T) {
 	}
 	check("", 0)
 	for _, terminal := range []string{"completed", "failed", "stopped"} {
-		r, c, _, err := s.m.pg.CreateFindingRetest(t.Context(), fid, "private notes")
+		r, c, _, err := s.m.pg.CreateFindingRetest(t.Context(), fid, db.RetestInput{Notes: "private notes"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestRetestActiveStatusLifecycle(t *testing.T) {
 		}
 		check("running", c.ID)
 		if terminal == "completed" {
-			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, "fixed", "summary", "proof"); err != nil {
+			if err := s.m.pg.RecordFindingRetestResult(t.Context(), c.ID, db.RetestResult{Verdict: "fixed", Summary: "summary", Evidence: "proof", ProofTrafficIDs: []string{"1700000000-0001"}}); err != nil {
 				t.Fatal(err)
 			}
 			check("running", c.ID) // A staged verdict is still running until the turn ends.
@@ -269,23 +269,31 @@ func TestRetestStopsFailuresAndNoVerdict(t *testing.T) {
 	}
 }
 
-func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
+// TestRetestFixedWithoutProofKeepsTheFindingOpen checks that the agent cannot
+// close a finding with a fixed verdict that has no proof traffic.
+func TestRetestFixedWithoutProofKeepsTheFindingOpen(t *testing.T) {
 	s, fid := newRetestServer(t)
 	var calls atomic.Int32
-	setRetestProvider(s, retestProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	var refusal atomic.Value
+	setRetestProvider(s, retestProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		if calls.Add(1) == 1 {
 			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"The original trigger condition no longer works; the normal control still works."}`)}}}, "tool_use", llm.Usage{}, nil
 		}
-		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("verdict saved")}}, "end_turn", llm.Usage{}, nil
+		serialized, _ := json.Marshal(req.Messages)
+		refusal.Store(string(serialized))
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("no proof")}}, "end_turn", llm.Usage{}, nil
 	}})
-	w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
-	if w.Code != http.StatusAccepted {
+	w := retestRequest(s.startFindingRetest, "POST", fid, `{"tested_version":"v2"}`)
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"tested_version":"v2"`) {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
 	}
 	waitRetestIdle(t, s)
 	f, err := s.m.pg.GetFinding(fid)
-	if err != nil || f.Status != db.FindingFixed || f.Evidence != "original proof" {
-		t.Fatalf("fixed finding=%+v err=%v", f, err)
+	if err != nil || f.Status == db.FindingFixed || f.Evidence != "original proof" {
+		t.Fatalf("finding=%+v err=%v", f, err)
+	}
+	if seen, _ := refusal.Load().(string); !strings.Contains(seen, "proof_traffic_ids") {
+		t.Fatalf("the model did not get the contract error: %s", seen)
 	}
 	// The new manual status is also accepted by the existing update API.
 	w = retestRequest(s.patchFinding, "PATCH", fid, `{"status":"fixed"}`)

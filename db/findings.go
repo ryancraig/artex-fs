@@ -19,7 +19,10 @@ import (
 
 // Finding is a row in the standalone findings table.
 type Finding struct {
-	ExportCaseID          int64
+	ExportCaseID int64
+	// LatestRetest is the last completed retest with a verdict. Only the
+	// report exports set it.
+	LatestRetest          *FindingRetest `json:"-"`
 	ExportMemberIDs       []int64
 	TrafficCount          int
 	EvidenceVersion       int64

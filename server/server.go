@@ -89,6 +89,8 @@ type Server struct {
 	// concurrent messages cannot damage the shared exp<id>-main transcript.
 	chatMu   sync.Mutex
 	chatBusy map[string]bool
+	// retestSlots limits the batch retests that run at the same time.
+	retestSlots chan struct{}
 	// chatCancel holds the cancel func of each conversation run in progress (the
 	// key is convBusyKey). So a manual stop can stop ONLY the agent run of that
 	// session. The code sets and clears it with chatBusy under chatMu. A stop of a
@@ -209,7 +211,8 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, buil
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{}, proxyPoolWake: make(chan struct{}, 1), proxyPoolProbeSem: make(chan struct{}, proxyPoolMaxProbeConcurrency),
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), credentialWake: make(chan struct{}, 1),
+		retestSlots: make(chan struct{}, maxConcurrentRetests)}
 	if _, verr := cueschema.Shared(); verr != nil {
 		log.Fatalf("[schema] compile CUE contracts: %v", verr)
 	}
@@ -504,6 +507,8 @@ func (s *Server) registerTaskArchiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)
 	mux.HandleFunc("POST /api/tasks/{id}/archive", s.queueTaskArchive)
+	mux.HandleFunc("POST /api/tasks/{id}/retests", s.startTaskRetests)
+	mux.HandleFunc("GET /api/tasks/{id}/retests", s.listTaskRetests)
 	mux.HandleFunc("POST /api/tasks/archive/batch", s.queueTaskArchivesBatch)
 	mux.HandleFunc("POST /api/task-archives/{id}/restore", s.queueTaskArchiveRestore)
 	mux.HandleFunc("POST /api/task-archives/restore/batch", s.restoreTaskArchivesBatch)

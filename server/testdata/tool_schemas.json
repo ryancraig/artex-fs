@@ -1308,6 +1308,18 @@
     ],
     "type": "object"
   },
+  "mcp/list_task_retests": {
+    "properties": {
+      "task_id": {
+        "description": "Task id",
+        "type": "string"
+      }
+    },
+    "required": [
+      "task_id"
+    ],
+    "type": "object"
+  },
   "mcp/list_tasks": {
     "properties": {
       "category_id": {
@@ -1349,6 +1361,33 @@
     "properties": {
       "task_id": {
         "description": "Task id",
+        "type": "string"
+      }
+    },
+    "required": [
+      "task_id"
+    ],
+    "type": "object"
+  },
+  "mcp/retest_task_findings": {
+    "properties": {
+      "finding_ids": {
+        "description": "Findings to retest. If absent, each open finding of the task",
+        "items": {
+          "type": "integer"
+        },
+        "type": "array"
+      },
+      "notes": {
+        "description": "Notes for each retest",
+        "type": "string"
+      },
+      "task_id": {
+        "description": "Task id",
+        "type": "string"
+      },
+      "tested_version": {
+        "description": "Version or build of the target under test",
         "type": "string"
       }
     },
@@ -1740,6 +1779,14 @@
         "description": "Markdown: the actual steps, observations, controls and basis for the verdict this time; if it cannot be confirmed, list what was checked and the blocking reason",
         "type": "string"
       },
+      "proof_traffic_ids": {
+        "description": "IDs of the traffic that this retest recorded, as replay_finding_request or the traffic tools give them. A fixed verdict needs at least one",
+        "items": {
+          "description": "The ID of one recorded HTTP exchange",
+          "type": "string"
+        },
+        "type": "array"
+      },
       "summary": {
         "description": "Summary of this retest's verdict",
         "type": "string"
@@ -1807,6 +1854,17 @@
       "evidence",
       "confidence"
     ],
+    "type": "object"
+  },
+  "replay_finding_request": {
+    "properties": {
+      "binding": {
+        "description": "Position of the traffic evidence of the finding. 0 is the first. Default 0",
+        "maximum": 49,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
     "type": "object"
   },
   "report_finding": {

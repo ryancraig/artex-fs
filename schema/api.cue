@@ -129,6 +129,19 @@ package contracts
 	text!: string & !=""
 }
 
+#MCPRetestTaskFindingsInput: {
+	// Task id
+	task_id!: #MCPTaskID
+	// Notes for each retest
+	notes?: string
+	// Version or build of the target under test
+	tested_version?: string
+	// Findings to retest. If absent, each open finding of the task
+	finding_ids?: [...int & >0]
+}
+
+#MCPListTaskRetestsInput: #MCPTaskIDInput
+
 #MCPAddTaskHintInput: {
 	// Task id
 	task_id!: #MCPTaskID

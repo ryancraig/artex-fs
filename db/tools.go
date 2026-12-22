@@ -43,6 +43,17 @@ ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
 	return err
 }
 
+// UpgradeSystemTool sets the description and the schema of a system tool row
+// that still has the built-in description oldDesc. A row that an operator
+// changed stays.
+func (d *DB) UpgradeSystemTool(key, oldDesc, desc string, schema json.RawMessage) error {
+	assert.That(d != nil && d.DB != nil, "DB must not be nil")
+	assert.That(key != "" && oldDesc != "" && desc != "", "key and descriptions must not be empty")
+	_, err := d.execBG(`UPDATE tools SET description=$3, schema=$4::jsonb, updated_at=now()
+WHERE key=$1 AND system AND description=$2`, key, oldDesc, desc, string(schema))
+	return err
+}
+
 // AddAgentToToolBinding binds agentKey to each listed tool when absent.
 func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 	assert.That(d != nil, "DB must not be nil")

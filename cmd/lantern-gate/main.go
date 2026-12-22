@@ -36,6 +36,8 @@ type gateResult struct {
 	Blocking      int      `json:"blocking"`
 	FailOn        []string `json:"fail_on"`
 	MinPOELevel   int      `json:"min_poe_level"`
+	// RequireVerifiedFix echoes the policy rule for proof of repair.
+	RequireVerifiedFix bool `json:"require_verified_fix,omitempty"`
 }
 
 func main() {
@@ -167,7 +169,7 @@ func (r gateRules) count(res *gateResult, f report.EnvelopeFinding) {
 func (r gateRules) result(format string) *gateResult {
 	assert.That(r.policy != nil, "policy must not be nil")
 	assert.That(format != "", "result format must be set")
-	return &gateResult{Format: format, FailOn: r.policy.FailOn, MinPOELevel: r.policy.MinPOELevel}
+	return &gateResult{Format: format, FailOn: r.policy.FailOn, MinPOELevel: r.policy.MinPOELevel, RequireVerifiedFix: r.policy.RequireVerifiedFix}
 }
 
 func readBoundedFile(path string) ([]byte, error) {
@@ -256,11 +258,9 @@ type sarifGateDoc struct {
 			Message struct {
 				Text string `json:"text"`
 			} `json:"message"`
-			PartialFingerprints map[string]string `json:"partialFingerprints"`
-			Suppressions        []struct {
-				Status string `json:"status"`
-			} `json:"suppressions"`
-			Properties map[string]any `json:"properties"`
+			PartialFingerprints map[string]string      `json:"partialFingerprints"`
+			Suppressions        []sarifGateSuppression `json:"suppressions"`
+			Properties          map[string]any         `json:"properties"`
 		} `json:"results"`
 	} `json:"runs"`
 }
@@ -281,14 +281,14 @@ func evaluateSARIF(v *cueschema.Validator, raw []byte, rules gateRules) (gateRes
 	res := rules.result("sarif")
 	for _, run := range doc.Runs {
 		for _, item := range run.Results {
-			if sarifResultSuppressed(item.Suppressions) {
+			f := sarifResultMeta(item.Level, item.RuleID, item.Properties)
+			f.Fingerprint = item.PartialFingerprints["lantern/findingFingerprint/v1"]
+			f.Name = item.Message.Text
+			if sarifResultSuppressed(item.Suppressions, rules.unprovenFix(f)) {
 				res.TotalFindings++
 				res.Suppressed++
 				continue
 			}
-			f := sarifResultMeta(item.Level, item.RuleID, item.Properties)
-			f.Fingerprint = item.PartialFingerprints["lantern/findingFingerprint/v1"]
-			f.Name = item.Message.Text
 			rules.count(res, f)
 		}
 	}
@@ -297,16 +297,33 @@ func evaluateSARIF(v *cueschema.Validator, raw []byte, rules gateRules) (gateRes
 	return *res, nil
 }
 
-func sarifResultSuppressed(list []struct {
-	Status string `json:"status"`
-}) bool {
+// sarifGateSuppression is one suppression of a SARIF result.
+type sarifGateSuppression struct {
+	Status        string `json:"status"`
+	Justification string `json:"justification"`
+}
+
+// sarifResultSuppressed reports whether the result has a suppression with the
+// status accepted. With skipTriage, a suppression that comes from the triage status
+// does not count, so that an unproven fix reaches the policy.
+func sarifResultSuppressed(list []sarifGateSuppression, skipTriage bool) bool {
 	assert.That(len(list) <= maxGateResults, "suppression list exceeds cap")
 	for i := 0; i < len(list) && i < 64; i++ {
+		if skipTriage && strings.HasPrefix(list[i].Justification, report.TriageJustification) {
+			continue
+		}
 		if list[i].Status == "" || list[i].Status == "accepted" {
 			return true
 		}
 	}
 	return false
+}
+
+// unprovenFix reports whether the policy needs proof of repair and the finding
+// says fixed or resolved without it.
+func (r gateRules) unprovenFix(f report.EnvelopeFinding) bool {
+	assert.That(r.policy != nil, "policy must not be nil")
+	return r.policy.RequireVerifiedFix && report.UnprovenFix(f.Status, f.Retest)
 }
 
 func sarifResultMeta(level, ruleID string, props map[string]any) report.EnvelopeFinding {
@@ -324,8 +341,32 @@ func sarifResultMeta(level, ruleID string, props map[string]any) report.Envelope
 	if w, ok := props["weakness"].(string); ok {
 		out.Location.Weakness = w
 	}
+	if st, ok := props["status"].(string); ok {
+		out.Status = strings.ToLower(strings.TrimSpace(st))
+	}
+	out.Retest = sarifRetest(props["retest"])
+	assert.That(out.Retest == nil || out.Retest.Verdict != "", "a read retest record has a verdict")
 	assert.That(out.POELevel >= 0 && out.POELevel <= 3, "POE level must stay in 0..3")
 	return out
+}
+
+// sarifRetest reads the retest record of a SARIF result. A record that does
+// not decode is absent, so it cannot prove a fix.
+func sarifRetest(value any) *report.RetestRecord {
+	if value == nil {
+		return nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	var rec report.RetestRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || !slices.Contains([]string{"reproduced", "fixed", "inconclusive"}, rec.Verdict) {
+		return nil
+	}
+	assert.That(rec.Verdict != "", "a decoded retest record has a verdict")
+	assert.That(len(raw) <= maxGateInputBytes, "a retest record comes from a bounded input")
+	return &rec
 }
 
 // wholeNumber reads a number from decoded JSON. The CUE decoder gives an int for

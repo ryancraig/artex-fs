@@ -185,6 +185,19 @@ import "strings"
 	summary: string & !=""
 	// Markdown: the actual steps, observations, controls and basis for the verdict this time; if it cannot be confirmed, list what was checked and the blocking reason
 	evidence: string & !=""
+	// IDs of the traffic that this retest recorded, as replay_finding_request or the traffic tools give them. A fixed verdict needs at least one
+	proof_traffic_ids?: [...#TrafficID]
+	if verdict == "fixed" {
+		proof_traffic_ids!: [#TrafficID, ...#TrafficID]
+	}
+}
+
+// The ID of one recorded HTTP exchange
+#TrafficID: string & =~"^[0-9A-Za-z._-]{1,64}$"
+
+#ReplayFindingRequestInput: {
+	// Position of the traffic evidence of the finding. 0 is the first. Default 0
+	binding?: int & >=0 & <=49
 }
 
 #NodeDetailInput: {

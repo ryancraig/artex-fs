@@ -25,6 +25,41 @@ const (
 type PolicyGate struct {
 	FailOn      []string `json:"fail_on"`
 	MinPOELevel int      `json:"min_poe_level"`
+	// RequireVerifiedFix makes a fixed or resolved finding count as open,
+	// unless its last retest has the verdict fixed with proof traffic.
+	RequireVerifiedFix bool `json:"require_verified_fix"`
+}
+
+// RetestRecord mirrors CUE #RetestRecord: the last completed retest of a
+// finding.
+type RetestRecord struct {
+	Verdict         string   `json:"verdict"`
+	TestedAt        string   `json:"tested_at"`
+	TestedVersion   string   `json:"tested_version,omitempty"`
+	Summary         string   `json:"summary"`
+	ProofTrafficIDs []string `json:"proof_traffic_ids"`
+	Verified        bool     `json:"verified"`
+}
+
+// NewRetestRecord gives the report record of a retest. It returns nil when the
+// retest has no verdict.
+func NewRetestRecord(r *db.FindingRetest) *RetestRecord {
+	if r == nil || r.Verdict == "" {
+		return nil
+	}
+	rec := &RetestRecord{Verdict: r.Verdict, TestedVersion: strings.TrimSpace(r.TestedVersion),
+		Summary: nz(strings.TrimSpace(r.Summary), r.Verdict), ProofTrafficIDs: r.ProofTrafficIDs, Verified: r.Verified()}
+	if rec.ProofTrafficIDs == nil {
+		rec.ProofTrafficIDs = []string{}
+	}
+	at := r.CreatedAt
+	if r.FinishedAt != nil {
+		at = *r.FinishedAt
+	}
+	rec.TestedAt = normalizeUTC(at).Format(time.RFC3339)
+	assert.That(rec.TestedAt != "", "a retest record has a time")
+	assert.That(!rec.Verified || len(rec.ProofTrafficIDs) > 0, "a verified retest has proof traffic")
+	return rec
 }
 
 // Suppression mirrors CUE #Suppression.
@@ -61,6 +96,7 @@ type EnvelopeFinding struct {
 	Summary      string               `json:"summary"`
 	Evidence     string               `json:"evidence,omitempty"`
 	TrafficCount int                  `json:"traffic_count"`
+	Retest       *RetestRecord        `json:"retest,omitempty"`
 	Assets       []string             `json:"assets,omitempty"`
 	Location     fingerprint.Location `json:"location,omitzero"`
 }
@@ -74,10 +110,11 @@ type SuppressedEnvelopeFinding struct {
 
 // GateSummary records the policy gate result in a PentestReport.
 type GateSummary struct {
-	Passed        bool     `json:"passed"`
-	BlockingCount int      `json:"blocking_count"`
-	FailOn        []string `json:"fail_on"`
-	MinPOELevel   int      `json:"min_poe_level"`
+	Passed             bool     `json:"passed"`
+	BlockingCount      int      `json:"blocking_count"`
+	FailOn             []string `json:"fail_on"`
+	MinPOELevel        int      `json:"min_poe_level"`
+	RequireVerifiedFix bool     `json:"require_verified_fix,omitempty"`
 }
 
 // HTTPIdentity mirrors CUE #HTTPIdentity. UserAgent is empty in browser-pool mode.
@@ -283,11 +320,13 @@ func buildEnvelopeFinding(f *db.Finding, index int) EnvelopeFinding {
 		Summary:      nz(strings.TrimSpace(f.Summary), findingTitle(f)),
 		Evidence:     strings.TrimSpace(f.Evidence),
 		TrafficCount: len(f.TrafficBindings),
+		Retest:       NewRetestRecord(f.LatestRetest),
 		Location:     f.Location,
 	}
 	if ef.ID <= 0 {
 		ef.ID = int64(index + 1)
 	}
+	assert.That(ef.Retest == nil || ef.Retest.ProofTrafficIDs != nil, "the contract needs a proof list, not null")
 	assert.That(ef.ID > 0, "envelope finding ID must be positive")
 	return ef
 }
@@ -324,11 +363,24 @@ func partitionEnvelopeFindings(items []*db.Finding, opts EnvelopeOptions, policy
 }
 
 // BlocksFinding reports whether a finding of a report fails the gate. A closed
-// finding does not fail it.
+// finding does not fail it. With RequireVerifiedFix, a fixed or resolved
+// finding stays open until a retest proves the fix with recorded traffic.
 func (p *PolicyGate) BlocksFinding(f EnvelopeFinding) bool {
 	assert.That(p != nil, "policy gate must not be nil")
 	assert.That(f.POELevel >= 0, "proof level must not be negative")
-	return isOpenFindingStatus(f.Status) && p.Blocks(f.Severity, f.POELevel)
+	open := isOpenFindingStatus(f.Status) || (p.RequireVerifiedFix && UnprovenFix(f.Status, f.Retest))
+	return open && p.Blocks(f.Severity, f.POELevel)
+}
+
+// UnprovenFix reports whether a status says that the issue is gone, but the
+// last retest does not prove the fix with recorded traffic.
+func UnprovenFix(status string, r *RetestRecord) bool {
+	assert.That(r == nil || r.Verdict != "", "a retest record has a verdict")
+	norm := strings.ToLower(strings.TrimSpace(status))
+	if norm != db.FindingFixed && norm != db.FindingResolved {
+		return false
+	}
+	return r == nil || r.Verdict != db.FindingFixed || !r.Verified || len(r.ProofTrafficIDs) == 0
 }
 
 func assemblePentestReport(opts EnvelopeOptions, policy *PolicyGate, now time.Time, parts envelopeParts) PentestReport {
@@ -347,10 +399,11 @@ func assemblePentestReport(opts EnvelopeOptions, policy *PolicyGate, now time.Ti
 		Suppressed:   parts.suppressed,
 		Filtered:     parts.filtered,
 		Gate: GateSummary{
-			Passed:        parts.blocking == 0,
-			BlockingCount: parts.blocking,
-			FailOn:        policy.FailOn,
-			MinPOELevel:   policy.MinPOELevel,
+			Passed:             parts.blocking == 0,
+			BlockingCount:      parts.blocking,
+			FailOn:             policy.FailOn,
+			MinPOELevel:        policy.MinPOELevel,
+			RequireVerifiedFix: policy.RequireVerifiedFix,
 		},
 	}
 	if opts.Attribution != nil && (opts.Attribution.Delegator != "" || opts.Attribution.Actor != "") {

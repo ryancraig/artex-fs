@@ -86,6 +86,11 @@ func (s *Server) mcpReadTools() []mcpTool {
 			Run:         s.mcpExportTaskReport, NoResultContract: true,
 		},
 		{
+			Name: "list_task_retests", Scope: db.APIScopeRead,
+			Description: "List the newest retest of each finding of a task: status, verdict, whether recorded traffic proves the verdict, and the tested version. " + mcpUntrustedNote,
+			Run:         s.mcpListTaskRetests,
+		},
+		{
 			Name: "list_companies", Scope: db.APIScopeRead,
 			Description: "List companies (id, name, asset count, scope rule count). Associate companies with a new task through company_ids; the task's asset scope follows its companies.",
 			Run:         s.mcpListCompanies,
@@ -127,6 +132,12 @@ func (s *Server) mcpWriteTools() []mcpTool {
 			Run: func(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 				return s.mcpControlTask(context.WithoutCancel(ctx), token, in, "resume")
 			},
+		},
+		{
+			Name: "retest_task_findings", Scope: db.APIScopeTaskControl,
+			Description: "Retest the open findings of a task, or the listed finding_ids, in one call. Each finding gets its own retest in the scope and run budget of the task; at most 2 run at the same time. " +
+				"A fixed verdict needs traffic that the retest recorded. Poll with list_task_retests. The retests send real requests to the target and must only be used for authorized targets.",
+			Run: s.mcpRetestTaskFindings,
 		},
 		{
 			Name: "add_task_hint", Scope: db.APIScopeTaskControl,
@@ -697,12 +708,15 @@ func (s *Server) mcpAddTaskHint(ctx context.Context, token *db.APIToken, in json
 	return s.toolAddHint().Call(ctx, forwarded, nil)
 }
 
-func (s *Server) mcpExportTaskSARIF(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+func (s *Server) mcpExportTaskSARIF(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 	t, failure := s.mcpTask(token, in)
 	if t == nil {
 		return failure, nil
 	}
 	fs, err := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID}, nil)
+	if err == nil {
+		err = s.attachLatestRetests(ctx, fs)
+	}
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -722,12 +736,15 @@ func (s *Server) mcpExportTaskSARIF(_ context.Context, token *db.APIToken, in js
 	return actool.Text(string(raw)), nil
 }
 
-func (s *Server) mcpExportTaskReport(_ context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
+func (s *Server) mcpExportTaskReport(ctx context.Context, token *db.APIToken, in json.RawMessage) (actool.Result, error) {
 	t, failure := s.mcpTask(token, in)
 	if t == nil {
 		return failure, nil
 	}
 	fs, err := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID}, nil)
+	if err == nil {
+		err = s.attachLatestRetests(ctx, fs)
+	}
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}

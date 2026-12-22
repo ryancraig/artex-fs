@@ -393,18 +393,18 @@ func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 		return out
 	}
 	read := names(mcpTestReadToken)
-	for _, name := range []string{"list_tasks", "get_task", "get_task_graph", "list_task_findings", "export_task_sarif", "export_task_envelope", "list_companies", "list_task_categories", "list_llm_profiles"} {
+	for _, name := range []string{"list_tasks", "get_task", "get_task_graph", "list_task_findings", "export_task_sarif", "export_task_envelope", "list_task_retests", "list_companies", "list_task_categories", "list_llm_profiles"} {
 		if readOnly, ok := read[name]; !ok || !readOnly {
 			t.Errorf("read token: %s listed=%v readOnly=%v", name, ok, readOnly)
 		}
 	}
-	for _, name := range []string{"spawn_task", "pause_task", "resume_task", "add_task_hint"} {
+	for _, name := range []string{"spawn_task", "pause_task", "resume_task", "add_task_hint", "retest_task_findings"} {
 		if _, ok := read[name]; ok {
 			t.Errorf("read token must not list %s", name)
 		}
 	}
 	full := names(mcpTestFullToken)
-	if len(full) != 13 || full["spawn_task"] || full["pause_task"] {
+	if len(full) != 15 || full["spawn_task"] || full["pause_task"] || full["retest_task_findings"] {
 		t.Fatalf("full token tools=%v", full)
 	}
 	// Nothing that edits tools, skills, MCP servers, files or settings is exposed.
@@ -620,8 +620,8 @@ func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	slices.Sort(names)
 	wantNames := []string{
 		"add_task_hint", "export_task_envelope", "export_task_sarif", "get_task", "get_task_graph",
-		"list_companies", "list_llm_profiles", "list_task_categories", "list_task_findings", "list_tasks",
-		"pause_task", "resume_task", "spawn_task",
+		"list_companies", "list_llm_profiles", "list_task_categories", "list_task_findings", "list_task_retests", "list_tasks",
+		"pause_task", "resume_task", "retest_task_findings", "spawn_task",
 	}
 	if !slices.Equal(names, wantNames) {
 		t.Fatalf("tools = %v, want %v", names, wantNames)

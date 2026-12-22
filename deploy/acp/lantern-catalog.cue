@@ -36,9 +36,11 @@ acp_apis: lantern: {
 		list_companies: capabilities: ["lantern-read"]
 		list_task_categories: capabilities: ["lantern-read"]
 		list_llm_profiles: capabilities: ["lantern-read"]
+		list_task_retests: capabilities: ["lantern-read"]
 		spawn_task: capabilities: ["lantern-create"]
 		pause_task: capabilities: ["lantern-control"]
 		resume_task: capabilities: ["lantern-control"]
 		add_task_hint: capabilities: ["lantern-control"]
+		retest_task_findings: capabilities: ["lantern-control"]
 	}
 }

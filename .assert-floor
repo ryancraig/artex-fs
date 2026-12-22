@@ -54,6 +54,8 @@ server/finding_case_reviews.go 1.54
 server/finding_cases_export.go 2.00
 server/finding_cases.go 1.03
 server/finding_report.go 2.00
+server/finding_retest_batch.go 0.86
+server/finding_retest_proof.go 1.07
 server/finding_retests.go 1.77
 server/findings_groups.go 1.57
 server/finding_traffic_export.go 1.43

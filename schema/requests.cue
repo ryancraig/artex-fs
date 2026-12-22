@@ -309,6 +309,16 @@ package contracts
 
 #StartRetestRequest: {
 	notes?: string
+	// Version or build of the target under test
+	tested_version?: string
+}
+
+#BatchRetestRequest: {
+	notes?: string
+	// Version or build of the target under test
+	tested_version?: string
+	// Findings to retest. If absent, each open finding of the task
+	finding_ids?: [...int & >0]
 }
 
 #TrafficRoleRequest: "" | "baseline" | "proof" | "verification" | "supporting"

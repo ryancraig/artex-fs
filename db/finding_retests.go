@@ -1,11 +1,13 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,9 +35,40 @@ type FindingRetest struct {
 	CreatedAt      time.Time       `json:"created_at"`
 	StartedAt      *time.Time      `json:"started_at"`
 	FinishedAt     *time.Time      `json:"finished_at"`
+	// ProofTrafficIDs holds the traffic that the retest recorded. A fixed
+	// verdict has at least one.
+	ProofTrafficIDs []string `json:"proof_traffic_ids"`
+	// TestedVersion is the version or build of the target under test.
+	TestedVersion string `json:"tested_version,omitempty"`
+	// BatchID names the batch retest of a task that made the retest, if any.
+	BatchID string `json:"batch_id,omitempty"`
 }
 
-const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at`
+// Verified reports whether the retest recorded traffic as proof.
+func (r *FindingRetest) Verified() bool {
+	assert.That(r != nil, "finding retest must not be nil")
+	return r.Status == "completed" && r.Verdict != "" && len(r.ProofTrafficIDs) > 0
+}
+
+// RetestInput holds the values of a new retest.
+type RetestInput struct {
+	Notes         string
+	TestedVersion string
+	BatchID       string
+}
+
+// RetestResult holds the verdict that the retest agent records.
+type RetestResult struct {
+	Verdict         string
+	Summary         string
+	Evidence        string
+	ProofTrafficIDs []string
+}
+
+// maxRetestProof is the largest number of proof traffic IDs of one retest.
+const maxRetestProof = 20
+
+const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at, proof_traffic_ids, tested_version, batch_id`
 
 // ActiveFindingRetest is the compact status payload for active retests.
 type ActiveFindingRetest struct {
@@ -78,16 +111,27 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context) (items []ActiveFindin
 func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 	assert.That(row != nil, "row scanner must not be nil")
 	r := &FindingRetest{}
+	var proof []byte
 	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
-		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
+		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt,
+		&proof, &r.TestedVersion, &r.BatchID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return r, err
+	if err != nil {
+		return nil, err
+	}
+	r.ProofTrafficIDs = []string{}
+	if len(proof) > 0 {
+		if err := json.Unmarshal(proof, &r.ProofTrafficIDs); err != nil {
+			return nil, fmt.Errorf("decode proof traffic of retest %d: %w", r.ID, err)
+		}
+	}
+	return r, nil
 }
 
 // CreateFindingRetest snapshots one finding, creates its retest conversation, and saves the initial prompt.
-func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes string) (*FindingRetest, *Conversation, bool, error) {
+func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, in RetestInput) (*FindingRetest, *Conversation, bool, error) {
 	assert.That(d != nil, "DB must not be nil")
 	assert.That(ctx != nil, "context must not be nil")
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
@@ -105,7 +149,7 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	if err != nil || active != nil {
 		return active, nil, false, err
 	}
-	r, conv, err := insertFindingRetestTx(ctx, tx, findingID, title, notes, snapshot)
+	r, conv, err := insertFindingRetestTx(ctx, tx, findingID, title, in, snapshot)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -135,7 +179,7 @@ func loadRetestSnapshotTx(ctx context.Context, tx *sql.Tx, findingID int64) (tit
 	return title, snapshot, nil
 }
 
-func insertFindingRetestTx(ctx context.Context, tx *sql.Tx, findingID int64, title, notes string, snapshot []byte) (*FindingRetest, *Conversation, error) {
+func insertFindingRetestTx(ctx context.Context, tx *sql.Tx, findingID int64, title string, in RetestInput, snapshot []byte) (*FindingRetest, *Conversation, error) {
 	assert.That(ctx != nil, "context must not be nil")
 	assert.That(tx != nil, "transaction must not be nil")
 	c, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title) VALUES ($1,$2) RETURNING `+convCols,
@@ -143,8 +187,8 @@ func insertFindingRetestTx(ctx context.Context, tx *sql.Tx, findingID int64, tit
 	if err != nil {
 		return nil, nil, err
 	}
-	r, err := scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot) VALUES ($1,$2,$3,$4) RETURNING `+retestCols,
-		findingID, c.ID, strings.TrimSpace(notes), snapshot))
+	r, err := scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot,tested_version,batch_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+retestCols,
+		findingID, c.ID, strings.TrimSpace(in.Notes), snapshot, strings.TrimSpace(in.TestedVersion), strings.TrimSpace(in.BatchID)))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -162,7 +206,10 @@ func insertFindingRetestTx(ctx context.Context, tx *sql.Tx, findingID int64, tit
 // InitialMessage builds the user prompt for a finding retest run.
 func (r *FindingRetest) InitialMessage() string {
 	assert.That(r != nil, "finding retest must not be nil")
-	msg := fmt.Sprintf("Please retest finding #%d. First call get_finding_retest_context to read the original evidence and constraints linked to this conversation, then perform targeted verification, and finally call record_finding_retest_result to save the verdict.", r.FindingID)
+	msg := fmt.Sprintf("Please retest finding #%d. First call get_finding_retest_context to read the original evidence and constraints linked to this conversation. Then call replay_finding_request to send the original request again, and do targeted checks. Finally call record_finding_retest_result to save the verdict with the IDs of the traffic that this retest recorded.", r.FindingID)
+	if r.TestedVersion != "" {
+		msg += "\n\nVersion of the target under test: " + r.TestedVersion
+	}
 	if r.Notes != "" {
 		msg += "\n\nAdditional notes for this retest:\n" + r.Notes
 	}
@@ -235,23 +282,30 @@ func (d *DB) StartFindingRetest(ctx context.Context, id int64) (bool, error) {
 	return n == 1, err
 }
 
-// RecordFindingRetestResult records the retest verdict for an active conversation.
-func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, verdict, summary, evidence string) error {
+// RecordFindingRetestResult records the retest verdict for an active
+// conversation. A fixed verdict needs proof traffic. The caller checks that the
+// traffic exists and that this retest recorded it.
+func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64, in RetestResult) error {
 	assert.That(d != nil, "DB must not be nil")
 	assert.That(ctx != nil, "context must not be nil")
+	verdict := in.Verdict
 	if verdict != "reproduced" && verdict != "fixed" && verdict != "inconclusive" {
 		return errors.New("verdict must be reproduced / fixed / inconclusive")
 	}
-	summary, evidence = strings.TrimSpace(summary), strings.TrimSpace(evidence)
+	summary, evidence := strings.TrimSpace(in.Summary), strings.TrimSpace(in.Evidence)
 	if summary == "" || evidence == "" {
 		return errors.New("summary and evidence must not be empty; if it cannot be confirmed, describe what was actually checked and what blocked it")
 	}
 	if len(summary) > 16000 || len(evidence) > 128000 {
 		return errors.New("retest verdict too long (summary ≤ 16KB, evidence ≤ 128KB)")
 	}
+	proof, err := retestProofJSON(verdict, in.ProofTrafficIDs)
+	if err != nil {
+		return err
+	}
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
-	res, err := d.ExecContext(ctx, `UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4
-	WHERE conversation_id=$1 AND status='running' AND (verdict='' OR (verdict=$2 AND summary=$3 AND evidence=$4))`, conversationID, verdict, summary, evidence)
+	res, err := d.ExecContext(ctx, `UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4,proof_traffic_ids=$5::jsonb
+	WHERE conversation_id=$1 AND status='running' AND (verdict='' OR (verdict=$2 AND summary=$3 AND evidence=$4 AND proof_traffic_ids=$5::jsonb))`, conversationID, verdict, summary, evidence, string(proof))
 	if err != nil {
 		return err
 	}
@@ -263,6 +317,27 @@ func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64
 		return ErrRetestNotRunning
 	}
 	return nil
+}
+
+// retestProofJSON checks the proof traffic IDs of a verdict and encodes them.
+// A fixed verdict needs at least one.
+func retestProofJSON(verdict string, ids []string) ([]byte, error) {
+	assert.That(verdict != "", "verdict must not be empty")
+	clean := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || slices.Contains(clean, id) {
+			continue
+		}
+		clean = append(clean, id)
+	}
+	if len(clean) > maxRetestProof {
+		return nil, fmt.Errorf("a retest has at most %d proof traffic IDs", maxRetestProof)
+	}
+	if verdict == "fixed" && len(clean) == 0 {
+		return nil, errors.New("a fixed verdict needs proof: give the IDs of the traffic that this retest recorded (replay_finding_request returns one)")
+	}
+	return json.Marshal(clean)
 }
 
 // FinishFindingRetest finalizes a retest and marks the finding fixed on a fixed verdict.
@@ -312,4 +387,101 @@ func (d *DB) RecoverFindingRetests() error {
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	_, err := d.execBG(`UPDATE finding_retests SET status='stopped', error='Service restarted and the retest was interrupted; please start it again', finished_at=now() WHERE status IN ('pending','running')`)
 	return err
+}
+
+// OpenTaskFindingIDs returns the IDs of the open findings of a task, oldest
+// first. A finding is open when its status is pending, in_progress or
+// confirmed.
+func (d *DB) OpenTaskFindingIDs(ctx context.Context, taskID int64) (ids []int64, err error) {
+	assert.That(d != nil && d.DB != nil, "DB must not be nil")
+	assert.That(ctx != nil && taskID > 0, "context and task id must be valid")
+	rows, err := d.QueryContext(ctx, `SELECT id FROM findings WHERE task_id=$1
+	AND status IN ('pending','in_progress','confirmed') ORDER BY id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	ids = []int64{}
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// LatestFindingRetests returns the last completed retest with a verdict of
+// each finding in ids. A finding without one is not in the map.
+func (d *DB) LatestFindingRetests(ctx context.Context, ids []int64) (map[int64]*FindingRetest, error) {
+	assert.That(d != nil && d.DB != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	out := map[int64]*FindingRetest{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	err = d.collectRetests(ctx, out, `SELECT DISTINCT ON (finding_id) `+retestCols+` FROM finding_retests
+	WHERE finding_id IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint) AND status='completed' AND verdict<>''
+	ORDER BY finding_id, finished_at DESC NULLS LAST, id DESC`, string(raw))
+	return out, err
+}
+
+// TaskRetests returns the newest retest of each finding of a task, in any
+// status.
+func (d *DB) TaskRetests(ctx context.Context, taskID int64) ([]*FindingRetest, error) {
+	assert.That(d != nil && d.DB != nil, "DB must not be nil")
+	assert.That(ctx != nil && taskID > 0, "context and task id must be valid")
+	byFinding := map[int64]*FindingRetest{}
+	err := d.collectRetests(ctx, byFinding, `SELECT DISTINCT ON (r.finding_id) `+prefixedRetestCols("r")+` FROM finding_retests r
+	JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1 ORDER BY r.finding_id, r.id DESC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*FindingRetest, 0, len(byFinding))
+	for _, r := range byFinding {
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b *FindingRetest) int { return cmp.Compare(a.FindingID, b.FindingID) })
+	return out, nil
+}
+
+// collectRetests runs query and keeps each retest by finding ID.
+func (d *DB) collectRetests(ctx context.Context, out map[int64]*FindingRetest, query string, args ...any) (err error) {
+	assert.That(out != nil && query != "", "result map and query must be set")
+	rows, err := d.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		r, scanErr := scanRetest(rows)
+		if scanErr != nil {
+			return scanErr
+		}
+		out[r.FindingID] = r
+	}
+	return rows.Err()
+}
+
+// prefixedRetestCols gives retestCols with a table alias.
+func prefixedRetestCols(alias string) string {
+	assert.That(alias != "", "alias must not be empty")
+	parts := strings.Split(retestCols, ", ")
+	for i := range parts {
+		parts[i] = alias + "." + parts[i]
+	}
+	return strings.Join(parts, ", ")
 }

@@ -768,7 +768,7 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	t.Cleanup(func() { cleanupExec(d, `DELETE FROM notification_events WHERE finding_id=$1`, f.FindingID) })
 
 	// Create a retest record and push it straight to the finished state.
-	rt, _, _, err := d.CreateFindingRetest(ctx, f.FindingID, "re-verify")
+	rt, _, _, err := d.CreateFindingRetest(ctx, f.FindingID, RetestInput{Notes: "re-verify"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -779,7 +779,7 @@ func TestFinishFindingRetestEmitsStatusChange(t *testing.T) {
 	if ok, startErr := d.StartFindingRetest(ctx, rt.ID); startErr != nil || !ok {
 		t.Fatalf("failed to start retest: ok=%v err=%v", ok, startErr)
 	}
-	if err = d.RecordFindingRetestResult(ctx, *rt.ConversationID, "fixed", "fixed", "evidence"); err != nil {
+	if err = d.RecordFindingRetestResult(ctx, *rt.ConversationID, RetestResult{Verdict: "fixed", Summary: "fixed", Evidence: "evidence", ProofTrafficIDs: testProof}); err != nil {
 		t.Fatal(err)
 	}
 	if err = d.FinishFindingRetest(rt.ID, "completed", ""); err != nil {

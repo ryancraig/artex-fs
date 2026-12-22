@@ -73,6 +73,13 @@ func (s *Server) validateFindingRetestReady(pg *db.DB, id int64) (status int, ms
 	if f == nil {
 		return 404, "finding not found"
 	}
+	return s.retestAgentReady(pg)
+}
+
+// retestAgentReady checks that the retest agent, its tools and a model are
+// ready.
+func (s *Server) retestAgentReady(pg *db.DB) (status int, msg string) {
+	assert.That(s != nil && pg != nil, "server and database must not be nil")
 	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
 	if err != nil {
 		return 500, err.Error()
@@ -80,7 +87,7 @@ func (s *Server) validateFindingRetestReady(pg *db.DB, id int64) (status int, ms
 	if a == nil || !a.Enabled {
 		return 409, "finding retest agent not found or not enabled; configure retester in Agent management"
 	}
-	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+	for _, key := range retestToolKeys() {
 		t, toolErr := pg.GetTool(key)
 		if toolErr != nil {
 			return 500, toolErr.Error()
@@ -111,7 +118,8 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Notes string `json:"notes"`
+		Notes         string `json:"notes"`
+		TestedVersion string `json:"tested_version"`
 	}
 	if !decodeConversationRequest(w, r, "#StartRetestRequest", &req) {
 		return
@@ -125,7 +133,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
-	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
+	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, db.RetestInput{Notes: req.Notes, TestedVersion: req.TestedVersion})
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 404, "finding not found")
 		return
@@ -135,6 +143,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if created {
+		assert.That(conv != nil, "a new retest has a conversation")
 		busyKey := s.convBusyKey(conv.ID)
 		s.chatMu.Lock()
 		s.chatBusy[busyKey] = true
@@ -147,6 +156,40 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	}
 	assert.That(retest != nil, "retest record must not be nil")
 	writeJSON(w, code, map[string]any{"retest": retest, "created": created})
+}
+
+// recordRetestResult is the run function of record_finding_retest_result. It
+// checks the proof traffic before it saves the verdict.
+func (s *Server) recordRetestResult(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	assert.That(s != nil && ctx != nil, "server and context must not be nil")
+	var a struct {
+		Verdict         string   `json:"verdict"`
+		Summary         string   `json:"summary"`
+		Evidence        string   `json:"evidence"`
+		ProofTrafficIDs []string `json:"proof_traffic_ids"`
+	}
+	if err := json.Unmarshal(in, &a); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	assert.That(a.Verdict != "", "the tool contract gives a verdict")
+	r, err := s.activeRetest(ctx)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	assert.That(r.StartedAt != nil, "a running retest has a start time")
+	if err = s.checkRetestProof(ctx, r, a.ProofTrafficIDs); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	result := db.RetestResult{Verdict: a.Verdict, Summary: a.Summary, Evidence: a.Evidence, ProofTrafficIDs: a.ProofTrafficIDs}
+	if err = s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), result); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict, "proof_traffic_ids": a.ProofTrafficIDs})
+}
+
+// retestToolKeys lists the tools that the retest agent needs.
+func retestToolKeys() []string {
+	return []string{"get_finding_retest_context", "replay_finding_request", "record_finding_retest_result"}
 }
 
 // findingRetestTools returns retest tools bound to the server conversation context.
@@ -177,23 +220,15 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"retest": r, "current_constraints": constraints})
 			}),
-		wrTool("record_finding_retest_result", "Save the single verdict for the current retest session; the original finding evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the finding status to fixed; other verdicts keep the original status. You must provide evidence from the checks actually performed this time; if it cannot be confirmed, state the blocking reason.",
-			func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-				var a struct {
-					Verdict  string `json:"verdict"`
-					Summary  string `json:"summary"`
-					Evidence string `json:"evidence"`
-				}
-				if err := json.Unmarshal(in, &a); err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				if err := s.m.pg.RecordFindingRetestResult(ctx, intercept.ConvIDFromContext(ctx), a.Verdict, a.Summary, a.Evidence); err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
-			}),
+		wrTool("replay_finding_request", "Send the original request of the finding again through the recording proxy, in the scope of the task. Returns the status, a preview of the response and traffic_id, the ID of the exchange that this retest recorded. Use traffic_id as proof in record_finding_retest_result. binding selects the traffic evidence of the finding; 0 is the first.",
+			s.replayFindingRequest),
+		wrTool("record_finding_retest_result", "Save the single verdict for the current retest session; the original finding evidence and report stay unchanged. Give proof_traffic_ids: the IDs of the traffic that this retest recorded. A fixed verdict needs at least one, and the system checks that this retest recorded it. When the session ends successfully with a fixed verdict, the system sets the finding status to fixed; other verdicts keep the original status. If it cannot be confirmed, state the blocking reason.",
+			s.recordRetestResult),
 	}
-	assert.That(len(tools) == 2, "the retest agent must have two tools")
+	assert.That(len(tools) == len(retestToolKeys()), "the retest agent must have one tool for each key")
+	for i, key := range retestToolKeys() {
+		assert.That(tools[i].Name() == key, "the retest tools follow the order of their keys")
+	}
 	return tools
 }
 
@@ -223,7 +258,10 @@ func (s *Server) seedFindingRetester(ctx context.Context) error {
 		return err
 	}
 	if done == "true" {
-		return nil
+		if upgradeErr := upgradeRetesterPrompt(ctx, tx); upgradeErr != nil {
+			return upgradeErr
+		}
+		return tx.Commit()
 	}
 	if seedErr := seedFindingRetesterAgent(ctx, tx); seedErr != nil {
 		return seedErr
@@ -250,9 +288,19 @@ func (s *Server) seedFindingRetestTools() error {
 		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
 			return err
 		}
+		if t.Name() == "record_finding_retest_result" {
+			if err := s.m.pg.UpgradeSystemTool(t.Name(), recordRetestDescriptionV1, t.Description(), schema); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
+
+// recordRetestDescriptionV1 is the first built-in description of
+// record_finding_retest_result. A row that still has it gets the current
+// description and schema, which add the proof traffic.
+const recordRetestDescriptionV1 = "Save the single verdict for the current retest session; the original finding evidence and report stay unchanged. When the session ends successfully with a fixed verdict, the system automatically sets the finding status to fixed; other verdicts keep the original status. You must provide evidence from the checks actually performed this time; if it cannot be confirmed, state the blocking reason."
 
 // seedFindingRetesterAgent adds the retest agent and its first prompt when the agent does not exist.
 func seedFindingRetesterAgent(ctx context.Context, tx *sql.Tx) error {
@@ -276,6 +324,32 @@ func seedFindingRetesterAgent(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	return nil
+}
+
+// upgradeRetesterPrompt replaces the first built-in prompt of the retest agent
+// with the current one. A prompt that an operator changed stays.
+func upgradeRetesterPrompt(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	var agentID int64
+	var text string
+	err := tx.QueryRowContext(ctx, `SELECT a.id, p.template_text FROM agents a
+	JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.key=$1`, db.FindingRetestAgentKey).Scan(&agentID, &text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || text != agent.RetesterPromptV1 {
+		return err
+	}
+	assert.That(agentID > 0, "the agents table gives a positive id")
+	assert.That(agent.RetesterDefaultPrompt != agent.RetesterPromptV1, "the upgrade changes the prompt")
+	var pid int64
+	if insertErr := tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+	SELECT $1, COALESCE(MAX(version),0)+1, $2, 'Built-in default: replay and proof traffic', 'system' FROM agent_prompts WHERE agent_id=$1
+	RETURNING id`, agentID, agent.RetesterDefaultPrompt).Scan(&pid); insertErr != nil {
+		return insertErr
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID)
+	return err
 }
 
 func (s *Server) finishRetest(id int64, status, reason string) {

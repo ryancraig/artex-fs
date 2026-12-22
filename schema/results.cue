@@ -94,6 +94,32 @@ _taskRow: {
 	warning?: string
 }
 
+// One retest of a batch
+#MCPRetestRow: {
+	retest_id!:      int & >0
+	finding_id!:     int & >0
+	status!:         "pending" | "running" | "completed" | "failed" | "stopped"
+	verdict?:        "" | #RetestVerdict
+	verified?:       bool
+	tested_version?: string
+	error?:          string
+}
+
+#MCPRetestTaskFindingsResult: {
+	task_id!:  string & =~"^[1-9][0-9]*$"
+	batch_id!: string & !=""
+	queued!: [...#MCPRetestRow]
+	skipped!: [...{
+		finding_id!: int & >0
+		reason!:     string & !=""
+	}]
+}
+
+#MCPListTaskRetestsResult: {
+	task_id!: string & =~"^[1-9][0-9]*$"
+	retests!: [...#MCPRetestRow]
+}
+
 #MCPSpawnTaskResult:  #MCPTaskStateResult
 #MCPPauseTaskResult:  #MCPTaskStateResult
 #MCPResumeTaskResult: #MCPTaskStateResult
