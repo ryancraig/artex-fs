@@ -20,7 +20,7 @@ import (
 
 // ensureReporterAgent creates the reporter agent that seedFindingCaseTools binds
 // its tools to. These tests build the server without the startup seeds, so an
-// isolated test database has no such agent and the seeding would return early.
+// isolated test database has no such agent. Without it, seedFindingCaseTools returns early.
 func ensureReporterAgent(t *testing.T, pg *db.DB) {
 	t.Helper()
 	existing, err := pg.GetAgentByKey("reporter")
@@ -186,7 +186,7 @@ func checkFindingCaseRefreshKeepsUnbinding(t *testing.T, s *Server) {
 			t.Fatal(err)
 		}
 	}
-	// A refresh retry must not replay a completed legacy binding migration.
+	// A refresh retry must not migrate the legacy bindings a second time.
 	if err := pg.SetSetting("finding_case_tools_v4_auto_merge", "false"); err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func prepareFindingCaseGroupedTraffic(t *testing.T, s *Server, req func(string, 
 	if updateErr := s.m.pg.UpdateFindingCaseReport(ctx, cid, c.Version, "orders", "unified complete script", "high", "verified impact"); updateErr != nil {
 		t.Fatal(updateErr)
 	}
-	// A binding note is evidence too: changing it makes the aggregate report stale.
+	// A binding note is evidence too: a change to it makes the aggregate report stale.
 	list, err := s.m.pg.GetFindingTraffic(ctx, findingID)
 	if err != nil {
 		t.Fatal(err)

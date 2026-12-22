@@ -52,8 +52,8 @@ func TestResolveRetryFromGlobal(t *testing.T) {
 	}
 }
 
-// A profile override wins field by field: the pinned count replaces the global
-// one, while the interval it left alone still comes from the global policy.
+// A profile override wins field by field. The pinned count replaces the global
+// one. The interval that the override does not set still comes from the global policy.
 func TestResolveRetryProfileOverridesPerField(t *testing.T) {
 	pol := db.LLMRetryPolicy{
 		Connect: db.RetryRule{Attempts: 5, IntervalMS: 2000},
@@ -72,8 +72,8 @@ func TestResolveRetryProfileOverridesPerField(t *testing.T) {
 	}
 }
 
-// -1 turns the same-provider layer off entirely (0 retries), rather than being
-// mistaken for "unset".
+// -1 turns the same-provider layer off entirely (0 retries). The code must not
+// read it as "unset".
 func TestSameProviderRetryDisabled(t *testing.T) {
 	retries, _ := sameProviderRetryPolicy(agent.RetryConfig{StreamAttempts: -1})
 	if retries != 0 {
@@ -81,8 +81,8 @@ func TestSameProviderRetryDisabled(t *testing.T) {
 	}
 }
 
-// Values beyond the sane range are clamped on the way into the DB, so a hostile
-// or fat-fingered payload can't park a worker for a day.
+// The code clamps values beyond the sane range before it writes them to the DB.
+// So a hostile or fat-fingered payload can't park a worker for a day.
 func TestRetryRuleClamp(t *testing.T) {
 	pol := db.LLMRetryPolicy{
 		Connect: db.RetryRule{Attempts: -50, IntervalMS: -1},

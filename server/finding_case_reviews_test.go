@@ -79,7 +79,7 @@ func TestUnifiedFindingReportRejectsIncompleteAndTruncated(t *testing.T) {
 			t.Fatal("incomplete report accepted")
 		}
 	}
-	// Section labels appearing inside a script are not real report sections.
+	// Section labels that appear inside a script are not real report sections.
 	if err := validateUnifiedFindingReport("## Overview\ntext\n```bash\n" + completeFindingReviewReport + "\n```"); err == nil {
 		t.Fatal("script comments counted as sections")
 	}
@@ -154,7 +154,7 @@ func TestFindingCaseReviewProtectsOriginalToolWrites(t *testing.T) {
 	if after.Report != original.Report || after.EvidenceVersion != original.EvidenceVersion || after.Status != original.Status || after.Severity != original.Severity {
 		t.Fatal("original changed")
 	}
-	// Normal reporting is still able to write its own standalone report.
+	// The normal report path can still write its own standalone report.
 	workflowCall(t, context.Background(), s.toolUpdateFindingReport(), map[string]any{"finding_id": f.NodeID, "report": "normal report", "evidence_version": original.EvidenceVersion}, false)
 }
 

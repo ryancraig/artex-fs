@@ -39,7 +39,7 @@ func manualScheduleTask(t *testing.T, s *Server) *Task {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Avoid bootstrapping real agent work; this is an existing paused task.
+	// Do not start real agent work: the test makes this task a paused task that ran before.
 	task.updateLifecycle(func(state *taskLifecycleState) { state.FirstRunAt = 1 })
 	t.Cleanup(func() { g3DeleteTask(t, s.m, task.ID) })
 	return task
@@ -60,8 +60,8 @@ func manualSchedulePlan(t *testing.T, s *Server, tasks ...*Task) *db.TaskSchedul
 	return plan
 }
 
-// Admission uses the real clock. Verify it wrote a live override, then freeze
-// just its deadline so calendar ticks can exercise exact boundaries on any date.
+// The scheduler admits the task with the real clock. Make sure that it wrote a live
+// override. Then freeze only its deadline, so calendar ticks can test exact boundaries on any date.
 func freezeManualScheduleDeadline(t *testing.T, s *Server, task *Task) {
 	t.Helper()
 	var until time.Time
@@ -162,7 +162,7 @@ func TestCalendarManualResumePreservesFIFO(t *testing.T) {
 	if state.Paused || !state.Queued {
 		t.Fatalf("calendar removed manually resumed task from FIFO: %+v", state)
 	}
-	// Promotion uses ordinary admission, which must preserve the override.
+	// To promote the task, the scheduler admits it in the usual way. This must keep the override.
 	if err := s.m.ApplyTaskPause(holder.ID); err != nil {
 		t.Fatal(err)
 	}

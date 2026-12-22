@@ -15,9 +15,9 @@ import (
 	"github.com/infrashift/lantern/llmrec"
 )
 
-// Full chain against a real PG: Recorder → norma provider → capturing transport
-// → llm_records. The unit tests cover each hop; this proves the raw bodies
-// actually survive all the way into the row an operator opens when debugging.
+// Full chain against a real PG: Recorder → norma provider → capture transport
+// → llm_records. The unit tests cover each hop. This test proves that the raw bodies
+// actually get all the way into the row that an operator opens to debug a problem.
 func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -36,8 +36,8 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		`event: content_block_delta`,
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"probing"}}`,
 		``,
-		// A tool_use block: the normalized response body drops these entirely, so
-		// its presence in raw_response is the whole point of the feature.
+		// A tool_use block: the normalized response body drops these entirely.
+		// The feature exists to keep this block in raw_response.
 		`event: content_block_start`,
 		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_raw","name":"bash"}}`,
 		``,
@@ -66,9 +66,9 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	const session = "exp999999-rawtest"
 	rec := llmrec.Wrap(inner, pg, cfg.Model, "raw-test-profile", "", "", llmrec.StaticToggle(true))
 
-	// Clean up whatever this test writes, whether or not it passes. Must be a
-	// defer registered after `defer m.Close()` (LIFO puts it first) — a
-	// t.Cleanup would run after the manager already closed the pool.
+	// Clean up whatever this test writes, whether or not it passes. This must be a
+	// defer registered after `defer m.Close()` (LIFO puts it first). A
+	// t.Cleanup runs after the manager closes the pool, which is too late.
 	defer func() {
 		if _, delErr := pg.ExecContext(context.Background(), `DELETE FROM llm_records WHERE session_id = $1`, session); delErr != nil {
 			t.Logf("cleanup: %v", delErr)

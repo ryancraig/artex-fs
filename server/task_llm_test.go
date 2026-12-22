@@ -85,9 +85,9 @@ func (h taskLLMStreamHooks) reportTransition(selection taskLLMSelection, transit
 	}
 }
 
-// flakyThenOKProvider fails its first failCount stream attempts pre-commit
-// (emitting only a non-committing SEMessageStart before the error, mirroring a
-// gateway that returns 200 then drops), then serves okEvents.
+// flakyThenOKProvider fails its first failCount stream tries pre-commit, then serves
+// okEvents. Before each error it emits only a SEMessageStart that does not commit.
+// This copies a gateway that returns 200 and then drops the connection.
 type flakyThenOKProvider struct {
 	failCount int
 	failErr   error
@@ -547,12 +547,12 @@ func TestTaskLLMRuntimeErrorSkipsWorkerReplay(t *testing.T) {
 	}
 }
 
-// A transient pre-commit stream failure (200-then-drop / overloaded / 5xx) is
-// retried on the SAME provider, without switching profiles, and succeeds once the
-// blip clears — instead of surfacing as a model_error.
+// The task LLM retries a transient pre-commit stream failure (200-then-drop /
+// overloaded / 5xx) on the SAME provider. It does not switch profiles. It succeeds
+// after the blip clears, and the failure does not become a model_error.
 func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 	provider := &flakyThenOKProvider{
-		failCount: 2, // fail twice, succeed on the 3rd attempt (initial + 2 retries)
+		failCount: 2, // fail twice, succeed on the 3rd try (initial + 2 retries)
 		failErr:   errors.New("anthropic: overloaded_error"),
 		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
 	}
@@ -581,8 +581,8 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 	}
 }
 
-// Once retries are exhausted, the transient error is surfaced (becoming a
-// model_error upstream) after exactly sameProviderStreamRetries+1 attempts.
+// When no retries remain, the stream returns the transient error (it becomes a
+// model_error upstream) after exactly sameProviderStreamRetries+1 tries.
 func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	provider := &flakyThenOKProvider{
 		failCount: 99, // never recovers
@@ -605,8 +605,8 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	}
 }
 
-// A deterministic 4xx rejection is NOT retried on the same provider — replaying
-// the identical request everywhere fails the same way.
+// The stream does NOT retry a deterministic 4xx error on the same provider. The
+// same request fails the same way on each try.
 func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 	provider := &flakyThenOKProvider{
 		failCount: 99,
@@ -660,8 +660,8 @@ func TestResolvedTaskStatusKeepsExhaustedStartedTaskRunning(t *testing.T) {
 	}
 }
 
-// A role with no Agent binding falls through to the task chain, then to global —
-// and an exhausted chain stays a hard stop instead of silently borrowing global.
+// A role with no Agent binding falls through to the task chain, then to global.
+// An exhausted chain stays a hard stop. It does not silently use global instead.
 func TestTaskRuntimeAvailableUnboundRoleFollowsChainThenGlobal(t *testing.T) {
 	t.Parallel()
 	// A nil pg means effectiveProfileForAgent finds no binding for any role, so
@@ -751,7 +751,7 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		t.Fatal(err)
 	}
 	// A defer runs before the deferred close of m. The test deletes the
-	// profile itself, so the cleanup accepts a missing profile.
+	// profile itself, so the cleanup accepts that the profile is not there.
 	defer func() {
 		deleteTaskForTest(t, m, task.ID)
 		g1CleanupDeleteProfile(t, m.pg, profileID)
@@ -776,8 +776,8 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		t.Fatal(setErr)
 	}
 
-	// Removing the final explicit entry restores the legacy/global fallback. The
-	// post-delete sync must reopen only quota-blocked work without unpausing it.
+	// When the test removes the final explicit entry, the legacy/global fallback comes back.
+	// The post-delete sync must reopen only quota-blocked work, and must not unpause it.
 	if deleteErr := m.pg.DeleteProfile(profileID); deleteErr != nil {
 		t.Fatal(deleteErr)
 	}

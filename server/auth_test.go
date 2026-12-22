@@ -11,12 +11,12 @@ import (
 	"testing"
 )
 
-// GetSetting's return values for "key does not exist" and "read failed" differ only in
-// the error: value is the empty string in both cases. Once a password-related handler
-// treats the error as "no password set yet", it leaves the init entry point wide open
-// during database flakiness: authInit lets an unauthenticated request overwrite the
-// existing admin password, and authStatus sends the frontend straight to /setup to do
-// exactly that.
+// GetSetting returns the empty string for "key does not exist" and for "read failed".
+// Only the error is different. If a password handler treats the error as
+// "no password set yet", the init entry point is wide open when the database fails.
+// Then authInit lets an unauthenticated request overwrite the current admin
+// password. Also, authStatus sends the frontend directly to /setup to do
+// that.
 //
 // These two tests close the handler's connection pool to force a read failure and
 // assert that both places fail closed.

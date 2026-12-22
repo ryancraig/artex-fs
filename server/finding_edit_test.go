@@ -122,7 +122,7 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 		t.Fatalf("unexpected patched dto: %+v", dto)
 	}
 
-	// Clearing remark to empty string persists cleanly.
+	// A patch that sets a blank remark clears it and persists cleanly.
 	w = patch(idStr, `{"remark":"   "}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("clear remark: want 200 got %d %s", w.Code, w.Body.String())

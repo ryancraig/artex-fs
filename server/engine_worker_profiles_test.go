@@ -10,8 +10,8 @@ import (
 	"github.com/infrashift/lantern/db"
 )
 
-// Issue #141: saving a different pool profile must replace a running task's
-// pinned worker even when the slot name and pool size do not change.
+// Issue #141: if the operator saves a different pool profile, the server must replace
+// the pinned worker of a running task. This applies also when the slot name and pool size do not change.
 func TestWorkerPoolProfileHotReload(t *testing.T) {
 	for _, unavailable := range []bool{true, false} {
 		t.Run(fmt.Sprintf("old_profile_unavailable=%t", unavailable), func(t *testing.T) {
@@ -46,7 +46,7 @@ func g2WorkerProfileHotReloadCase(t *testing.T, unavailable bool) {
 		taskAgents: map[string]*taskAgentBundle{task.ID: {pinnedWorkers: map[int64]*agent.Worker{}}},
 	}
 	// The unavailable fixture has no usable credentials and no cached
-	// provider; workerForTaskSlot must reject it without claiming work.
+	// provider. workerForTaskSlot must reject it and must not claim work.
 	if !unavailable {
 		s.provByProfile[oldID] = &provEntry{prov: oldProvider, cfg: agent.Config{Model: "old-model"}}
 	}

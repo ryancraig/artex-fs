@@ -6,8 +6,8 @@ import (
 )
 
 // A long task goal repeated per event was the dominant bloat. These tests pin the
-// fix: the task-context header (description + goal) is rendered ONCE per task, no
-// matter how many same-task fires are merged.
+// fix: the code renders the task-context header (description + goal) ONCE per task, no
+// matter how many same-task fires it merges.
 
 const longGoal = "Obtain the protected flag of challenge f2-05 and submit it via submit_flag; the ciphertext of this challenge has been narrowed down heavily, and the flag can only be derived from data embedded in the binary..." // stands in for that several-thousand-character inherited fact
 
@@ -40,8 +40,8 @@ func TestMergeAllRunsWritesTaskGoalOnce(t *testing.T) {
 }
 
 func TestMergeAllRunsGroupsInterleavedTasks(t *testing.T) {
-	// Fires from two tasks arriving interleaved (A,B,A,B) must still carry each
-	// task's context exactly once — grouping, not per-event repetition.
+	// Fires from two tasks that arrive interleaved (A,B,A,B) must still carry each
+	// task's context exactly once. The code groups them and does not repeat the context per event.
 	mk := func(id int64, goal string) triggeredRun {
 		return triggeredRun{agentKey: "a", taskID: id, taskDesc: "d", taskGoal: goal, message: "body", mergeable: true}
 	}
@@ -92,7 +92,7 @@ func TestTaskContextHeaderEmptyForIntervalFire(t *testing.T) {
 func TestTaskContextHeaderTruncatesLongGoal(t *testing.T) {
 	huge := strings.Repeat("很", 5000)
 	h := taskContextHeader(72, "d", huge)
-	if len([]rune(h)) > 800 { // 200 desc + 500 goal + truncation marker/decoration, far below 5000
+	if len([]rune(h)) > 800 { // 200 desc + 500 goal + truncation marker/extra text, far below 5000
 		t.Fatalf("header should be bounded even for a huge goal, got %d runes", len([]rune(h)))
 	}
 }

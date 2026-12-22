@@ -16,7 +16,7 @@ import (
 func TestRenderTemplateCommand(t *testing.T) {
 	// command: string params shell-quoted; array → JSON (also quoted).
 	got := renderTemplate("nmap -p {ports} {target}", map[string]any{
-		"target": "10.0.0.1; rm -rf /", // injection attempt → must be single-quoted
+		"target": "10.0.0.1; rm -rf /", // command injection → must be single-quoted
 		"ports":  []any{80.0, 443.0},
 	}, true)
 	if !strings.Contains(got, `'10.0.0.1; rm -rf /'`) {
@@ -31,7 +31,7 @@ func TestRenderTemplateCommand(t *testing.T) {
 }
 
 func TestRenderTemplateHTTP(t *testing.T) {
-	// http: no shell quotes — raw substitution into url/body.
+	// http: no shell quotes. The template puts the raw values into url/body.
 	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, false)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
@@ -87,9 +87,9 @@ func TestShellQuote(t *testing.T) {
 	}
 }
 
-// TestExecPython runs a real Python script end-to-end: it must read params from
-// stdin JSON and the mirrored env var, then print — verifying the whole script
-// param-passing path. Skips if no python3.
+// TestExecPython runs a real Python script end-to-end. The script must read params
+// from stdin JSON and the mirrored env var, then print. This checks the full path
+// that passes params to a script. The test skips if there is no python3.
 func TestExecPython(t *testing.T) {
 	interp, err := exec.LookPath("python3")
 	if err != nil {
@@ -114,9 +114,9 @@ print("port=" + str(a["port"]))
 	}
 }
 
-// TestRunHTTPTool functionally exercises the http executor against a local server:
-// method/url/header/body templates are rendered from params, the request is sent,
-// and the response status+body are returned. No recording proxy → s.m untouched.
+// TestRunHTTPTool runs the http executor against a local server. The executor
+// renders the method/url/header/body templates from params, sends the request,
+// and returns the response status+body. No recording proxy → s.m untouched.
 func TestRunHTTPTool(t *testing.T) {
 	var gotMethod, gotAuth, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,8 +178,8 @@ func TestDetectPython(t *testing.T) {
 }
 
 // The http tool must truncate an oversized response through norma's Capture, the
-// same valve every other tool uses — a session with no OutputDir falls back to a
-// head+tail cut, so a body far past the default cap comes back shortened.
+// same valve that every other tool uses. A session with no OutputDir falls back to a
+// head+tail cut, so a body far past the default cap comes back shorter.
 func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	big := strings.Repeat("x", 40000) // past Capture's 30000 default
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

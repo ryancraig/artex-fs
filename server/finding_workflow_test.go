@@ -86,7 +86,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	}
 	checkFindingWorkflowBadHint(ctx, t, s, task, report, notices)
 	checkFindingWorkflowChildTask(ctx, t, s, *f.TaskID, bind, input, recorded.FindingID)
-	// Existing, already assembled tools must honor a later switch-off.
+	// Tools that the server already assembled must obey a later switch-off.
 	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":false}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
 	}
@@ -244,8 +244,8 @@ func checkFindingWorkflowChildTask(ctx context.Context, t *testing.T, s *Server,
 // still saves a finding when the binding is off.
 func checkFindingWorkflowReportsWhenOff(ctx context.Context, t *testing.T, report actool.CoreTool, hintID int64, notices *findingNoticeCounter) {
 	t.Helper()
-	// Turning binding off must still save a confirmed finding from an already
-	// assembled tool, even if the model sends the old optional evidence fields.
+	// If the operator turns binding off, a tool that the server already assembled must still save
+	// a confirmed finding. This is also true if the model sends the old optional evidence fields.
 	offResult := workflowCall(t, ctx, report, map[string]any{"vulnclass": "TEST", "severity": "low", "summary": "off", "location": map[string]any{"weakness": "CWE-200", "target": "fixture.invalid"}, "evidence_hint_id": hintID}, false)
 	var offRecord struct {
 		db.RecordedFinding
@@ -429,7 +429,7 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	if err != nil || updated.ReportEvidenceVersion != summary.Version || updated.EvidenceVersion != summary.Version {
 		t.Fatal("report did not cover post-binding version", updated, err)
 	}
-	// Disabling automatic binding still lets Reporter read manually bound snapshots.
+	// If the operator disables automatic binding, Reporter can still read snapshots that the operator bound manually.
 	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":false}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
 	}

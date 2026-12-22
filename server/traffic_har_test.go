@@ -43,7 +43,7 @@ func TestTrafficHARHandlersImportAndExport(t *testing.T) {
 		t.Fatalf("exported HAR missing imported URL: %s", w2.Body.String())
 	}
 
-	// Alert 4 regression: task_id with nil asset store fails closed (503) instead of exporting global traffic.
+	// Alert 4: task_id with a nil asset store fails closed (503). The handler does not export global traffic.
 	w3 := httptest.NewRecorder()
 	s.exportTrafficHAR(w3, newTestRequest(t, http.MethodGet, "/api/traffic/export/har?task_id=42", http.NoBody))
 	if w3.Code != http.StatusServiceUnavailable {

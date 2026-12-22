@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestMgmtAPI exercises the PostgreSQL-backed management API through the real mux.
+// TestMgmtAPI exercises the PostgreSQL-backed mgmt API through the real mux.
 func TestMgmtAPI(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -45,7 +45,7 @@ func TestMgmtAPI(t *testing.T) {
 		t.Fatalf("bad var should be 400, got %d (%v)", code, out)
 	}
 
-	// valid template using seeded catalog vars → 200
+	// valid template with seeded catalog vars → 200
 	code, _ = do("PUT", "/api/agents/planner/prompt", map[string]string{"template": "You are the Planner, goal: {{.Goal}}, summary {{.AssetSummary}}"})
 	if code != 200 {
 		t.Fatalf("valid prompt save: %d", code)

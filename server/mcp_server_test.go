@@ -165,7 +165,7 @@ func TestMCPServerAuthentication(t *testing.T) {
 	if len(store.touched) != 1 || store.touched[0] != 1 {
 		t.Fatalf("touched=%v, want only the valid token", store.touched)
 	}
-	// The token is accepted from the Authorization header only.
+	// The endpoint accepts the token only from the Authorization header.
 	r := newTestRequest(t, http.MethodPost, mcpEndpointPath+"?token="+mcpTestReadToken, strings.NewReader(ping))
 	r.AddCookie(g3RequestCookie("lantern_token", mcpTestReadToken))
 	w := httptest.NewRecorder()
@@ -276,8 +276,8 @@ func TestMCPServerSourceAllowlist(t *testing.T) {
 			t.Errorf("peer %s status=%d want %d", peer, w.Code, want)
 		}
 	}
-	// The allowlist is checked before the token: a blocked source gets 403
-	// whether or not it holds a valid token, and the token is never touched.
+	// The endpoint checks the allowlist before the token. A blocked source gets 403
+	// whether or not it holds a valid token, and the endpoint never touches the token.
 	before := len(store.touched)
 	r := newTestRequest(t, http.MethodPost, mcpEndpointPath, strings.NewReader(`{}`))
 	r.RemoteAddr = "198.51.100.8:1"
@@ -291,8 +291,8 @@ func TestMCPServerSourceAllowlist(t *testing.T) {
 		t.Fatal("token was looked up for a blocked source")
 	}
 
-	// Without a trusted proxy, X-Forwarded-For is ignored: it cannot be used to
-	// claim an allowed address, and an allowed peer is not affected by it.
+	// Without a trusted proxy, the endpoint ignores X-Forwarded-For. A client cannot use it
+	// to claim an allowed address, and it does not change the result for an allowed peer.
 	if w := mcpPostFrom(s, "203.0.113.9:1", "198.51.100.7"); w.Code != http.StatusForbidden {
 		t.Fatalf("spoofed X-Forwarded-For status=%d", w.Code)
 	}
@@ -332,7 +332,7 @@ func TestMCPServerSourceAllowlist(t *testing.T) {
 		t.Fatalf("audit=%+v", store.audit)
 	}
 
-	// A corrupt configuration refuses requests instead of opening the endpoint.
+	// A corrupt configuration makes the endpoint refuse requests. It does not let all requests through.
 	store.access = `{"allowed_ips":["nonsense"]}`
 	if w := mcpPostFrom(s, "198.51.100.7:1"); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("corrupt config status=%d", w.Code)
@@ -401,7 +401,7 @@ func TestMCPServerToolsFollowTokenScopes(t *testing.T) {
 	}
 	checkMCPNoEditTools(t, full)
 
-	// A write tool called with a read-only token is refused and audited.
+	// The endpoint refuses and audits a write tool call with a read-only token.
 	call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"spawn_task","arguments":{"goal":"https://example.com"}}}`
 	out := decodeMCP(t, mcpPost(s, mcpTestReadToken, call))
 	if out.Error != nil || !out.Result.IsError || !strings.Contains(out.Result.Content[0].Text, db.APIScopeTaskCreate) {
@@ -562,7 +562,7 @@ func (e *mcpE2E) cleanup() {
 		g3DeleteTask(t, e.m, id)
 	}
 	for _, id := range e.tokenIDs {
-		// The test deletes the full token through the admin API, so a missing token is no error.
+		// The test deletes the full token through the admin API, so ErrAPITokenNotFound is the expected result.
 		if err := e.m.pg.DeleteAPIToken(id); !errors.Is(err, db.ErrAPITokenNotFound) {
 			checkCleanup(t, "delete API token", err)
 		}
@@ -623,9 +623,9 @@ func (e *mcpE2E) spawn(c *mcphttp.Client, args map[string]any) (mcpSpawned, erro
 	return out, err
 }
 
-// End to end against PostgreSQL: admin API issues tokens, then the in-repo MCP
-// client drives the endpoint through creation, quota, company restriction,
-// control and revocation.
+// End to end against PostgreSQL: the admin API issues tokens. Then the in-repo MCP
+// client uses the endpoint to create tasks, hit the quota, test the company limit,
+// control tasks and revoke a token.
 func TestMCPServerPostgresEndToEnd(t *testing.T) {
 	e := newMCPE2E(t)
 	full, fullID := checkMCPE2ETokensAndTools(e)
@@ -897,7 +897,7 @@ func checkMCPE2EAllowlist(e *mcpE2E, full *mcphttp.Client) {
 func checkMCPE2EAuditAndRevoke(e *mcpE2E, full *mcphttp.Client, fullID int64) {
 	t := e.t
 	t.Helper()
-	// Every call above was audited, refusals included.
+	// The endpoint audited every call above, refused calls included.
 	var audit struct {
 		Entries []db.MCPAuditEntry `json:"entries"`
 	}
@@ -913,7 +913,7 @@ func checkMCPE2EAuditAndRevoke(e *mcpE2E, full *mcphttp.Client, fullID int64) {
 		t.Fatalf("audit tools=%v refused=%d", seen, refused)
 	}
 
-	// Revocation takes effect on the very next request.
+	// When the admin revokes the token, the change applies to the next request.
 	if code := e.admin(http.MethodPost, "/api/mcp-server/tokens/"+strconv.FormatInt(fullID, 10)+"/revoke", "", nil); code != http.StatusOK {
 		t.Fatalf("revoke status=%d", code)
 	}

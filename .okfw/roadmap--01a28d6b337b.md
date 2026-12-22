@@ -44,7 +44,7 @@ These items are complete:
 - An intent can have a `tier`, and `LANTERN_MODEL_ROUTING` maps tiers, compaction and titles to LLM profiles. Refer to ADR-0014.
 - The scoped worker overview keeps the intent chain of the worker. Refer to ADR-0014.
 - Claude requests cache the conversation history, each call records its cost, and a refusal pauses the task. Refer to ADR-0014.
-- Each non-test Go file passes semscope and golangci-lint, and each path keeps its own assertion floor. Refer to ADR-0006. The test files of `server` are not in the gates yet.
+- Each Go file passes semscope, lexiscope and golangci-lint, the tests of `server` included, and each path keeps its own assertion floor. Refer to ADR-0006.
 - One call retests the open findings of a task, and a `fixed` verdict needs traffic that the retest recorded. Refer to ADR-0015.
 
 ## Links

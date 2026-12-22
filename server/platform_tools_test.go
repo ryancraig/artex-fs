@@ -29,7 +29,7 @@ func TestSkillTools(t *testing.T) {
 		t.Fatalf("SKILL.md content:\n%s", md)
 	}
 
-	// creating the same skill again fails.
+	// If the tool creates the same skill again, the call fails.
 	if r, callErr := s.toolCreateSkill().Call(context.Background(), in, nil); !r.IsError {
 		t.Fatal("duplicate create should error", callErr)
 	}
@@ -40,7 +40,7 @@ func TestSkillTools(t *testing.T) {
 		t.Fatal("invalid skill name should error", callErr)
 	}
 
-	// update_skill_file writes a nested script; path traversal is rejected.
+	// update_skill_file writes a nested script, and it rejects path traversal.
 	up := mustMarshal(t, map[string]any{"name": "my-skill", "file": "scripts/run.py", "content": "print(1)"})
 	if r, callErr := s.toolUpdateSkillFile().Call(context.Background(), up, nil); callErr != nil || r.IsError {
 		t.Fatalf("update_skill_file: err=%v result=%+v", callErr, r)

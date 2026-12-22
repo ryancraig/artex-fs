@@ -82,7 +82,7 @@ func TestResumeTaskToolReopensDoneTaskWithOpenIntents(t *testing.T) {
 	if stored.Status != "running" || stored.Paused || stored.CompletedAt != nil {
 		t.Fatalf("stored task = %+v, want status=running paused=false completed_at=nil", stored)
 	}
-	// Existing open intent must still be present in place.
+	// The open intent from before must still be present in place.
 	node, err := task.Store.GetNode(intentID)
 	if err != nil || node == nil || node.State != "open" {
 		t.Fatalf("open intent after reopen = %+v err=%v, want state=open", node, err)
@@ -161,7 +161,7 @@ func TestResumeTaskToolInMainAgentContextDefaultsAndScopesTaskID(t *testing.T) {
 	s := newAdmissionTestServer(m, nil)
 	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: mustTaskID(t, task1.ID)})
 
-	// Cross-task call from task1 context must be refused.
+	// The tool must refuse a cross-task call from task1 context.
 	crossIn := mustMarshal(t, map[string]any{"task_id": task2.ID})
 	crossRes, err := s.toolResumeTask().Call(ctx, crossIn, nil)
 	if err != nil {
@@ -219,7 +219,7 @@ func TestSetTaskGoalsAndAddTaskIntentReviveDoneAndPausedTasks(t *testing.T) {
 		t.Fatalf("doneTask HasOpenGoal = %v err=%v, want true", hasOpenGoal, err)
 	}
 
-	// 2. set_task_goals on a task that an orchestration agent paused clears the pause and revives it.
+	// 2. set_task_goals on a task that an orchestrator agent paused clears the pause and revives it.
 	if _, applyErr := s.applyTaskControlWithCause(context.Background(), doneTask, "pause", agent.AbortPausedByOrchestrator); applyErr != nil {
 		t.Fatal(applyErr)
 	}
@@ -364,7 +364,7 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 		return rec
 	}
 
-	// Missing task → 404.
+	// Unknown task → 404.
 	if rec := postResume("999999999"); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing task status = %d body=%s, want 404", rec.Code, rec.Body.String())
 	}

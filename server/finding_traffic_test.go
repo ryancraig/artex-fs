@@ -45,7 +45,7 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
 	s.archiveWG.Wait()
 	// The archive test below replaces the cancelled service context. Wait for
-	// the side-question snapshot writer too before reusing this fixture.
+	// the side-question snapshot writer too before the test reuses this fixture.
 	<-s.side.done
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -189,7 +189,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	if w = req("GET", fmt.Sprintf("%s/%d/body?side=response&download=1", base, first), ""); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), body) {
 		t.Fatal("download after original removal failed")
 	}
-	// IDs belong to the requested finding; cross-finding detail cannot be read.
+	// IDs belong to the requested finding; a request cannot read cross-finding detail.
 	finding, err := s.m.pg.GetFinding(f.FindingID)
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	if err != nil || !strings.Contains(result.Flatten(), "proof note") {
 		t.Fatal(result, err)
 	}
-	// Corrupt body must fail before an attachment response is sent.
+	// A corrupt body must fail before the server sends the download response.
 	snap := list.Bindings[0].Snapshot
 	path := filepath.Join(s.m.dir, "evidence", "blobs", snap.RespHash[:2], snap.RespHash+".bin")
 	if err = os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
@@ -381,7 +381,7 @@ func g2RestoreArchiveAfterFailure(t *testing.T, s *Server, findingID, jobID int6
 	if _, err := s.m.pg.QueueTaskArchiveRestore(jobID); err != nil {
 		t.Fatal(err)
 	}
-	// Force a database error after validated body installation; then retry normally.
+	// Force a database error after the restore installs the validated body; then retry normally.
 	if _, err := s.m.pg.ExecContext(ctx, `CREATE FUNCTION fail_evidence_restore_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'restore fixture failure'; END $$`); err != nil {
 		t.Fatal(err)
 	}

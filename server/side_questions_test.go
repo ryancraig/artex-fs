@@ -132,7 +132,7 @@ func runSidePreparationStop(t *testing.T, clearSession bool) {
 	if err != nil || row.Context.Phase != "summarizing_history" {
 		t.Fatalf("phase not persisted: %+v %v", row, err)
 	}
-	// A blocked summary must not hold the global admission/clear mutex.
+	// A blocked summary must not hold the global admit/clear mutex.
 	other, otherPath := f.conversation(t)
 	f.checkpoint(t, other)
 	f.call(t, "POST", otherPath, map[string]string{"question": "other session", "client_request_id": "independent"}, 202)
@@ -316,7 +316,7 @@ func TestSideTaskSyntheticSnapshotRebuildsCurrentEvidence(t *testing.T) {
 		t.Fatal(setErr)
 	}
 	path := "/api/tasks/" + task.ID + "/chat/side-questions"
-	// Opening the panel creates the old-style (0,0) row. It must not become
+	// The GET that opens the panel creates the old-style (0,0) row. It must not become
 	// the source of truth for the next request.
 	f.call(t, "GET", path, nil, 200)
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "new worker evidence"}, 1, "paused", "planner", nil)
@@ -771,7 +771,7 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("side never started")
 	}
-	// The real archive entry point closes this same admission barrier first.
+	// The real archive entry point closes this same admit barrier first.
 	if !f.s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("cannot close task admission")
 	}
@@ -814,7 +814,7 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Exercise the production startup path, including the deadline coordinator
+	// Exercise the real startup path. This includes the deadline coordinator,
 	// which registers the shared runtime before the worker loops.
 	f.s.restoreTaskRuntimes(context.Background())
 	t.Cleanup(func() {

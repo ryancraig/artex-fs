@@ -24,7 +24,7 @@ import (
 type taskFilesGet = func(id, action, path string) *httptest.ResponseRecorder
 
 // These tests need no database: the task registry and a temporary run directory
-// exercise the same filesystem handlers used by the authenticated production mux.
+// exercise the same filesystem handlers that the authenticated server mux uses.
 func taskFilesFixture(t *testing.T) (s *Server, run string, request taskFilesGet) {
 	t.Helper()
 	base := t.TempDir()
@@ -140,7 +140,7 @@ func TestTaskFilesSymlinkIsolationAndZip(t *testing.T) {
 	for _, dir := range []string{"", "nested"} {
 		checkTaskFilesArchive(t, get, dir)
 	}
-	// A symlink used as the task root must not be followed either.
+	// The handler must not follow a symlink that is the task root either.
 	s.m.tasks["314"] = &Task{ID: "314"}
 	if err := os.Symlink(outside, filepath.Join(filepath.Dir(run), "314")); err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestTaskFilesTextAndPreview(t *testing.T) {
 	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Disposition"), "attachment;") || rec.Header().Get("Content-Type") != "application/octet-stream" {
 		t.Fatalf("download %d %v", rec.Code, rec.Header())
 	}
-	// Simulate growth after the stat: the shared reader must still cap allocation.
+	// Simulate growth after the stat: the shared reader must still limit how much memory it allocates.
 	rec = httptest.NewRecorder()
 	writeTextFile(rec, "growing", bytes.NewReader(bytes.Repeat([]byte{'a'}, maxWorkspaceRead+100)), 1)
 	if !strings.Contains(rec.Body.String(), `"too_large":true`) {
@@ -339,7 +339,7 @@ func TestTaskFilesAuthAndHead(t *testing.T) {
 	}
 }
 
-// Opt-in, strictly read-only smoke check against an existing run directory.
+// Opt-in, strictly read-only smoke check against a run directory that already exists.
 func TestTaskFilesRealDirectory(t *testing.T) {
 	base := os.Getenv("LANTERN_TASK_FILES_TEST_DIR")
 	if base == "" {

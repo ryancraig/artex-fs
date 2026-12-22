@@ -107,7 +107,7 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 	if err := os.WriteFile(regular, []byte("keep me"), archiveFileMode); err != nil {
 		t.Fatal(err)
 	}
-	// A symlink in the working directory must be skipped rather than failing the whole archive.
+	// The archive must skip a symlink in the work directory and must not fail as a whole.
 	if err := os.Symlink(regular, filepath.Join(payload, "link.txt")); err != nil {
 		t.Skipf("symlink unsupported on this platform: %v", err)
 	}
@@ -131,8 +131,8 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 }
 
 func TestTaskArchivePackageSkipsUnixSocket(t *testing.T) {
-	// Unix domain socket paths are capped around 104 bytes on macOS / 108 on Linux,
-	// so prefer a short temp directory under /tmp when available.
+	// The OS limits Unix domain socket paths to about 104 bytes on macOS / 108 on Linux.
+	// So prefer a short temp directory under /tmp when available.
 	tempBase := ""
 	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
 		tempBase = "/tmp"

@@ -108,7 +108,7 @@ func buildZip(t *testing.T, files ...zipFile) []byte {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	zw.RegisterCompressor(zipMethodZstd, zstd.ZipCompressor())
-	// There is no pure-Go Deflate64 encoder; the bytes are written as-is here, only to tag
+	// There is no pure-Go Deflate64 encoder. The test writes the bytes as they are, only to tag
 	// the entry with method 9. The assertion is about "which message an unsupported method
 	// produces"; nothing actually decompresses it.
 	zw.RegisterCompressor(zipMethodDeflate64, func(w io.Writer) (io.WriteCloser, error) {
@@ -160,8 +160,8 @@ func uploadZip(t *testing.T, skillDir, filename string, data []byte) (rr *httpte
 
 const zhSkillMD = "---\nname: 中文技能\ndescription: test\n---\nbody\n"
 
-// A zstd-compressed archive (an optional WinZip compression method) used to blow up with
-// "zip: unsupported compression"; it now installs like any Deflate archive.
+// A zstd archive (an optional WinZip method to compress data) caused the error
+// `zip: unsupported compression` before. Now it installs like any Deflate archive.
 func TestUploadSkillZstdAndChineseNames(t *testing.T) {
 	dir := t.TempDir()
 	data := buildZip(t,
@@ -183,8 +183,8 @@ func TestUploadSkillZstdAndChineseNames(t *testing.T) {
 	}
 }
 
-// GBK-named entries (7-Zip / File Explorer on Chinese Windows) must be decoded rather
-// than rejected as invalid UTF-8 paths.
+// The upload must decode GBK-named entries (7-Zip / File Explorer on Chinese Windows).
+// It must not reject them as invalid UTF-8 paths.
 func TestUploadSkillGBKNames(t *testing.T) {
 	gbk := func(s string) string {
 		b, err := simplifiedchinese.GBK.NewEncoder().String(s)
@@ -210,8 +210,8 @@ func TestUploadSkillGBKNames(t *testing.T) {
 	}
 }
 
-// An archive we genuinely cannot decode should name the method in a readable message instead of
-// surfacing "zip: unsupported compression algorithm".
+// If the upload cannot decode an archive, the error must name the method in a readable
+// message. It must not show `zip: unsupported compression algorithm`.
 func TestUploadSkillUnsupportedMethod(t *testing.T) {
 	data := buildZip(t,
 		zipFile{name: "demo/SKILL.md", body: "---\nname: demo\n---\n", method: zipMethodDeflate64},
@@ -247,7 +247,7 @@ func TestUploadSkillEncrypted(t *testing.T) {
 	}
 }
 
-// Zip-slip must still be refused now that the path check accepts Unicode.
+// The upload must still refuse zip-slip now that the path check accepts Unicode.
 func TestUploadSkillRejectsTraversal(t *testing.T) {
 	data := buildZip(t,
 		zipFile{name: "demo/SKILL.md", body: "---\nname: demo\n---\n", method: zip.Deflate},

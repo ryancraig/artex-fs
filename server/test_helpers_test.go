@@ -30,8 +30,8 @@ func closeManagerForTest(t testing.TB, m *Manager) {
 	}
 }
 
-// deleteTaskForTest deletes a task of m and reports an error. The test context
-// is canceled before t.Cleanup runs, so the delete does not use its cancel.
+// deleteTaskForTest deletes a task of m and reports an error. The testing package
+// cancels the test context before t.Cleanup runs, so the delete does not use that context.
 func deleteTaskForTest(t testing.TB, m *Manager, id string) {
 	t.Helper()
 	_, err := m.DeleteTask(context.WithoutCancel(t.Context()), id, DeleteTaskOptions{})

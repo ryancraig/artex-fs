@@ -38,7 +38,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 		t.Fatalf("single control route unavailable: status=%d body=%s", single.Code, single.Body.String())
 	}
 
-	// The former batch route must fall through the mux instead of reaching a task handler.
+	// The former batch route must fall through the mux. It must not get to a task handler.
 	batch := request("/api/tasks/missing/intents/control/batch")
 	if batch.Code != http.StatusNotFound || !strings.Contains(batch.Body.String(), "404 page not found") {
 		t.Fatalf("batch control route still registered: status=%d body=%s", batch.Code, batch.Body.String())

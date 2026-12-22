@@ -332,7 +332,7 @@ func TestRetestFixedWithoutProofKeepsTheFindingOpen(t *testing.T) {
 	if seen, ok := refusal.Load().(string); !ok || !strings.Contains(seen, "proof_traffic_ids") {
 		t.Fatalf("the model did not get the contract error: %s", seen)
 	}
-	// The new manual status is also accepted by the existing update API.
+	// The current update API also accepts the new manual status.
 	w = retestRequest(s.patchFinding, "PATCH", fid, `{"status":"fixed"}`)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"fixed"`) {
 		t.Fatalf("manual fixed: %d %s", w.Code, w.Body)

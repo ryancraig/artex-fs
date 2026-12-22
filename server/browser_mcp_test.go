@@ -28,7 +28,7 @@ func TestEnsureBrowserMCPArgs(t *testing.T) {
 		t.Fatalf("ensureBrowserMCPArgs not idempotent: %v", again)
 	}
 
-	// Strips --user-data-dir when adding --isolated and respects explicit --browser.
+	// The function removes --user-data-dir when it adds --isolated, and keeps an explicit --browser.
 	custom := ensureBrowserMCPArgs([]string{"@playwright/mcp", "--browser", "firefox", "--user-data-dir", "/tmp/p", "--user-data-dir=/tmp/q"}, true)
 	for _, arg := range custom {
 		if strings.HasPrefix(arg, "--user-data-dir") || arg == "/tmp/p" {
@@ -121,7 +121,7 @@ done
 		t.Fatalf("screenshot not written in workDir (%s): data=%q err=%v", shotPath, string(data), err)
 	}
 
-	// Verify stderr is surfaced when a stdio MCP crashes before handshake.
+	// When a stdio MCP crashes before the handshake, the error must show its stderr.
 	failScript := filepath.Join(t.TempDir(), "fail-mcp.sh")
 	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho 'boom: chrome missing' >&2\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: the test runs this script, so it needs the exec bit
 		t.Fatal(err)
@@ -159,7 +159,7 @@ func TestDefaultEnabledSettingsAndScreenshotTimestampHeader(t *testing.T) {
 		}
 	}
 
-	// With task_intelligence_enabled unset (default true), enabling credential_agent_enabled must succeed.
+	// With no value for task_intelligence_enabled (default true), a request to enable credential_agent_enabled must succeed.
 	t.Cleanup(func() {
 		g2CleanupExec(t, pg, `DELETE FROM settings WHERE key IN ($1,$2,$3)`, db.SettingTaskIntelligence, db.SettingCredentialAgent, db.SettingCredentialTraffic)
 	})

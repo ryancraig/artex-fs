@@ -25,6 +25,7 @@ mcphttp 2.23
 oast 2.05
 replay 2.31
 report 2.21
+server 0.62
 server/agent_hooks.go 0.55
 server/assembly.go 0.09
 server/asset_intercept.go 2.00

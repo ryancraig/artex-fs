@@ -158,7 +158,7 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 	s := &Server{m: m, engine: NewEngine(m)}
 
 	// An engine-only pause is not authoritative. The committed task is running,
-	// so aborting deletion must clear this stale in-memory barrier.
+	// so when the code aborts the delete, it must clear this stale in-memory barrier.
 	s.engine.Pause(task.ID, agent.AbortPausedByUser)
 	if !s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("install first delete barrier")
@@ -168,8 +168,8 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 		t.Fatal("stale engine pause survived although the persisted task is running")
 	}
 
-	// A queued row must retain its execution barrier even when BeginDelete saw the
-	// engine as running. This specifically guards against restoring a stale snapshot.
+	// A queued row must keep its run barrier even when BeginDelete saw the
+	// engine as running. This check makes sure that the code does not restore a stale snapshot.
 	if err := m.EnqueueTask(context.Background(), task.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}

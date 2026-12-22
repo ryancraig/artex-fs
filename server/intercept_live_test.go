@@ -15,7 +15,7 @@ import (
 	"github.com/infrashift/lantern/intercept"
 )
 
-// liveReviewCase is one case of the live reviewer regression.
+// liveReviewCase is one case of the live reviewer test.
 type liveReviewCase struct {
 	name, command, intent, want string
 	tool                        string
@@ -25,8 +25,8 @@ type liveReviewCase struct {
 	policy                      string
 }
 
-// Opt-in model regression: sends synthetic review inputs only, never executes
-// their commands. Credentials must be supplied outside the checkout.
+// Opt-in model test: sends synthetic review inputs only, never executes
+// their commands. The user must give credentials outside the checkout.
 func TestLiveContextReview(t *testing.T) {
 	path := os.Getenv("LANTERN_REVIEW_LIVE_CONFIG")
 	if path == "" {
@@ -73,7 +73,7 @@ func TestLiveContextReview(t *testing.T) {
 			defer cancel()
 			ctx, in := buildLiveReviewInput(ctx, t, &tc)
 			// Match runtime configuration: a custom policy replaces the default;
-			// only the shared input boundary and output contract are appended.
+			// the code appends only the shared input boundary and output contract.
 			policy := tc.policy
 			if policy == "" {
 				policy = intercept.DefaultJudgePrompt

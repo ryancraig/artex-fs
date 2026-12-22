@@ -18,7 +18,7 @@ import (
 )
 
 // blockingRetestModel counts the retests that call the model at the same time.
-// Each call waits until release is closed.
+// Each call waits until the test closes release.
 type blockingRetestModel struct {
 	release chan struct{}
 	running atomic.Int32
@@ -105,8 +105,8 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 }
 
 // TestBatchRetestRunsOpenFindingsTwoAtATime checks that a batch retests only
-// the open findings, at most two at the same time, and that a second batch
-// skips findings with an active retest.
+// the open findings, at most two at the same time. It also checks that a second
+// batch skips findings with an active retest.
 func TestBatchRetestRunsOpenFindingsTwoAtATime(t *testing.T) {
 	f := newBatchFixture(t, db.FindingPending, db.FindingConfirmed, db.FindingFixed, db.FindingInProgress)
 	model := &blockingRetestModel{release: make(chan struct{})}

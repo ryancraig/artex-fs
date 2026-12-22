@@ -1,7 +1,7 @@
 package server
 
 // egress_probe_test.go: offline tests for the egress probe.
-// Every server is started locally by httptest and nothing touches the real internet; otherwise CI would fail randomly on network jitter.
+// httptest starts every server locally and nothing touches the real internet. Otherwise, network jitter can make CI fail randomly.
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// fakeIPServer starts a fake IP echo service. It uses documentation-only ranges to avoid confusion with real addresses.
+// fakeIPServer starts a fake IP echo service. It uses documentation-only ranges so that nobody mistakes them for real addresses.
 func fakeIPServer(t testing.TB, ip string) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -87,7 +87,7 @@ func TestProbeEgress(t *testing.T) {
 			check: g2CheckProbeInvalidScheme,
 		},
 		{
-			// The core regression for this feature: a well-formed address with a closed port must be detected.
+			// The core check for this feature: the probe must detect a well-formed address with a closed port.
 			name: "dead proxy returns a reason", proxy: "socks5://127.0.0.1:1",
 			probes: []string{"http://example.invalid"}, timeout: 2 * time.Second,
 			check: g2CheckProbeDeadProxy,
@@ -110,10 +110,10 @@ func TestProbeEgress(t *testing.T) {
 	}
 }
 
-// TestProbeEgressThroughProxy verifies that the request **really went through the proxy**, and also that via / via_label are filled in.
+// TestProbeEgressThroughProxy verifies that the request **went through the proxy**, and that the probe fills in via / via_label.
 //
-// The assertion is "the proxy received the request", not "the result is right": if Transport.Proxy
-// were left unset, the probe would still succeed (getting the IP directly) and only look proxied.
+// The test asserts "the proxy received the request", not "the result is right".
+// If the code does not set Transport.Proxy, the probe gets the IP directly. It then succeeds and only looks proxied.
 // The fake proxy here does not forward; it answers with an IP. For plain HTTP through a proxy, Go sends it the absolute URI.
 func TestProbeEgressThroughProxy(t *testing.T) {
 	var proxied int32
@@ -139,7 +139,7 @@ func TestProbeEgressThroughProxy(t *testing.T) {
 }
 
 // TestProbeEgressTrustsCustomCA simulates the key "through MITM" path:
-// without the CA it must fail (proving the trust step is required); with it, it succeeds.
+// without the CA it must fail (this shows that the trust step is necessary); with it, it succeeds.
 func TestProbeEgressTrustsCustomCA(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeTestBody(t, w, `{"ip":"192.0.2.5"}`)
@@ -189,7 +189,7 @@ func TestProbeEgressTrustsCustomCA(t *testing.T) {
 	}
 }
 
-// TestJudgeEgress verifies how "overall pass" is decided: with a proxy configured ② decides; ① only counts when ② is skipped.
+// TestJudgeEgress verifies which check sets the "overall pass": with a proxy configured ② decides; ① only counts when the probe skips ②.
 func TestJudgeEgress(t *testing.T) {
 	ok := egressProbeResult{OK: true, ExitIP: "1.2.3.4"}
 	bad := egressProbeResult{OK: false, Error: "x"}
@@ -205,7 +205,7 @@ func TestJudgeEgress(t *testing.T) {
 		{"proxy configured and working", egressReport{Checks: []egressCheck{
 			{Key: "direct", Result: ok}, {Key: "global", Result: ok},
 		}}, true},
-		// The key rule: direct works but the proxy does not, so the overall result must fail; otherwise it would show green.
+		// The key rule: direct works but the proxy does not, so the overall result must fail and must not show green.
 		{"direct works but proxy fails", egressReport{Checks: []egressCheck{
 			{Key: "direct", Result: ok}, {Key: "global", Result: bad},
 		}}, false},
@@ -226,7 +226,7 @@ func TestJudgeEgress(t *testing.T) {
 }
 
 // TestEgressWarnings covers when each of the five warnings fires and when it must not.
-// Each case declares a substring that must appear and one that must not, pinning both sides.
+// Each case declares a text part that must appear and one that must not. This pins both sides.
 func TestEgressWarnings(t *testing.T) {
 	okChecks := []egressCheck{
 		{Key: "direct", Result: egressProbeResult{OK: true, ExitIP: "9.9.9.9"}},
@@ -246,8 +246,8 @@ func TestEgressWarnings(t *testing.T) {
 		rep     egressReport
 		pending bool
 		saved   string
-		want    string // substring that must appear (empty = not checked)
-		wantNot string // substring that must not appear
+		want    string // text part that must appear (empty = no check)
+		wantNot string // text part that must not appear
 	}{
 		{"W2 capture off + socks5", egressReport{Capture: false, Configured: "socks5://1.2.3.4:1080", Checks: okChecks},
 			false, "socks5://1.2.3.4:1080", "python urllib", ""},
@@ -305,7 +305,7 @@ func TestSchemeLabel(t *testing.T) {
 }
 
 // TestEgressTarget pins the core decision: where the ② row is actually sent.
-// The third case (capture on + unsaved) is the easiest to get wrong: naively going through MITM would test the old proxy.
+// The third case (capture on + unsaved) is the easiest to get wrong: a naive route through MITM tests the old proxy.
 func TestEgressTarget(t *testing.T) {
 	const (
 		cfg  = "http://10.0.0.9:8080"
@@ -344,10 +344,10 @@ func TestEgressTarget(t *testing.T) {
 }
 
 // TestBuildProbeTransport covers three Transport invariants:
-// direct does not read the environment, a missing CA file is an error, and so is invalid CA content.
+// direct does not read the environment, an absent CA file is an error, and so is invalid CA content.
 func TestBuildProbeTransport(t *testing.T) {
-	// This cannot be tested by sending a request after t.Setenv: ProxyFromEnvironment initializes once per process,
-	// so after an earlier case has run the variable no longer applies and the test would pass falsely. Assert Proxy is nil directly instead.
+	// A request after t.Setenv cannot test this. ProxyFromEnvironment initializes once per process.
+	// After an earlier case runs, the variable no longer applies and the test can pass falsely. So assert directly that Proxy is nil.
 	t.Run("direct does not read HTTP_PROXY", func(t *testing.T) {
 		t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
 		t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -377,7 +377,7 @@ func TestBuildProbeTransport(t *testing.T) {
 	})
 }
 
-// hasSubstr reports whether any warning in the list contains the given substring.
+// hasSubstr reports whether a warning in the list contains the given text.
 func hasSubstr(list []string, sub string) bool {
 	for _, s := range list {
 		if strings.Contains(s, sub) {
@@ -387,9 +387,9 @@ func hasSubstr(list []string, sub string) bool {
 	return false
 }
 
-// TestValidateProbeURL pins what probe_url lets through: private addresses are allowed, local and link-local ones are refused.
+// TestValidateProbeURL pins what probe_url lets through: it allows private addresses and refuses local and link-local ones.
 func TestValidateProbeURL(t *testing.T) {
-	t.Setenv(repeaterAllowLocalEnv, "1") // probe_url must not be affected by the repeater's escape hatch
+	t.Setenv(repeaterAllowLocalEnv, "1") // the escape hatch of the repeater must not affect probe_url
 
 	ok := []string{
 		"http://192.168.132.130:19000/", // the main use of a custom probe service
@@ -425,7 +425,7 @@ func TestValidateProbeURL(t *testing.T) {
 	}
 }
 
-// TestProbeCheckRedirect confirms redirects are validated hop by hop: cross-host, local targets and too many hops are all cut off.
+// TestProbeCheckRedirect verifies that the client validates each redirect hop: it stops cross-host hops, local targets and too many hops.
 func TestProbeCheckRedirect(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "")
 
@@ -459,8 +459,8 @@ func TestProbeCheckRedirect(t *testing.T) {
 	}
 }
 
-// TestProbeEgressBlocksLoopback confirms the dial stage really blocks local addresses (a backstop beyond URL validation,
-// guarding against names that only resolve to 127.0.0.1 afterwards).
+// TestProbeEgressBlocksLoopback verifies that the dial stage blocks local addresses. This is a backstop after URL validation,
+// against names that resolve to 127.0.0.1 only later.
 func TestProbeEgressBlocksLoopback(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
 	srv := fakeIPServer(t, "203.0.113.7")

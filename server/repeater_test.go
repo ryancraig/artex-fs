@@ -90,7 +90,7 @@ func TestRepeaterRejectsLegacyNumericHostsIncludingProxyPath(t *testing.T) {
 		"http://0177.0.0.1/", // octal 127.0.0.1
 		"http://127.1/",      // two-part inet_aton form
 		"http://0x7f000001/", // hexadecimal 127.0.0.1
-		"http://9999999999/", // numeric-looking but invalid
+		"http://9999999999/", // looks numeric but is invalid
 	} {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -102,7 +102,7 @@ func TestRepeaterRejectsLegacyNumericHostsIncludingProxyPath(t *testing.T) {
 	}
 
 	// The check must run before a configured proxy gets a chance to interpret
-	// the legacy spelling and connect to loopback remotely.
+	// the legacy form of the address and connect to loopback remotely.
 	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("proxy received a blocked numeric target")
 	}))
@@ -164,8 +164,8 @@ func TestRepeaterDirectHTTP2(t *testing.T) {
 
 func TestRepeaterTLSHandshakeUsesRequestTimeout(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
-	// Scale down the inherited timeout so a slow handshake can be tested
-	// without waiting for the default transport's ten-second deadline.
+	// Scale down the inherited timeout, so the test can use a slow handshake
+	// and does not wait for the ten-second deadline of the default transport.
 	base := http.DefaultTransport
 	short := g3As[*http.Transport](t, base, "default transport").Clone()
 	short.TLSHandshakeTimeout = 10 * time.Millisecond
@@ -332,7 +332,7 @@ func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	}
 
 	// With capture disabled, the recording-proxy option must preserve the
-	// configured global proxy URL instead of treating it as a host:port.
+	// configured global proxy URL. It must not use the URL as a host:port.
 	s.m.globalProxy = "socks5://user:pass@127.0.0.1:1080"
 	tr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 	if tr == nil || tr.Proxy == nil {
@@ -372,7 +372,7 @@ func checkRepeaterProxyScheme(t *testing.T, s *Server, scheme string) {
 func checkRepeaterRecordingProxyTransport(t *testing.T, s *Server) {
 	t.Helper()
 	// Capture mode supplies a complete HTTP URL from Traffic.ProxyAddr. The
-	// helper must preserve that scheme and host rather than prefixing http:// a
+	// helper must keep that scheme and host. It must not add http:// a
 	// second time.
 	captured, err := traffic.Open(t.TempDir(), "127.0.0.1:18788")
 	if err != nil {
@@ -539,7 +539,7 @@ func TestRepeaterPreservesRawRequestTarget(t *testing.T) {
 		})
 	}
 
-	// Plain HTTP through an HTTP proxy must retain proxy-form absolute URI for both normal and opaque raw paths.
+	// Plain HTTP through an HTTP proxy must keep proxy-form absolute URI for both normal and opaque raw paths.
 	proxyAddr, proxyLines := startRawWireCaptureServer(t)
 	proxiedServer := &Server{m: &Manager{globalProxy: "http://" + proxyAddr}}
 	proxiedServer.m.loadFileScope()

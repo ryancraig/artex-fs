@@ -8,8 +8,8 @@ import (
 	"github.com/infrashift/lantern/db"
 )
 
-// A database seeded by a Chinese-language build must come out in English after one
-// start, while text the operator already rewrote in English is left alone.
+// After one start, a database from a Chinese-language build must show English text.
+// The start must not change text that the operator already rewrote in English.
 func TestLocalizeSeededDefaults(t *testing.T) {
 	s, _ := newRetestServer(t)
 	pg := s.m.pg

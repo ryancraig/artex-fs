@@ -36,6 +36,16 @@ if [[ "${#pkgs[@]}" -gt 0 ]]; then
   "$GOLANGCI_CMD" "${RUN[@]}" "${pkgs[@]}" || status=$?
 fi
 
+# A file whose folder is also a folder entry is already in the run above.
+kept=()
+for f in "${files[@]}"; do
+  dir="$(dirname "$f")"
+  if [[ " ${pkgs[*]} " != *" ./$dir/... "* ]]; then
+    kept+=("$f")
+  fi
+done
+files=("${kept[@]+"${kept[@]}"}")
+
 if [[ "${#files[@]}" -gt 0 ]]; then
   report="$(mktemp)"
   trap 'rm -f "$report"' EXIT

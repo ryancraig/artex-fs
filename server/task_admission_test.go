@@ -67,8 +67,8 @@ func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 	}()
 
 	s := newAdmissionTestServer(m, nil)
-	// Simulate a task whose long-lived loops were admitted before the limit was
-	// lowered. The other live task makes the current count exceed the new limit.
+	// Simulate a task whose long-lived loops started before the operator lowered the
+	// limit. The other live task makes the current count exceed the new limit.
 	s.engine.started.Store(running.ID, true)
 	queued, err := s.admitTask(context.Background(), running, "resume")
 	if err != nil {
@@ -96,9 +96,9 @@ func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
 	}
 	defer deleteTaskForTest(t, m, task.ID)
 
-	// Model an Engine terminal commit after admission captured its in-memory
-	// snapshot but before the scheduler UPDATE. Direct DB use intentionally leaves
-	// the live handle stale at its old status for this deterministic interleaving.
+	// Model an Engine terminal commit that occurs after the admit code captured its
+	// in-memory snapshot, but before the scheduler UPDATE. The test writes to the DB
+	// directly, so the live handle keeps its old status. This gives a fixed order of events.
 	taskID := mustParseID(t, task.ID)
 	if setErr := m.pg.SetStatus(taskID, "done"); setErr != nil {
 		t.Fatal(setErr)
@@ -569,8 +569,8 @@ func TestTaskLLMResolutionRejectsInvalidExplicitProfile(t *testing.T) {
 	}
 }
 
-// An Agent binding outranks the task's LLM chain; roles left unbound keep using
-// the chain, so binding one role does not move the others off it.
+// An Agent binding outranks the task's LLM chain. Roles without a binding continue to use
+// the chain, so a binding for one role does not move the others off it.
 func TestTaskLLMResolutionPrefersAgentBindingOverTaskChain(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

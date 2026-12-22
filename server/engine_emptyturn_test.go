@@ -8,7 +8,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// Detection and continuation of empty turns (thinking only, no text and no tool calls); see steerHooks.Stop.
+// These tests detect and continue empty turns (thinking only, no text and no tool calls); see steerHooks.Stop.
 
 func assistantThinking(text string) llm.Message {
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{

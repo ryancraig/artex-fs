@@ -22,8 +22,8 @@ func TestInterceptDetailHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { checkCleanup(t, "close database", d.Close()) })
-	// Exercise the authenticated HTTP surface without starting unrelated task
-	// schedulers or mutating the process-global tool assembly used by other tests.
+	// Test the authenticated HTTP surface. Do not start unrelated task schedulers. Do not
+	// change the process-global tool assembly that other tests use.
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
 	s := &Server{m: m, jwtKey: []byte("approval-http-test-signing-key")}
 	h := s.Handler()

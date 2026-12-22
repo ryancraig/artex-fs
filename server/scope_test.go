@@ -64,7 +64,7 @@ func (f *scopeFixture) create(scope string) *Task {
 		f.t.Fatalf("create: id is %T, want string: %v", out["id"], out)
 	}
 	// The fixture closes the manager in an earlier cleanup, so this delete runs
-	// first. A task that stays would add its scope to the next run.
+	// first. If the task stays, it adds its scope to the next run.
 	f.t.Cleanup(func() { deleteTaskForTest(f.t, f.m, id) })
 	task, ok := f.m.Task(id)
 	if !ok {

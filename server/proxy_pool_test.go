@@ -432,8 +432,8 @@ func TestProxyPoolClearedRuntimeForwarderFallsBackToDirect(t *testing.T) {
 	}))
 	defer target.Close()
 	m := proxyTestManager(t)
-	// A configured pool can remain persisted after its last usable member is
-	// disabled or cleared. The runtime route is still direct in that state.
+	// A configured pool can stay persisted after the user disables or clears
+	// its last usable member. The runtime route is still direct in that state.
 	m.proxyPoolConfigured.Store(true)
 	proxyURL, err := url.Parse(m.ProxyAddr())
 	if err != nil {

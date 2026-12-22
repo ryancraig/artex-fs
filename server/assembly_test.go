@@ -22,9 +22,9 @@ func hasSkillTool(tools []actool.CoreTool) bool {
 	return false
 }
 
-// TestAssembleVisibleSkill verifies a filesystem skill made visible to an agent is
-// packed into that agent's tool set (as the single Skill meta-tool) via the wired
-// ToolAugment hook. Skills live on disk under skillDir; visibility is a per-agent
+// TestAssembleVisibleSkill verifies that the wired ToolAugment hook puts a visible
+// filesystem skill into the tool set of its agent, as the single Skill meta-tool.
+// Skills live on disk under skillDir. Visibility is a per-agent
 // (agent × skill_name) row keyed by the skill's directory name.
 func TestAssembleVisibleSkill(t *testing.T) {
 	dsn, _, err := db.DSN()
@@ -85,14 +85,14 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	}
 	t.Cleanup(func() { checkCleanup(t, "hide skill", pg.ToggleSkillVisibility(ag.ID, skillName, false)) })
 
-	// after: the Skill meta-tool is packed in
+	// after: the hook adds the Skill meta-tool
 	extra, _, cleanup = hooks.AugmentTools(ctx, "planner")
 	defer cleanup.Cleanup()
 	if !hasSkillTool(extra) {
 		t.Fatalf("expected the Skill meta-tool after making the skill visible")
 	}
 
-	// AugmentTools appends extra to base without filtering base
+	// AugmentTools appends extra to base and does not filter base
 	combined, _, c2 := agent.AugmentTools(ctx, "planner", nil)
 	defer c2.Cleanup()
 	if !hasSkillTool(combined) {

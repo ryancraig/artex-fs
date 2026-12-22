@@ -94,7 +94,7 @@ func seedCredentialTrafficFlows(t *testing.T, s *Server) {
 	seedServerEvidenceFlow(t, s, "credential-proof", []byte(`{"username":"qa-user","password":"qa-pass-321"}`))
 	seedServerEvidenceFlow(t, s, "credential-wrong", []byte(`{"username":"other-user","password":"qa-pass-321"}`))
 	seedServerEvidenceFlow(t, s, "credential-other-host", []byte(`{"username":"qa-user","password":"qa-pass-321"}`))
-	// Direct fixture inserts bypass the capture writer's full-text indexing.
+	// Direct fixture inserts bypass the full-text index of the capture writer.
 	for _, id := range []string{"credential-proof", "credential-wrong", "credential-other-host"} {
 		if _, err := s.m.traffic.DB().ExecContext(t.Context(), `INSERT INTO ex_fts(rowid,content) SELECT rowid,? FROM exchanges WHERE id=?`, `{"username":"qa-user","password":"qa-pass-321"}`, id); err != nil {
 			t.Fatal(err)
@@ -224,7 +224,7 @@ func TestCredentialProcessingFlowBindingAndScopes(t *testing.T) {
 	if r = request("GET", base, ""); r.Code != 200 || !strings.Contains(r.Body.String(), `"unavailable":true`) || !strings.Contains(r.Body.String(), "qa-pass-321") {
 		t.Fatal("saved excerpt lost", r.Code, r.Body)
 	}
-	// Reprocessing must preserve bindings and excerpts after live traffic deletion.
+	// A retry must keep bindings and excerpts after the test deletes the live traffic.
 	if r = request("POST", fmt.Sprintf("/api/tasks/%d/intelligence/%d/credentials/retry", taskID, item.ID), ""); r.Code != 202 {
 		t.Fatal(r.Code, r.Body)
 	}
@@ -234,7 +234,7 @@ func TestCredentialProcessingFlowBindingAndScopes(t *testing.T) {
 		t.Fatal("retry lost saved evidence")
 	}
 	// A prose credential invokes the isolated model exactly once, with usage
-	// attributed to the dedicated lane, even when body recording is disabled.
+	// attributed to the dedicated lane, also when body recording is off.
 	checkCredentialProseUsesModel(t, s, mock, taskID, in)
 	checkCredentialAgentOff(t, s, request, taskID, item.ID)
 }

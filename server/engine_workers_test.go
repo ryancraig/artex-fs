@@ -92,9 +92,10 @@ func (r *resizingProviders) waitCall(t *testing.T, name string) resizingCall {
 	}
 }
 
-// Exercises the real worker claim/Execute/settlement path. Both slots remain
-// blocked in provider calls while shrinking; only the retained slot may claim
-// another intent, and re-expansion must reuse a name without overlapping loops.
+// Exercises the real worker claim/Execute/settle path. Both slots stay
+// blocked in provider calls while the pool shrinks. Only the retained slot can claim
+// another intent. When the pool grows again, it must reuse a name, and two loops
+// must not run at the same time.
 func TestWorkerHotResizeDrainsBeforeReusingSlot(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -119,7 +120,7 @@ func TestWorkerHotResizeDrainsBeforeReusingSlot(t *testing.T) {
 	defer e.StopTask(task.ID)
 	providers := &resizingProviders{byName: make(map[string]*resizingProvider)}
 	e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return nil, nil })
-	// Use a pinned pool so each slot's blocked call can be released independently.
+	// Use a pinned pool so that the test can release the blocked call of each slot independently.
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{Name: "resize-fixture", Format: "openai", Model: "fixture"})
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +233,7 @@ func TestWorkerHotResizeTaskOverrideAndGlobalDefault(t *testing.T) {
 	e.Run(t.Context(), global)
 	e.Run(t.Context(), override)
 	checkWorkerResizeGlobalDefault(t, m, e, global, override)
-	// Exercise the live PATCH path, then restore global inheritance through PATCH.
+	// Exercise the live PATCH path, then use PATCH to make the task inherit the global value again.
 	s := &Server{m: m, engine: e, ctx: t.Context()}
 	patch := func(count int) {
 		t.Helper()
@@ -254,7 +255,7 @@ func TestWorkerHotResizeTaskOverrideAndGlobalDefault(t *testing.T) {
 	if err != nil || persisted.WorkerCount != 0 {
 		t.Fatalf("inheritance not persisted: task=%+v err=%v", persisted, err)
 	}
-	// Reconstructing a task after restart must use the persisted override policy.
+	// A task rebuilt after restart must use the persisted override policy.
 	restored := taskFromPG(persisted, override.Store, m.interceptor)
 	if slots, slotErr := workerSlotsForTask(restored, m.WorkerPools(), m.Workers()); slotErr != nil || len(slots) != 1 {
 		t.Fatalf("restored task lost concurrency policy: slots=%v err=%v", slots, slotErr)

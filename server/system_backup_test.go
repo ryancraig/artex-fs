@@ -19,8 +19,8 @@ import (
 	pgdb "github.com/infrashift/lantern/db"
 )
 
-// scratchDSN points the configured server at a fresh database that is dropped
-// when the test ends, so restores never truncate the shared development DB.
+// scratchDSN points the configured server at a fresh database. The test drops it
+// when it ends, so restores never truncate the shared development DB.
 func scratchDSN(t *testing.T, base, name string) string {
 	t.Helper()
 	u, err := url.Parse(base)
@@ -153,7 +153,7 @@ func g2ExportBackupSource(t *testing.T, sourceDSN string) (exported *bytes.Buffe
 
 	exporter := &Server{m: source, skillDir: sourceSkills}
 
-	// Exporting while an active (non-terminal, non-paused) task exists must be refused.
+	// The server must refuse an export while an active (non-terminal, non-paused) task exists.
 	for _, method := range []string{"HEAD", "GET"} {
 		blocked := httptest.NewRecorder()
 		exporter.backupExport(blocked, newTestRequest(t, method, "/api/system/backup/export", http.NoBody))
@@ -165,7 +165,7 @@ func g2ExportBackupSource(t *testing.T, sourceDSN string) (exported *bytes.Buffe
 		t.Fatal(execErr)
 	}
 
-	// Force small chunk size so multi-part COPY streaming is exercised end-to-end.
+	// Force a small chunk size so that the test exercises multi-part COPY streams end-to-end.
 	exporter.backupChunkBytes = 128
 
 	recorder := httptest.NewRecorder()
@@ -216,7 +216,7 @@ func g2StageBackupUploads(t *testing.T, targetDSN, targetDir, targetSkills strin
 		t.Fatalf("corrupt upload clobbered pending restore_id: got=%q err=%v want=%q", string(rawID), readErr, uploadResp.RestoreID)
 	}
 
-	// Uploading a second valid backup atomically replaces pending without leaving -old dirs.
+	// A second upload of a valid backup atomically replaces pending and leaves no -old dirs.
 	upload2 := httptest.NewRecorder()
 	restorer.backupRestore(upload2, newTestRequest(t, "POST", "/api/system/backup/restore", bytes.NewReader(exported.Bytes())))
 	return uploadResp.RestoreID, upload2
@@ -413,7 +413,7 @@ func TestApplyPendingRestoreFailsFastOnFileInstallError(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(pending, backupManifestName), string(raw))
 
-	// A regular file where skillDir should be forces installBackupFiles to fail after DB commit.
+	// A regular file at the skillDir path forces installBackupFiles to fail after DB commit.
 	blockingSkillPath := filepath.Join(t.TempDir(), "not-a-dir")
 	writeTestFile(t, blockingSkillPath, "blocker")
 
@@ -428,7 +428,7 @@ func TestApplyPendingRestoreFailsFastOnFileInstallError(t *testing.T) {
 		t.Fatalf("pending dir must stay for retry on next boot: %v", statErr)
 	}
 
-	// Once the blocker is fixed, the next boot resumes and finishes cleanly.
+	// With a correct skillDir, the next boot resumes and finishes cleanly.
 	realSkillDir := t.TempDir()
 	res, err = ApplyPendingRestore(dataDir, realSkillDir)
 	if err != nil || res == nil || !res.Applied || res.ID != "rid-file-fail" {

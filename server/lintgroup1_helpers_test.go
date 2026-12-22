@@ -70,8 +70,8 @@ func g1MustGetIntelligence(t testing.TB, pg *db.DB, id int64) *db.Intelligence {
 }
 
 // g1CleanupDeleteProfile deletes an LLM profile in a cleanup step and reports
-// an error. A test can delete the profile itself, so a missing profile is
-// not an error here.
+// an error. A test can delete the profile itself, so if the profile does not
+// exist, that is not an error here.
 func g1CleanupDeleteProfile(t testing.TB, pg *db.DB, id int64) {
 	t.Helper()
 	if err := pg.DeleteProfile(id); err != nil && !errors.Is(err, db.ErrLLMProfileNotFound) {

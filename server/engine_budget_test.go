@@ -61,7 +61,7 @@ func TestATaskPausesAtItsBudget(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// The file can change twice inside one second of modification time.
+		// The file can change two times in the same second of its mtime.
 		future := time.Now().Add(time.Duration(len(body)) * time.Second)
 		if err := os.Chtimes(path, future, future); err != nil {
 			t.Fatal(err)

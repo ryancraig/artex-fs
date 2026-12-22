@@ -118,7 +118,7 @@ func checkInterceptListFilters(t *testing.T, do interceptGet, base string, basel
 			t.Fatalf("invalid filter %s: %d %s", query, rec.Code, rec.Body.String())
 		}
 	}
-	// Filtering without explicit page parameters must still apply the filters.
+	// A filter request without explicit page parameters must still apply the filters.
 	rec := do(base+"?status=denied&decision_source=model", true)
 	var body struct {
 		Items []db.InterceptApprovalRow `json:"items"`

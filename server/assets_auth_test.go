@@ -78,7 +78,7 @@ func TestSetAssetAuthEndpoint(t *testing.T) {
 		}
 	}
 
-	// A refused request leaves what was stored.
+	// A refused request does not change the stored credentials.
 	if assets, getErr := as.GetByIDs([]int64{svc}); getErr != nil || len(assets) != 1 || len(assets[0].Auth) != 2 {
 		t.Errorf("stored credentials changed by a refused request: %v %v", assets, getErr)
 	}
@@ -92,8 +92,8 @@ func TestSetAssetAuthEndpoint(t *testing.T) {
 	}
 }
 
-// The console's "Add credential" posts the target together with the entry, so a
-// credential can be stored before any scan has found the service or the host.
+// The console's "Add credential" posts the target together with the entry. So the
+// operator can store a credential before a scan finds the service or the host.
 func TestInsertAssetsCreatesTargetWithCredentials(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -146,14 +146,14 @@ func TestInsertAssetsCreatesTargetWithCredentials(t *testing.T) {
 		}
 	}
 
-	// Adding to a host that already has a credential keeps the first one.
+	// A host that already has a credential keeps the first one when the request adds another.
 	again := post(map[string]any{"type": "ip", "ip": "10.61.9.20",
 		"auth": []map[string]any{{"type": "hash", "username": "administrator", "token": "nt-hash"}}})
 	if auth := authOf(again, 0); len(auth) != 2 {
 		t.Errorf("second credential not appended: %v", auth)
 	}
 
-	// An invalid entry is refused and the host is not created for it.
+	// The server refuses an invalid entry and does not create the host for it.
 	bad := post(map[string]any{"type": "ip", "ip": "10.61.9.22", "auth": []map[string]any{{"description": "empty"}}})
 	if errs, ok := bad["errors"].([]any); !ok || len(errs) != 1 {
 		t.Errorf("want one error, got %v", bad)

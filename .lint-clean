@@ -43,6 +43,8 @@ traffic
 agent
 db
 # server joins one file at a time (scripts/lint-go.sh lints the package and reports only these files).
+# The folder entry gates the tests of server too. The file entries keep the assertion floor of each file.
+server
 server/engine_budget.go
 server/engine_tier.go
 server/model_routing.go

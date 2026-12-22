@@ -68,7 +68,7 @@ func TestResolveExportScreenshotContainment(t *testing.T) {
 	}
 
 	if runtime.GOOS == "windows" {
-		return // creating symbolic links needs a privilege there
+		return // Windows needs a privilege to create symbolic links
 	}
 	// A link with an image name must not smuggle another file out.
 	link := filepath.Join(data, "tasks", "7", "findings", "screenshots", "finding-1-step-9.png")

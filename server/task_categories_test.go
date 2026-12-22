@@ -9,10 +9,10 @@ import (
 	"testing"
 )
 
-// TestTaskCategoryBatchRoute pins the contract of the batch move endpoint: it is
-// registered ahead of the /api/tasks/{id}/... patterns, it validates the request
-// before touching the database, and it reports unknown ids per task instead of
-// failing the whole batch.
+// TestTaskCategoryBatchRoute pins the contract of the batch move endpoint. The router
+// registers it ahead of the /api/tasks/{id}/... patterns. It validates the request
+// before it touches the database. It reports unknown ids per task, and the whole
+// batch does not fail.
 func TestTaskCategoryBatchRoute(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -37,13 +37,14 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 		return rec
 	}
 
-	// category_id is required, and omitting it must not be read as "uncategorize".
+	// The request must have category_id. If it does not, the handler must not
+	// read this as "uncategorize".
 	if rec := post(`{"task_ids":["1"]}`); rec.Code != http.StatusBadRequest ||
 		!strings.Contains(rec.Body.String(), "category_id is required") {
 		t.Fatalf("missing category_id: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// An empty selection is rejected before any database work.
+	// The handler rejects an empty selection before any database work.
 	if rec := post(`{"task_ids":[],"category_id":null}`); rec.Code != http.StatusBadRequest ||
 		!strings.Contains(rec.Body.String(), "task_ids count must be") {
 		t.Fatalf("empty task_ids: status=%d body=%s", rec.Code, rec.Body.String())
@@ -68,7 +69,7 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode: %v body=%s", err, rec.Body.String())
 	}
-	// The duplicate id is collapsed, so two entries remain.
+	// The handler removes the duplicate id, so two entries remain.
 	if len(response.Items) != 2 {
 		t.Fatalf("items=%+v, want 2 after de-duplication", response.Items)
 	}

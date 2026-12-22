@@ -240,7 +240,7 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // admission is exercised without starting background planner/worker work
+	cancel() // the test exercises the admit gate but starts no background planner/worker work
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
 	sub := s.engine.Broadcaster().Subscribe(task.ID)
 	defer sub.Close()
@@ -278,8 +278,8 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 	}
 	g2CheckDeepenAudit(t, store, intentID, live)
 
-	// The retained finding can no longer be deepened after its task and node are
-	// deleted; this must be a conflict rather than silently creating orphan work.
+	// After the test deletes its task and node, nobody can deepen the retained finding.
+	// The request must get a conflict. It must not silently create orphan work.
 	if delErr := m.pg.DeleteTask(taskID); delErr != nil {
 		t.Fatal(delErr)
 	}
@@ -383,8 +383,8 @@ func TestDeepenAdmissionFailureDiscardsFollowUpIntent(t *testing.T) {
 	if statusErr := m.SetTaskStatus(task.ID, "done"); statusErr != nil {
 		t.Fatal(statusErr)
 	}
-	// Keep the in-memory handle and graph available while forcing the atomic
-	// admission UPDATE to reject this soft-deleted row.
+	// Keep the in-memory handle and graph available, and force the atomic
+	// admit UPDATE to reject this soft-deleted row.
 	if _, execErr := m.pg.ExecContext(t.Context(), `UPDATE tasks SET deleted_at=now() WHERE id=$1`, taskID); execErr != nil {
 		t.Fatal(execErr)
 	}

@@ -87,8 +87,8 @@ func TestProxyAdmissionRechecksReasonAfterSnapshot(t *testing.T) {
 	}
 	s := newAdmissionTestServer(m, nil)
 	s.engine.Pause(task.ID, agent.AbortPausedByProxy)
-	// Simulate a user re-pause winning after proxyReconnectSuccess took its
-	// snapshot but before the admission lock was acquired.
+	// Simulate a user re-pause that wins the race: it occurs after proxyReconnectSuccess
+	// took its snapshot, but before proxyReconnectSuccess got the lock to admit the task.
 	if _, err := m.pg.ExecContext(t.Context(), `UPDATE tasks SET pause_reason='paused_by_user' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
-	// Keep the canceled test server from starting its supervisor. The test owns
+	// Do not let the canceled test server start its supervisor. The test owns
 	// the reconnect tick and injects a blocking probe below.
 	s.proxyReconnect.mu.Lock()
 	s.proxyReconnect.wake = make(chan struct{}, 1)

@@ -17,8 +17,8 @@ import (
 const testMainLockID = 7337741002
 
 // TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
-// server test suite so cross-package DELETE cleanup races with db/agent
-// packages are avoided when running `go test ./...`.
+// server test suite. This prevents cross-package DELETE cleanup races with the
+// db/agent packages when you run `go test ./...`.
 func TestMain(m *testing.M) {
 	// Most tests need a scope, but do not test it. The scope tests set their own.
 	if err := os.Setenv("LANTERN_SCOPE_POLICY", filepath.Join("testdata", "scope.json")); err != nil {

@@ -117,7 +117,7 @@ func checkBasicAuthBlockedSave(t *testing.T, enabled bool) {
 	case <-time.After(time.Second):
 		t.Fatal("save did not reach database")
 	}
-	// Exercise every kind of request sharing the gate while persistence waits.
+	// Exercise every kind of request that shares the gate while the save waits.
 	var cookie *http.Cookie
 	if enabled {
 		cookie = initial.Result().Cookies()[0]
@@ -285,7 +285,7 @@ func TestBasicAuthGate(t *testing.T) {
 			checkBasicAuthGateCase(t, h, &tc)
 		})
 	}
-	// Passing the outer gate must not grant access to the inner admin API.
+	// A request that passes the outer gate must not get access to the inner admin API.
 	r := newTestRequest(t, "GET", "/api/settings/basic-auth", http.NoBody)
 	r.AddCookie(cookie)
 	w = httptest.NewRecorder()
@@ -445,9 +445,9 @@ func TestBasicAuthExpiredCookieAndSecureFlag(t *testing.T) {
 	}
 }
 
-// No origin is granted credentialed cross-origin access, including another port
-// on the same loopback host: any local page could otherwise use the operator's
-// cookies against the admin API.
+// The server gives no origin credentialed cross-origin access. This also applies to
+// another port on the same loopback host. Otherwise, any local page can use the
+// cookies of the operator against the admin API.
 func TestCORSNeverAllowsCredentials(t *testing.T) {
 	for _, origin := range []string{
 		"http://127.0.0.1:3000", "http://localhost:3000", "https://evil.test", "http://127.0.0.1.evil.test:3000",
@@ -540,7 +540,7 @@ func TestBasicAuthPostgresLoginFlow(t *testing.T) {
 	}
 }
 
-// An expired gate must be recoverable without discarding the independent admin
+// The client must recover from an expired gate and keep the independent admin
 // session. API failures must never open native Basic dialogs themselves.
 func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 	s, _ := basicAuthTestServer(t)
@@ -576,7 +576,7 @@ func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 			}
 		})
 	}
-	// Reloading the current document can use Basic authorization, while the
+	// A reload of the current document can use Basic authorization. The
 	// admin JWT stays in its cookie for subsequent API requests.
 	r := newTestRequest(t, "GET", "/function/tasks/", http.NoBody)
 	r.AddCookie(g3RequestCookie("lantern_token", adminJWT))
