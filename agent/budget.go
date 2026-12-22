@@ -23,6 +23,9 @@ type RunBudget struct {
 	MaxTaskTokens      int     `json:"max_task_tokens"`
 	MaxCostUSD         float64 `json:"max_cost_usd"`
 	ToolOutputChars    int     `json:"tool_output_chars"`
+	// StopAfterIdleIntents is the number of intents that can end in a row
+	// with no new finding before the task wraps up. 0 turns the rule off.
+	StopAfterIdleIntents int `json:"stop_after_idle_intents"`
 }
 
 // ParseRunBudget verifies raw JSON against CUE #RunBudget and fills schema defaults.

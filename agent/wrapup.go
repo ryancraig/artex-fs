@@ -19,6 +19,10 @@ const genericWrapUpDefault = "You are about to be terminated because your budget
 
 const workerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (this is not the budget of this run of yours; the entire exploration has run out of time). This is the last chance: (1) persist [everything] you have identified but not yet written back — insert_assets for new assets, record_fact for exploration conclusions/facts, report_finding for confirmed vulnerabilities; (2) do not start any new command/probe; (3) **finally, in a single separate plain-text sentence**, summarize your key conclusions on this intent."
 
+// plannerIdleStopDefault is the final-round instruction when the task stops
+// because its last intents found nothing new.
+const plannerIdleStopDefault = "**The task is about to end, because its last intents ended with no new finding.** The search has stopped finding new issues on this target. Based on [all] current facts and findings, make one final goal judgment: for goals proven met by evidence, call prove_goal to mark them met (do not miss any). **Do not generate any new intents**: no worker runs them now. Wind up as soon as the judgment is done; no summary text is needed."
+
 const plannerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (not this round — the whole task is terminating). Based on [all] current facts and findings, make one final goal judgment: for goals proven met by evidence, call prove_goal to mark them met (do not miss any). **Do not generate any new intents** (an intent dispatched now would not be executed any more). Wind up as soon as the judgment is done; no summary text is needed."
 
 // WrapupDefault returns the built-in wrap-up prompt for agentKey.

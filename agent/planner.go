@@ -518,16 +518,28 @@ func (p *Planner) resolveProxyAddr() string {
 
 func buildPlannerInput(ctx context.Context, ts *db.ExplorationStore, tsx *ToolSet, triggers []TriggerEvent, todos []actool.Todo) string {
 	assert.That(ctx != nil && ts != nil && tsx != nil, "context, store, and tool set required")
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData(ctx))
-	tc := taskClockFrom(ctx)
-	if tc.Final {
-		situational += "\n\n[Task final wrap-up (special instruction for this round; overrides the regular planning flow above)]: " + resolveTaskTimeoutWrapup(ctx, "planner")
-	}
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData(ctx)) + finalRoundNote(ctx)
 	lead := plannerLeadPrompt(ts, triggers)
 	out := lead + situational + "\n\nBased on the situation above, judge the goals. When a goal has been [truly met] (the goal outcome has been obtained / the target vulnerability has been confirmed), mark such goals one by one with prove_goal. **Hard floor: whenever the goal is not yet met and there is currently no open or running intent at all (frontier_open=0 and running_intents is empty), this round must produce at least one intent that advances toward the goal — at that point there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already making progress, or the goal has been met, may this round produce no new intent.**" +
 		renderPlannerTodos(todos)
 	assert.That(out != "", "planner input prompt must not be empty")
 	return out
+}
+
+// finalRoundNote returns the instruction of the final planner round, or "" for
+// a usual round. A task that stops because it found nothing new gets its own
+// instruction. A timeout and a no-result stop get the task-timeout prompt.
+func finalRoundNote(ctx context.Context) string {
+	tc := taskClockFrom(ctx)
+	if !tc.Final {
+		return ""
+	}
+	note := resolveTaskTimeoutWrapup(ctx, "planner")
+	if tc.Reason == db.StopReasonNoNewFindings {
+		note = plannerIdleStopDefault
+	}
+	assert.That(note != "", "a final round has an instruction")
+	return "\n\n[Task final wrap-up (special instruction for this round; overrides the regular planning flow above)]: " + note
 }
 
 func plannerLeadPrompt(ts *db.ExplorationStore, triggers []TriggerEvent) string {

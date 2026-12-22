@@ -142,14 +142,14 @@ func (e *Engine) stampFirstRun(t *Task) {
 
 // clockCtx layers the task's TaskClock (absolute deadline) onto a run's context so
 // worker/planner can clamp their wall-clock budget and pick per-run vs task-timeout
-// wrap-up words. final marks the coordinator-driven terminal planner round.
-func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Context {
+// wrap-up words. The final planner round sets its own TaskClock.
+func (e *Engine) clockCtx(base context.Context, t *Task) context.Context {
 	assert.That(base != nil, "base context must not be nil")
 	dl := e.taskDeadline(t)
-	if dl <= 0 && !final {
+	if dl <= 0 {
 		return base // no timeout → unchanged behavior
 	}
-	return agent.WithTaskClock(base, agent.TaskClock{DeadlineUnix: dl, Final: final})
+	return agent.WithTaskClock(base, agent.TaskClock{DeadlineUnix: dl})
 }
 
 // ---------- coordinator ----------
@@ -357,7 +357,9 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, reason string) {
 	// the regular path already wrote done, the guard (SetTaskStatusGuarded) does
 	// not write over it, so the task stays completed.
 	status := "timeout"
-	if met {
+	if met || reason == db.StopReasonNoNewFindings {
+		// A search that stops finding new issues ends as done: it is not a
+		// limit of time or of results.
 		status = "done"
 	}
 	won, err := e.m.SetTaskStatusGuardedReason(t.ID, status, reason)
@@ -421,15 +423,18 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 		planner = e.finalRoundPlanner(t)
 	}
 	// Independent ctx (not tied to execCancel, so pause/hard cancel cannot interrupt this last round); Final injects the task-timeout prompt.
-	fctx := e.clockCtx(ctx, t, true)
+	fctx := agent.WithTaskClock(ctx, agent.TaskClock{DeadlineUnix: e.taskDeadline(t), Final: true, Reason: reason})
 	if !e.beginTaskOperation(t.ID) {
 		return false
 	}
 	defer e.decInflight(t.ID)
 	emit := engineActivityEmitter{e: e, t: t}
 	label := "Task timeout wrap-up"
-	if reason == db.StopReasonNoResult {
+	switch reason {
+	case db.StopReasonNoResult:
 		label = "No-result stop wrap-up"
+	case db.StopReasonNoNewFindings:
+		label = "No new findings wrap-up"
 	}
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("%s · final judgement (round %d)", label, e.nextPlannerRound(t.ID))})

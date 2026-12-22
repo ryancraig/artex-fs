@@ -578,9 +578,7 @@ func markTerminalLifecycle(state *taskLifecycleState) {
 // reason. It keeps the reason only for the timeout status.
 func (m *Manager) SetTaskStatusGuardedReason(id, status, reason string) (won bool, err error) {
 	assert.That(m != nil && m.pg != nil, "manager database must not be nil")
-	if status != "timeout" {
-		reason = ""
-	}
+	reason = pgdb.TerminalStopReason(status, reason)
 
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()

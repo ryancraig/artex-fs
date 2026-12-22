@@ -13,6 +13,24 @@ import (
 // StopReasonNoResult marks tasks stopped when no finding meets the threshold.
 const StopReasonNoResult = "no_result"
 
+// StopReasonNoNewFindings marks a task that wrapped up because a number of its
+// intents ended in a row with no new finding (stop_after_idle_intents).
+const StopReasonNoNewFindings = "no_new_findings"
+
+// TerminalStopReason returns the stop reason to store with a terminal status. A
+// timeout keeps each reason. A done task keeps only StopReasonNoNewFindings: it
+// ended because its search found nothing new, not because the planner met
+// its goals. The other statuses store no reason.
+func TerminalStopReason(status, reason string) string {
+	switch {
+	case status == "timeout":
+		return reason
+	case status == "done" && reason == StopReasonNoNewFindings:
+		return reason
+	}
+	return ""
+}
+
 // NormalizeNoResultOptions clamps and validates no-result checkpoint fields.
 func NormalizeNoResultOptions(opts *TaskCreateOptions) error {
 	assert.That(opts != nil, "task create options must not be nil")

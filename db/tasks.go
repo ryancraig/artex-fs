@@ -744,9 +744,7 @@ func (d *DB) SetTerminalStatusGuardedRuntime(id int64, status string) (active in
 func (d *DB) SetTerminalStatusGuardedReasonRuntime(id int64, status, reason string) (active int64, started *time.Time, won bool, err error) {
 	assert.That(d != nil, "DB must not be nil")
 	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
-	if status != "timeout" {
-		reason = ""
-	}
+	reason = TerminalStopReason(status, reason)
 	err = d.queryRowBG(`
 UPDATE tasks
    SET status = $1,

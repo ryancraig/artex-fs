@@ -1092,6 +1092,9 @@ func (e *Engine) runPlannerRound(ctx context.Context, t *Task, src string) {
 	if e.plannerHeld(t) || e.finishGoallessTask(t) {
 		return
 	}
+	if e.stopIdleSearch(ctx, t) {
+		return
+	}
 	if !e.beginTaskOperation(t.ID) {
 		return
 	}
@@ -1102,7 +1105,7 @@ func (e *Engine) runPlannerRound(ctx context.Context, t *Task, src string) {
 	e.stampFirstRun(t) // first real planner round: set first_run_at and the deadline (only for tasks with a timeout)
 	e.touch(t.ID)
 	emit := engineProxyAwareEmitter{e: e, t: t}
-	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // a pause can cancel it; it carries the task deadline
+	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t) // a pause can cancel it; it carries the task deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		return
 	}
@@ -1340,7 +1343,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	e.touch(t.ID)
 	run := &intentRun{t: t, name: name, worker: worker, intent: intent, requestID: requestID, message: message,
 		emit: engineProxyAwareEmitter{e: e, t: t}}
-	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // a pause can cancel it; it carries the task deadline
+	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t) // a pause can cancel it; it carries the task deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to roll back after claim: %v", name, t.ID, intent.ID, err)

@@ -14,8 +14,16 @@ func TestParseRunBudgetDefaultsAndTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRunBudget defaults failed: %v", err)
 	}
-	if b.MaxTurnsPerIntent != 30 || b.ToolOutputChars != defaultToolOutChars {
+	if b.MaxTurnsPerIntent != 30 || b.ToolOutputChars != defaultToolOutChars || b.StopAfterIdleIntents != 10 {
 		t.Fatalf("unexpected defaults: %+v", b)
+	}
+	if off, offErr := ParseRunBudget([]byte(`{"stop_after_idle_intents":0}`)); offErr != nil || off.StopAfterIdleIntents != 0 {
+		t.Fatalf("the idle rule turned off: %+v %v", off, offErr)
+	}
+	for _, bad := range []string{`{"stop_after_idle_intents":-1}`, `{"stop_after_idle_intents":1001}`} {
+		if _, badErr := ParseRunBudget([]byte(bad)); badErr == nil {
+			t.Errorf("ParseRunBudget accepted %s", bad)
+		}
 	}
 
 	custom, err := ParseRunBudget([]byte(`{"max_task_tokens":1000,"max_cost_usd":0.50}`))

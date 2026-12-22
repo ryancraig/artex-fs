@@ -12,6 +12,9 @@ import (
 type TaskClock struct {
 	DeadlineUnix int64
 	Final        bool
+	// Reason is the stop reason of a final round, such as
+	// db.StopReasonNoNewFindings. It is empty for a timeout.
+	Reason string
 }
 
 type taskClockKey struct{}

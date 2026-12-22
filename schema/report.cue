@@ -150,7 +150,13 @@ import "strings"
 	}
 	compaction?: #ProfileName
 	titles?:     #ProfileName
+	// The conversations of an agent, by its key: for example reporter, which
+	// writes the report of each finding. The binding of the agent and the
+	// profile of the conversation come first.
+	agents?: {[#AgentKey]: #ProfileName}
 }
+
+#AgentKey: string & =~"^[A-Za-z0-9_.-]{1,64}$"
 
 #ProfileName: string & =~"^[^\\x00-\\x1f]{1,200}$"
 
@@ -160,4 +166,7 @@ import "strings"
 	max_task_tokens:       int & >=0 | *0
 	max_cost_usd:          number & >=0 | *0
 	tool_output_chars:     int & >=1024 & <=65536 | *30000
+	// The task wraps up after this number of intents end in a row with no new
+	// finding. 0 turns the rule off.
+	stop_after_idle_intents: int & >=0 & <=1000 | *10
 }

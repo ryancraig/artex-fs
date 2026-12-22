@@ -1308,6 +1308,25 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.e
 	return exists, err
 }
 
+// IntentsEndedSinceLastFinding returns the number of intents of this
+// exploration that ended after the newest finding of its task. With no finding,
+// it counts each intent that ended. An intent that the user deleted does not count.
+func (s *ExplorationStore) IntentsEndedSinceLastFinding() (int, error) {
+	assert.That(s != nil && s.db != nil && s.db.DB != nil, "store and its DB must not be nil")
+	assert.That(s.expID >= 0, "exploration ID must be non-negative")
+	var n int
+	err := s.db.queryRowBG(`
+SELECT count(*) FROM exploration_nodes n
+WHERE n.exploration_id = $1 AND n.kind = 'intent'
+  AND n.state IN ('done','blocked','exhausted','stopped')
+  AND n.completed_at > COALESCE(
+        (SELECT max(f.created_at) FROM findings f JOIN tasks t ON t.id = f.task_id
+          WHERE t.exploration_id = $1),
+        '-infinity'::timestamptz)`, s.expID).Scan(&n)
+	assert.That(err != nil || n >= 0, "a count is not negative")
+	return n, err
+}
+
 // HasOpenGoal reports if this exploration has an open goal node.
 func (s *ExplorationStore) HasOpenGoal() (bool, error) {
 	assert.That(s != nil, "store must not be nil")
