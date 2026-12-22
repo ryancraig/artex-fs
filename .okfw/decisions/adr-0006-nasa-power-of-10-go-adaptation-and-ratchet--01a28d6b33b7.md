@@ -45,7 +45,8 @@ A review removed 51 of these. The real average of the clean paths then was 1.87.
 
 - Each folder with Go files is in `.lint-clean`. The last one, `internal/refusal`, joined with a floor of 1.00.
 - `scripts/lint-semscope.sh` fails when a folder with Go files is not in `.lint-clean`. So a new package cannot skip the gates.
-- With `SEMSCOPE_ALL=1`, semscope scans each folder with Go files, with the rule 5 minimum of 1 and the floors. The rules of this ADR are for Go, so the full scan does not include the Python scripts of `skills`, `eval` and `ci`.
+- With `SEMSCOPE_ALL=1`, semscope scans each folder with Go files, with the rule 5 minimum of 1 and the floors.
+- Both modes then scan each folder with Python files: `skills`, `eval`, `ci` and `tests`. Rule 5 does not apply to Python, because `python -O` removes each `assert` statement. The scripts report bad input with an error and an exit code. The other rules apply.
 - With `DOC_LINT_ALL=1`, lexiscope scans the active documentation and each Go folder. Records stay out: the changelog, the audit reports, the record of the upstream imports and the code of conduct.
 
 ## Consequences
