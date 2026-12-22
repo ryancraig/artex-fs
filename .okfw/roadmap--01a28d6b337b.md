@@ -7,7 +7,7 @@ tags:
   - "plan"
 x-okfw-created: "2026-12-19T02:29:02-06:00"
 x-okfw-timestamp: "2026-12-19T02:29:02-06:00"
-description: "The six phases that harden Lantern for SSHadowForge posture checks."
+description: "The seven phases that harden Lantern for SSHadowForge posture checks."
 ---
 
 # Roadmap
@@ -18,20 +18,16 @@ This roadmap tracks the seven phases that harden Lantern into a headless securit
 ## Phases
 
 - [x] Phase 1: Initialize the OKF wiki, add ZMakefile and Makefile parity, remove the Web UI, and add the CUE v0.18.0 schema validator.
-- [ ] Phase 2: Harden the headless API, add opt-in ACP authentication and authorization, and wire CUE schemas into HTTP, MCP, tools, judge, and config.
+- [x] Phase 2: Harden the headless API, add opt-in ACP authentication and authorization, and wire CUE schemas into HTTP, MCP, tools, judge, and config.
 - [x] Phase 3: Build OASIS SARIF 2.1.0 output, versioned PentestReport envelopes, CUE policy gates, suppressions, and the lantern-gate CLI.
 - [x] Phase 4: Add openssh-client and openssl to the runtime image, add typed credentials, and add the SSHadowForge posture skill and compose overlay.
-- [ ] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
+- [x] Phase 5: Enforce CUE scope guardrails, add fail-closed judge mode, and cut LLM token burn with stable caches, scoped subgraphs, and budgets.
 - [ ] Phase 6: Refactor legacy Go packages and documentation to pass semscope and lexiscope across the full repository.
 - [x] Phase 7: Retest all open findings of a task in one call, put the verdicts in the reports, and accept `fixed` only with recorded traffic.
 
 ## Reopened work
 
-A review on 2026-12-21 found that phases 2 and 5 were not complete. These items are open:
-
-- The scoped worker overview, a lower tool output limit and a default model routing stay off. The token test set has a baseline now, but no run measured these settings. Refer to the note "Phase 5 token test results".
-
-These items are complete:
+A review on 2026-12-21 found that phases 2 and 5 were not complete. No item is open now. These items are complete:
 
 - Each task needs a scope. The guard reads commands, browser tools and MCP tools, and the proxies check the same scope. Refer to ADR-0011.
 - Requests identify Lantern by default. Refer to ADR-0012.
@@ -47,6 +43,8 @@ These items are complete:
 - Claude requests cache the conversation history, each call records its cost, and a refusal pauses the task. Refer to ADR-0014.
 - Each Go file passes semscope, lexiscope and golangci-lint, the tests of `server` included, and each path keeps its own assertion floor. Refer to ADR-0006.
 - One call retests the open findings of a task, and a `fixed` verdict needs traffic that the retest recorded. Refer to ADR-0015.
+- The token test set measured the scoped worker overview, a tool output limit of 10000 characters and the model routing. The finding reports stay on the main model, and the other settings stay off. Refer to ADR-0014 and the note "Phase 5 token test results".
+- A planner round that stalls the task starts the next round at once (BUG-010). A budget file that sets no turn limit keeps the turn limit of the worker (BUG-011). Refer to ADR-0014.
 
 ## Links
 

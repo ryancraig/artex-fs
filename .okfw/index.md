@@ -21,5 +21,5 @@ title: "Lantern"
 
 ## Concepts
 
-* [Roadmap](roadmap--01a28d6b337b.md) - The six phases that harden Lantern for SSHadowForge posture checks.
+* [Roadmap](roadmap--01a28d6b337b.md) - The seven phases that harden Lantern for SSHadowForge posture checks.
 
