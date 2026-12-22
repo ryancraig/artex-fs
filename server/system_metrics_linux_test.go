@@ -12,7 +12,7 @@ func TestCgroupEffectiveLimit(t *testing.T) {
 	root := t.TempDir()
 	parent := filepath.Join(root, "container")
 	leaf := filepath.Join(parent, "app")
-	if err := os.MkdirAll(leaf, 0o755); err != nil {
+	if err := os.MkdirAll(leaf, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	write := func(dir, name, value string) {

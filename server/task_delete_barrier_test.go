@@ -149,12 +149,12 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("delete abort state", "restore persisted barrier", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(context.Background(), task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := &Server{m: m, engine: NewEngine(m)}
 
 	// An engine-only pause is not authoritative. The committed task is running,
@@ -307,7 +307,7 @@ func TestTaskChatStatusUsesAuthoritativeBusyState(t *testing.T) {
 		chatBusy:   map[string]bool{"7": true},
 		chatCancel: map[string]context.CancelCauseFunc{},
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/7/chat/status", nil)
+	req := newTestRequest(t, http.MethodGet, "/api/tasks/7/chat/status", http.NoBody)
 	req.SetPathValue("id", "7")
 	rec := httptest.NewRecorder()
 
@@ -334,7 +334,7 @@ func TestTaskChatUploadRejectsDeleteBarrierBeforeCreatingDirectory(t *testing.T)
 		t.Fatal("delete barrier should be installed")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/chat/upload?scope=task&id=7", nil)
+	req := newTestRequest(t, http.MethodPost, "/api/chat/upload?scope=task&id=7", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.chatUpload(rec, req)
 	if rec.Code != http.StatusConflict {

@@ -20,10 +20,10 @@ type basicAuthMemoryStore struct {
 	err error
 }
 
-func (m *basicAuthMemoryStore) GetSetting(string) (string, bool, error) {
+func (m *basicAuthMemoryStore) GetSetting(string) (raw string, ok bool, err error) {
 	return m.raw, m.raw != "", m.err
 }
-func (m *basicAuthMemoryStore) SetSettingContext(ctx context.Context, _ string, value string) error {
+func (m *basicAuthMemoryStore) SetSettingContext(ctx context.Context, _, value string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -44,9 +44,12 @@ func basicAuthTestServer(t *testing.T) (*Server, *basicAuthMemoryStore) {
 	return s, store
 }
 
+// saveBasicAuthForTest sends body to the save handler of s. Other test files
+// call it without a test value, so the request uses the background context.
 func saveBasicAuthForTest(s *Server, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	s.saveBasicAuthSettings(w, httptest.NewRequest("PUT", "/api/settings/basic-auth", strings.NewReader(body)))
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodPut, "/api/settings/basic-auth", strings.NewReader(body))
+	s.saveBasicAuthSettings(w, r)
 	return w
 }
 
@@ -81,95 +84,109 @@ func TestBasicAuthBlockedSaveDoesNotBlockRequests(t *testing.T) {
 			name = "enabled"
 		}
 		t.Run(name, func(t *testing.T) {
-			s, store := basicAuthTestServer(t)
-			body := `{"enabled":false,"username":"entry","password":"original-pass"}`
-			if enabled {
-				body = `{"enabled":true,"username":"entry","password":"original-pass"}`
-			}
-			initial := saveBasicAuthForTest(s, body)
-			if initial.Code != http.StatusOK {
-				t.Fatal(initial.Body.String())
-			}
-			before := s.basicAuth.snapshot()
-			blocked := &blockedBasicAuthStore{basicAuthSettingsStore: store, started: make(chan basicAuthConfig, 2), release: make(chan struct{})}
-			s.basicAuth.mu.Lock()
-			s.basicAuth.store = blocked
-			s.basicAuth.mu.Unlock()
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(blocked.release) }) }
-			t.Cleanup(release)
-			first := make(chan *httptest.ResponseRecorder, 1)
-			go func() { first <- saveBasicAuthForTest(s, `{"username":"new-entry"}`) }()
-			select {
-			case <-blocked.started:
-			case <-time.After(time.Second):
-				t.Fatal("save did not reach database")
-			}
-			// Exercise every kind of request sharing the gate while persistence waits.
-			reads := make(chan error, 1)
-			go func() {
-				if s.basicAuth.snapshot() != before {
-					reads <- errors.New("uncommitted settings became visible")
-					return
-				}
-				h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-				for _, path := range []string{"/", "/_next/static/app.js", "/api/tasks", "/api/health"} {
-					r := httptest.NewRequest(http.MethodGet, path, nil)
-					if enabled {
-						r.AddCookie(initial.Result().Cookies()[0])
-					}
-					w := httptest.NewRecorder()
-					h.ServeHTTP(w, r)
-					if w.Code != http.StatusNoContent {
-						reads <- errors.New("request rejected while old configuration is still active")
-						return
-					}
-				}
-				w := httptest.NewRecorder()
-				r := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-				if enabled {
-					r.AddCookie(initial.Result().Cookies()[0])
-				}
-				s.Handler().ServeHTTP(w, r)
-				if w.Code != http.StatusOK {
-					reads <- errors.New("health handler unavailable during save")
-					return
-				}
-				reads <- nil
-			}()
-			select {
-			case err := <-reads:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("database save blocked configuration reads and HTTP requests")
-			}
-			// A concurrent partial update must wait and preserve the first update.
-			second := make(chan *httptest.ResponseRecorder, 1)
-			go func() { second <- saveBasicAuthForTest(s, `{"enabled":true}`) }()
-			select {
-			case <-blocked.started:
-				t.Fatal("concurrent saves reached persistence together")
-			case <-time.After(50 * time.Millisecond):
-			}
-			release()
-			for _, done := range []chan *httptest.ResponseRecorder{first, second} {
-				select {
-				case response := <-done:
-					if response.Code != http.StatusOK {
-						t.Fatal(response.Body.String())
-					}
-				case <-time.After(time.Second):
-					t.Fatal("save did not finish after database release")
-				}
-			}
-			cfg := s.basicAuth.snapshot()
-			if cfg.Username != "new-entry" || !cfg.Enabled || cfg.PasswordHash != before.PasswordHash {
-				t.Fatal("concurrent partial save lost a committed update")
-			}
+			checkBasicAuthBlockedSave(t, enabled)
 		})
 	}
+}
+
+// checkBasicAuthBlockedSave holds a save in the database and checks that
+// requests and a second save behave correctly while the first save waits.
+func checkBasicAuthBlockedSave(t *testing.T, enabled bool) {
+	t.Helper()
+	s, store := basicAuthTestServer(t)
+	body := `{"enabled":false,"username":"entry","password":"original-pass"}`
+	if enabled {
+		body = `{"enabled":true,"username":"entry","password":"original-pass"}`
+	}
+	initial := saveBasicAuthForTest(s, body)
+	if initial.Code != http.StatusOK {
+		t.Fatal(initial.Body.String())
+	}
+	before := s.basicAuth.snapshot()
+	blocked := &blockedBasicAuthStore{basicAuthSettingsStore: store, started: make(chan basicAuthConfig, 2), release: make(chan struct{})}
+	s.basicAuth.mu.Lock()
+	s.basicAuth.store = blocked
+	s.basicAuth.mu.Unlock()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocked.release) }) }
+	t.Cleanup(release)
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() { first <- saveBasicAuthForTest(s, `{"username":"new-entry"}`) }()
+	select {
+	case <-blocked.started:
+	case <-time.After(time.Second):
+		t.Fatal("save did not reach database")
+	}
+	// Exercise every kind of request sharing the gate while persistence waits.
+	var cookie *http.Cookie
+	if enabled {
+		cookie = initial.Result().Cookies()[0]
+	}
+	reads := make(chan error, 1)
+	go func() { reads <- basicAuthReadsDuringSave(t, s, before, cookie) }()
+	select {
+	case err := <-reads:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("database save blocked configuration reads and HTTP requests")
+	}
+	// A concurrent partial update must wait and preserve the first update.
+	second := make(chan *httptest.ResponseRecorder, 1)
+	go func() { second <- saveBasicAuthForTest(s, `{"enabled":true}`) }()
+	select {
+	case <-blocked.started:
+		t.Fatal("concurrent saves reached persistence together")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	for _, done := range []chan *httptest.ResponseRecorder{first, second} {
+		select {
+		case response := <-done:
+			if response.Code != http.StatusOK {
+				t.Fatal(response.Body.String())
+			}
+		case <-time.After(time.Second):
+			t.Fatal("save did not finish after database release")
+		}
+	}
+	cfg := s.basicAuth.snapshot()
+	if cfg.Username != "new-entry" || !cfg.Enabled || cfg.PasswordHash != before.PasswordHash {
+		t.Fatal("concurrent partial save lost a committed update")
+	}
+}
+
+// basicAuthReadsDuringSave sends requests through the gate of s while a save
+// waits. It returns an error when the gate does not use the old settings
+// before. A nil cookie means that the gate is off. Another goroutine calls it,
+// so it returns an error and does not stop the test.
+func basicAuthReadsDuringSave(t *testing.T, s *Server, before basicAuthConfig, cookie *http.Cookie) error {
+	if s.basicAuth.snapshot() != before {
+		return errors.New("uncommitted settings became visible")
+	}
+	h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, path := range []string{"/", "/_next/static/app.js", "/api/tasks", "/api/health"} {
+		r := newTestRequest(t, http.MethodGet, path, http.NoBody)
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusNoContent {
+			return errors.New("request rejected while old configuration is still active")
+		}
+	}
+	w := httptest.NewRecorder()
+	r := newTestRequest(t, http.MethodGet, "/api/health", http.NoBody)
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		return errors.New("health handler unavailable during save")
+	}
+	return nil
 }
 
 func TestBasicAuthBlockedSaveRespectsRequestCancellation(t *testing.T) {
@@ -182,7 +199,7 @@ func TestBasicAuthBlockedSaveRespectsRequestCancellation(t *testing.T) {
 	t.Cleanup(func() { close(blocked.release) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := httptest.NewRequest(http.MethodPut, "/api/settings/basic-auth", strings.NewReader(`{"username":"new-entry"}`)).WithContext(ctx)
+	r := newTestRequest(t, http.MethodPut, "/api/settings/basic-auth", strings.NewReader(`{"username":"new-entry"}`)).WithContext(ctx)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		w := httptest.NewRecorder()
@@ -223,9 +240,9 @@ func TestBasicAuthBlockedSaveRespectsRequestCancellation(t *testing.T) {
 
 func TestBasicAuthGate(t *testing.T) {
 	s, _ := basicAuthTestServer(t)
-	h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	h := s.requireBasicAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/login", nil))
+	h.ServeHTTP(w, newTestRequest(t, "GET", "/login", http.NoBody))
 	if w.Code != 204 {
 		t.Fatal("must default to disabled")
 	}
@@ -240,58 +257,36 @@ func TestBasicAuthGate(t *testing.T) {
 	if verifyJWT(cookie.Value, s.jwtKey) {
 		t.Fatal("gate cookie accepted as admin JWT")
 	}
-	adminJWT, _ := signJWT(s.jwtKey)
-	for _, tc := range []struct {
-		name, path, user, pass, bearer string
-		cookie                         *http.Cookie
-		want                           int
-	}{
+	adminJWT, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatalf("sign admin JWT: %v", err)
+	}
+	// unicodePhrase is the fixture password of the gate.
+	unicodePhrase := "密码:test-pass"
+	for _, tc := range []basicAuthGateCase{
 		{name: "page challenge", path: "/", want: 401},
 		{name: "login challenge", path: "/login", want: 401},
 		{name: "asset challenge", path: "/_next/static/app.js", want: 401},
 		{name: "auth API challenge", path: "/api/auth/status", want: 401},
 		{name: "check challenge", path: "/api/basic-auth/check", want: 401},
 		{name: "health challenge", path: "/api/health", want: 401},
-		{name: "health credentials", path: "/api/health", user: "entry", pass: "密码:test-pass", want: 204},
+		{name: "health credentials", path: "/api/health", user: "entry", pass: unicodePhrase, want: 204},
 		{name: "health gate cookie", path: "/api/health", cookie: cookie, want: 204},
 		{name: "health prefix not exempt", path: "/api/health/anything", want: 401},
 		{name: "wrong password", path: "/login", user: "entry", pass: "wrong", want: 401},
-		{name: "wrong user", path: "/login", user: "wrong", pass: "密码:test-pass", want: 401},
-		{name: "correct Unicode credentials", path: "/login", user: "entry", pass: "密码:test-pass", want: 204},
+		{name: "wrong user", path: "/login", user: "wrong", pass: unicodePhrase, want: 401},
+		{name: "correct Unicode credentials", path: "/login", user: "entry", pass: unicodePhrase, want: 204},
 		{name: "gate cookie and bearer", path: "/api/tasks", cookie: cookie, bearer: adminJWT, want: 204},
 		{name: "admin JWT cannot bypass gate", path: "/api/tasks", bearer: adminJWT, want: 401},
-		{name: "tampered cookie", path: "/login", cookie: &http.Cookie{Name: basicAuthCookie, Value: cookie.Value + "x"}, want: 401},
-		{name: "admin JWT is not gate cookie", path: "/login", cookie: &http.Cookie{Name: basicAuthCookie, Value: adminJWT}, want: 401},
+		{name: "tampered cookie", path: "/login", cookie: g3RequestCookie(basicAuthCookie, cookie.Value+"x"), want: 401},
+		{name: "admin JWT is not gate cookie", path: "/login", cookie: g3RequestCookie(basicAuthCookie, adminJWT), want: 401},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest("GET", tc.path, nil)
-			if tc.user != "" {
-				r.SetBasicAuth(tc.user, tc.pass)
-			}
-			if tc.cookie != nil {
-				r.AddCookie(tc.cookie)
-			}
-			if tc.bearer != "" {
-				r.Header.Set("Authorization", "Bearer "+tc.bearer)
-			}
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code != tc.want {
-				t.Fatalf("status=%d want %d: %s", w.Code, tc.want, w.Body.String())
-			}
-			if w.Code == 401 {
-				wantChallenge := !strings.HasPrefix(tc.path, "/api/") || tc.path == "/api/basic-auth/check" || tc.path == "/api/health"
-				if got := w.Header().Get("WWW-Authenticate"); (got != "") != wantChallenge {
-					t.Fatalf("browser challenge=%q, want challenge=%v", got, wantChallenge)
-				}
-				if w.Header().Get("X-Lantern-Auth") != "basic" {
-					t.Fatal("missing gate failure marker")
-				}
-			}
+			checkBasicAuthGateCase(t, h, &tc)
 		})
 	}
 	// Passing the outer gate must not grant access to the inner admin API.
-	r := httptest.NewRequest("GET", "/api/settings/basic-auth", nil)
+	r := newTestRequest(t, "GET", "/api/settings/basic-auth", http.NoBody)
 	r.AddCookie(cookie)
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -303,6 +298,43 @@ func TestBasicAuthGate(t *testing.T) {
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
 		t.Fatalf("gate + JWT rejected: %s", w.Body.String())
+	}
+}
+
+// basicAuthGateCase is one request case of TestBasicAuthGate.
+type basicAuthGateCase struct {
+	name, path, user, pass, bearer string
+	cookie                         *http.Cookie
+	want                           int
+}
+
+// checkBasicAuthGateCase sends the request of tc through the gate h and
+// checks the status and the challenge headers.
+func checkBasicAuthGateCase(t *testing.T, h http.Handler, tc *basicAuthGateCase) {
+	t.Helper()
+	r := newTestRequest(t, "GET", tc.path, http.NoBody)
+	if tc.user != "" {
+		r.SetBasicAuth(tc.user, tc.pass)
+	}
+	if tc.cookie != nil {
+		r.AddCookie(tc.cookie)
+	}
+	if tc.bearer != "" {
+		r.Header.Set("Authorization", "Bearer "+tc.bearer)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != tc.want {
+		t.Fatalf("status=%d want %d: %s", w.Code, tc.want, w.Body.String())
+	}
+	if w.Code == 401 {
+		wantChallenge := !strings.HasPrefix(tc.path, "/api/") || tc.path == "/api/basic-auth/check" || tc.path == "/api/health"
+		if got := w.Header().Get("WWW-Authenticate"); (got != "") != wantChallenge {
+			t.Fatalf("browser challenge=%q, want challenge=%v", got, wantChallenge)
+		}
+		if w.Header().Get("X-Lantern-Auth") != "basic" {
+			t.Fatal("missing gate failure marker")
+		}
 	}
 }
 
@@ -332,14 +364,14 @@ func TestBasicAuthSettingsPersistenceAndRevocation(t *testing.T) {
 	if w.Code != 200 || s.basicAuth.snapshot().PasswordHash != before.PasswordHash {
 		t.Fatal("blank password must preserve hash")
 	}
-	r := httptest.NewRequest("GET", "/", nil)
+	r := newTestRequest(t, "GET", "/", http.NoBody)
 	r.AddCookie(oldCookie)
 	if s.validBasicAuthCookie(r, s.basicAuth.snapshot()) {
 		t.Fatal("old cookie survived disable/re-enable")
 	}
 	cookie := w.Result().Cookies()[0]
 	w = saveBasicAuthForTest(s, `{"username":"new-entry","password":"new-pass-123"}`)
-	r = httptest.NewRequest("GET", "/", nil)
+	r = newTestRequest(t, "GET", "/", http.NoBody)
 	r.AddCookie(cookie)
 	if w.Code != 200 || s.validBasicAuthCookie(r, s.basicAuth.snapshot()) {
 		t.Fatal("credential change did not revoke cookie")
@@ -382,16 +414,19 @@ func TestBasicAuthExpiredCookieAndSecureFlag(t *testing.T) {
 	}
 	cfg := s.basicAuth.snapshot()
 	for _, expires := range []*jwt.NumericDate{nil, jwt.NewNumericDate(time.Now().Add(-time.Minute))} {
-		token, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 			Subject: cfg.Revision, Audience: jwt.ClaimStrings{"lantern-basic-auth"}, ExpiresAt: expires,
 		}).SignedString(s.basicAuthSigningKey())
-		r := httptest.NewRequest("GET", "/", nil)
-		r.AddCookie(&http.Cookie{Name: basicAuthCookie, Value: token})
+		if err != nil {
+			t.Fatalf("sign gate cookie: %v", err)
+		}
+		r := newTestRequest(t, "GET", "/", http.NoBody)
+		r.AddCookie(g3RequestCookie(basicAuthCookie, token))
 		if s.validBasicAuthCookie(r, cfg) {
 			t.Fatal("expired or unbounded cookie accepted")
 		}
 	}
-	r := httptest.NewRequest("GET", "https://example.test/login", nil)
+	r := newTestRequest(t, "GET", "https://example.test/login", http.NoBody)
 	w = httptest.NewRecorder()
 	if err := s.setBasicAuthCookie(w, r, cfg); err != nil {
 		t.Fatal(err)
@@ -417,7 +452,7 @@ func TestCORSNeverAllowsCredentials(t *testing.T) {
 	for _, origin := range []string{
 		"http://127.0.0.1:3000", "http://localhost:3000", "https://evil.test", "http://127.0.0.1.evil.test:3000",
 	} {
-		r := httptest.NewRequest("OPTIONS", "http://127.0.0.1:8787/api/settings/basic-auth", nil)
+		r := newTestRequest(t, "OPTIONS", "http://127.0.0.1:8787/api/settings/basic-auth", http.NoBody)
 		r.Header.Set("Origin", origin)
 		w := httptest.NewRecorder()
 		cors(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("preflight reached handler") })).ServeHTTP(w, r)
@@ -438,46 +473,34 @@ func TestBasicAuthPostgresLoginFlow(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
-	for _, key := range []string{basicAuthKey, authPassKey} {
-		old, exists, err := m.pg.GetSetting(key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func(key, old string, exists bool) {
-			if exists {
-				_ = m.pg.SetSetting(key, old)
-			} else {
-				_, _ = m.pg.Exec("DELETE FROM settings WHERE key=$1", key)
-			}
-		}(key, old, exists)
-	}
-	if err := m.pg.SetSetting(basicAuthKey, `{"enabled":false}`); err != nil {
-		t.Fatal(err)
+	defer closeManagerForTest(t, m)
+	defer g3RestoreSettings(t, m.pg, basicAuthKey, authPassKey)()
+	if setErr := m.pg.SetSetting(basicAuthKey, `{"enabled":false}`); setErr != nil {
+		t.Fatal(setErr)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte("admin-password"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
-		t.Fatal(err)
+	if setErr := m.pg.SetSetting(authPassKey, string(hash)); setErr != nil {
+		t.Fatal(setErr)
 	}
 	s := &Server{m: m, jwtKey: []byte("test-only-signing-key-32-characters")}
-	if err := s.basicAuth.load(m.pg); err != nil {
-		t.Fatal(err)
+	if loadErr := s.basicAuth.load(m.pg); loadErr != nil {
+		t.Fatal(loadErr)
 	}
 	adminJWT, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	body := `{"enabled":true,"username":"entry","password":"entry-password"}`
-	r := httptest.NewRequest("PUT", "/api/settings/basic-auth", strings.NewReader(body))
+	r := newTestRequest(t, "PUT", "/api/settings/basic-auth", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 401 || s.basicAuth.snapshot().Enabled {
 		t.Fatal("unauthenticated settings write succeeded")
 	}
-	r = httptest.NewRequest("PUT", "/api/settings/basic-auth", strings.NewReader(body))
+	r = newTestRequest(t, "PUT", "/api/settings/basic-auth", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+adminJWT)
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -490,13 +513,13 @@ func TestBasicAuthPostgresLoginFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	loginBody := `{"username":"LANTERN","password":"admin-password"}`
-	r = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(loginBody))
+	r = newTestRequest(t, "POST", "/api/auth/login", strings.NewReader(loginBody))
 	w = httptest.NewRecorder()
 	restarted.Handler().ServeHTTP(w, r)
 	if w.Code != 401 || w.Header().Get("X-Lantern-Auth") != "basic" || w.Header().Get("WWW-Authenticate") != "" {
 		t.Fatal("login must fail with a recoverable gate error after restart")
 	}
-	r = httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(loginBody))
+	r = newTestRequest(t, "POST", "/api/auth/login", strings.NewReader(loginBody))
 	r.SetBasicAuth("entry", "entry-password")
 	w = httptest.NewRecorder()
 	restarted.Handler().ServeHTTP(w, r)
@@ -507,7 +530,7 @@ func TestBasicAuthPostgresLoginFlow(t *testing.T) {
 		t.Fatalf("Basic Auth + existing login failed: %d %s", w.Code, w.Body.String())
 	}
 	cookie := w.Result().Cookies()[0]
-	r = httptest.NewRequest("PUT", "/api/settings/basic-auth", strings.NewReader(`{"enabled":false}`))
+	r = newTestRequest(t, "PUT", "/api/settings/basic-auth", strings.NewReader(`{"enabled":false}`))
 	r.AddCookie(cookie)
 	r.Header.Set("Authorization", "Bearer "+login.Token)
 	w = httptest.NewRecorder()
@@ -540,29 +563,29 @@ func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 	h := s.Handler()
 	for _, path := range []string{"/api/version", "/api/auth/status", "/api/logs/stream", "/api/workspace/upload", "/api/workspace/download"} {
 		t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
-			r := httptest.NewRequest("GET", path, nil)
+			r := newTestRequest(t, "GET", path, http.NoBody)
 			r.Header.Set("Authorization", "Bearer "+adminJWT)
-			r.AddCookie(&http.Cookie{Name: basicAuthCookie, Value: expired})
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			if w.Code != 401 || w.Header().Get("X-Lantern-Auth") != "basic" || w.Header().Get("WWW-Authenticate") != "" {
-				t.Fatalf("API must signal recovery without a browser challenge: %d %v", w.Code, w.Header())
+			r.AddCookie(g3RequestCookie(basicAuthCookie, expired))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			if rec.Code != 401 || rec.Header().Get("X-Lantern-Auth") != "basic" || rec.Header().Get("WWW-Authenticate") != "" {
+				t.Fatalf("API must signal recovery without a browser challenge: %d %v", rec.Code, rec.Header())
 			}
-			if w.Header().Get("Cache-Control") != "no-store" || len(w.Result().Cookies()) != 0 {
+			if rec.Header().Get("Cache-Control") != "no-store" || len(rec.Result().Cookies()) != 0 {
 				t.Fatal("gate failure must not cache or change the admin session")
 			}
 		})
 	}
 	// Reloading the current document can use Basic authorization, while the
 	// admin JWT stays in its cookie for subsequent API requests.
-	r := httptest.NewRequest("GET", "/function/tasks/", nil)
-	r.AddCookie(&http.Cookie{Name: "lantern_token", Value: adminJWT})
+	r := newTestRequest(t, "GET", "/function/tasks/", http.NoBody)
+	r.AddCookie(g3RequestCookie("lantern_token", adminJWT))
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != 401 || w.Header().Get("WWW-Authenticate") == "" {
 		t.Fatal("document navigation must still prompt for Basic authentication")
 	}
-	r = httptest.NewRequest("GET", "/api/basic-auth/check", nil)
+	r = newTestRequest(t, "GET", "/api/basic-auth/check", http.NoBody)
 	r.SetBasicAuth("entry", "entry-password")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -570,7 +593,7 @@ func TestBasicAuthExpiredSessionRecovery(t *testing.T) {
 		t.Fatalf("reauthentication failed: %d %s", w.Code, w.Body.String())
 	}
 	renewed := w.Result().Cookies()[0]
-	r = httptest.NewRequest("GET", "/api/version", nil)
+	r = newTestRequest(t, "GET", "/api/version", http.NoBody)
 	r.AddCookie(renewed)
 	r.Header.Set("Authorization", "Bearer "+adminJWT)
 	w = httptest.NewRecorder()

@@ -19,7 +19,7 @@ func TestDeferredHostToolsOrderDeterministic(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer pg.Close()
+	defer func() { checkCleanup(t, "close database", pg.Close()) }()
 
 	names := []string{"t_zeta", "t_alpha", "t_mu", "t_beta", "t_omega", "t_kappa"}
 	binds := map[string][]string{}

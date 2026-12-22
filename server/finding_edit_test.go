@@ -52,7 +52,7 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	t.Cleanup(func() { pg.Close() })
+	t.Cleanup(func() { checkCleanup(t, "close database", pg.Close()) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -66,10 +66,10 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddFinding: %v", err)
 	}
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, fid) })
+	t.Cleanup(func() { g3Exec(t, pg, `DELETE FROM findings WHERE id=$1`, fid) })
 
 	patch := func(id string, payload string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPatch, "/api/exploration/findings/"+id, bytes.NewBufferString(payload))
+		req := newTestRequest(t, http.MethodPatch, "/api/exploration/findings/"+id, bytes.NewBufferString(payload))
 		req.SetPathValue("id", id)
 		rec := httptest.NewRecorder()
 		s.patchFinding(rec, req)
@@ -84,17 +84,20 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 
 	// Over-limit remark must return 400 and must NOT partially mutate name.
 	tooLong := strings.Repeat("注", db.MaxFindingRemarkRunes+1)
-	badBody, _ := json.Marshal(map[string]string{"name": "must not apply", "remark": tooLong})
+	badBody := mustMarshal(t, map[string]string{"name": "must not apply", "remark": tooLong})
 	if w := patch(idStr, string(badBody)); w.Code != http.StatusBadRequest {
 		t.Fatalf("over-limit remark: want 400 got %d %s", w.Code, w.Body.String())
 	}
-	before, _ := pg.GetFinding(fid)
+	before, err := pg.GetFinding(fid)
+	if err != nil {
+		t.Fatalf("GetFinding: %v", err)
+	}
 	if before.Name != "original title" || before.Remark != "" {
 		t.Fatalf("validation failure mutated row: %+v", before)
 	}
 
 	// Edit all fields at once.
-	fullBody, _ := json.Marshal(map[string]string{
+	fullBody := mustMarshal(t, map[string]string{
 		"name":      "manually edited title",
 		"vulnclass": vc + "_edited",
 		"severity":  db.SeverityCritical,

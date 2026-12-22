@@ -31,7 +31,8 @@ func TestWireTools(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer pg.Close()
+	// t.Cleanup runs the restore below first, then this close.
+	t.Cleanup(func() { checkCleanup(t, "close database", pg.Close()) })
 
 	seedTools(pg)
 	hooks := newServerRuntimeHooks(pg, "", "", nil, nil, nil)
@@ -73,16 +74,21 @@ func TestWireTools(t *testing.T) {
 
 	// Edit description + add a default to a scalar param, then confirm the resolved
 	// worker tool reflects both. Restore from code default on cleanup.
-	t.Cleanup(func() { _ = pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents)) })
+	restoreAgents := mustJSON(t, rf.Agents)
+	t.Cleanup(func() {
+		checkCleanup(t, "restore record_fact", pg.UpsertToolForce(rf.Key, rf.Description, rf.Schema, restoreAgents))
+	})
 	var schema map[string]any
-	_ = json.Unmarshal(rf.Schema, &schema)
+	if decodeErr := json.Unmarshal(rf.Schema, &schema); decodeErr != nil {
+		t.Fatalf("decode record_fact schema: %v", decodeErr)
+	}
 	if props, ok := schema["properties"].(map[string]any); ok {
 		if conf, ok := props["confidence"].(map[string]any); ok {
 			conf["default"] = "inferred"
 		}
 	}
-	edited := mustJSON(schema)
-	if err := pg.UpdateTool(rf.Key, "EDITED DESC", edited, mustJSON([]string{"worker"}), true); err != nil {
+	edited := mustJSON(t, schema)
+	if err := pg.UpdateTool(rf.Key, "EDITED DESC", edited, mustJSON(t, []string{"worker"}), true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -97,14 +103,15 @@ func TestWireTools(t *testing.T) {
 	// Default injection: omit confidence → handler input should carry the default.
 	// We can't run the real handler (nil store), but InputSchema must show the default.
 	sc := got.InputSchema()
-	props := sc["properties"].(map[string]any)
-	conf := props["confidence"].(map[string]any)
+	props := g3As[map[string]any](t, sc["properties"], "schema properties")
+	conf := g3As[map[string]any](t, props["confidence"], "confidence schema")
 	if conf["default"] != "inferred" {
 		t.Errorf("confidence.default = %v, want inferred", conf["default"])
 	}
 }
 
-func mustJSON(v any) json.RawMessage {
-	b, _ := json.Marshal(v)
-	return b
+// mustJSON returns the JSON of v, or stops the test.
+func mustJSON(t testing.TB, v any) json.RawMessage {
+	t.Helper()
+	return mustMarshal(t, v)
 }
