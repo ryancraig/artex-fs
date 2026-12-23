@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -172,7 +173,9 @@ func TestTaskArchivePackageSkipsUnixSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var logBuf bytes.Buffer
+	// The global logger also gets lines from the loops of earlier tests, so
+	// the buffer locks each write and read.
+	var logBuf lockedBuffer
 	prevOut := log.Writer()
 	log.SetOutput(&logBuf)
 	t.Cleanup(func() { log.SetOutput(prevOut) })
@@ -340,4 +343,23 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !os.IsNotExist(err) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
 	}
+}
+
+// lockedBuffer is a bytes.Buffer that goroutines can write at the same time
+// as a test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

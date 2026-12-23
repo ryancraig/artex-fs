@@ -45,8 +45,10 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
 	s.archiveWG.Wait()
 	// The archive test below replaces the cancelled service context. Wait for
-	// the side-question snapshot writer too before the test reuses this fixture.
+	// the side-question snapshot writer and the background services too, which
+	// read that context, before the test reuses this fixture.
 	<-s.side.done
+	s.servicesWG.Wait()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)

@@ -53,12 +53,15 @@ func (e *Engine) markSettling(taskID string) bool {
 // ---------- in-flight count (worker.Execute + planner.Plan), used for drain ----------
 
 // inflightCounter returns the counter of the running operations of the task.
+// Other goroutines can load and change the counter as soon as LoadOrStore
+// stores it, so this function compares pointers and does not read its value.
 func (e *Engine) inflightCounter(taskID string) *int64 {
 	assert.That(e != nil, "engine must not be nil")
-	v, loaded := e.inflight.LoadOrStore(taskID, new(int64))
+	fresh := new(int64)
+	v, loaded := e.inflight.LoadOrStore(taskID, fresh)
 	counter, ok := v.(*int64)
 	assert.That(ok && counter != nil, "inflight counter must be an *int64")
-	assert.That(loaded || *counter == 0, "a new inflight counter must start at 0")
+	assert.That(loaded || counter == fresh, "a stored inflight counter must be the new one")
 	return counter
 }
 
@@ -460,6 +463,6 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task, reason strin
 func (e *Engine) finalRoundPlanner(t *Task) *agent.Planner {
 	assert.That(e != nil && t != nil, "engine and task must not be nil")
 	planner, worker := e.snapshotFor(t)
-	assert.That(e.resolveAuthoritative || (planner == nil) == (worker == nil), "the task snapshot must give both or none of planner and worker")
+	assert.That(e.resolverAuthoritative() || (planner == nil) == (worker == nil), "the task snapshot must give both or none of planner and worker")
 	return planner
 }

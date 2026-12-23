@@ -152,6 +152,7 @@ type Server struct {
 	archiveWake       chan struct{}
 	archiveWG         sync.WaitGroup
 	credentialWake    chan struct{}
+	servicesWG        sync.WaitGroup // the background services of the database; Close waits for them
 	proxyReconnect    proxyReconnectSupervisor
 	proxyPoolWake     chan struct{}
 	proxyPoolWG       sync.WaitGroup
@@ -256,7 +257,7 @@ func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, buil
 	s.startTaskArchiveWorker(ctx)
 	if m.pg != nil {
 		s.seedCredentialProcessor()
-		go s.runCredentialProcessor()
+		s.goService(s.runCredentialProcessor)
 	}
 	s.wireInterceptReviewer() // the model approves a command that agrees with no intercept rule
 	return s
@@ -307,16 +308,18 @@ func (s *Server) startDatabaseServices(ctx, logCtx context.Context) {
 		log.Printf("[retester] seed: %v", err)
 	}
 	s.localizeSeededDefaults() // one time: change the Chinese prompts, tool text and rule names of an old database to English
-	go s.evidenceStore().RunGC(ctx)
+	evidence := s.evidenceStore()
+	s.goService(func() { evidence.RunGC(ctx) })
 	s.seedPythonInterpreter() // custom script tools: find the python interpreter at startup and keep it (only when empty)
 	// The calendar scheduler starts after the restore of the saved tasks.
 	// The engine that sends finding IM messages runs next to the Scheduler, but
 	// apart from it. Messages must go out in 3s, the triggers have their own
 	// rate, and a failure in one must not stop the other.
-	go newNotifier(s).Run(ctx)
+	notifier := newNotifier(s)
+	s.goService(func() { notifier.Run(ctx) })
 	// Fill the tool cache of each enabled MCP that has no tools yet (for example
 	// the seeded browser MCP at the first run). It runs apart, so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup(ctx)
+	s.goService(func() { s.discoverEmptyMCPsOnStartup(ctx) })
 	s.logs = activeLogSink()
 	s.logs.SetDB(logCtx, m.pg) // restore the last 100 log rows and start the async save
 }
@@ -343,10 +346,24 @@ func (s *Server) applyStartupLLM() {
 	log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 }
 
-// Close waits for the proxy pool supervisor to stop before the Manager closes the DB.
+// goService runs fn as a background service of the server. Each service stops
+// when the server context ends, and Close waits for each one.
+func (s *Server) goService(fn func()) { // semscope: allow(NASA-P10-09) each service is a closure over its own state, and one helper tracks all of them
+	assert.That(s != nil && fn != nil, "server and service must not be nil")
+	s.servicesWG.Add(1)
+	go func() {
+		defer s.servicesWG.Done()
+		fn()
+	}()
+}
+
+// Close waits for the proxy pool supervisor and the background services to
+// stop before the Manager closes the DB. They stop when the server context
+// ends, so the caller cancels that context first.
 func (s *Server) Close() {
 	if s != nil {
 		s.proxyPoolWG.Wait()
+		s.servicesWG.Wait()
 	}
 }
 

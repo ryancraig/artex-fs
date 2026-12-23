@@ -156,15 +156,15 @@ type Engine struct {
 	inflight     sync.Map // taskID -> *int64, count of planner.Plan and worker.Execute calls in progress (for drain)
 	coordStarted sync.Map // taskID -> bool, the deadline coordinator started (Run and reload start it one time only)
 
-	// resolve returns the planner and worker of a task. The server installs it as
-	// the task router, which has the authority. A nil,nil result means that the
-	// task cannot run now (for example, its failover chain has no profile left).
-	// There is no fallback to the global pair.
-	resolve              func(t *Task) (*agent.Planner, *agent.Worker) // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
-	resolveAuthoritative bool
-	workerResolve        func(t *Task, slot WorkerSlot) (*agent.Worker, error) // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
-	slotState            sync.Map                                              // task/slot -> slotAvailability
-	slotPlans            sync.Map                                              // task -> snapshot of slot name/profile routing that does not change
+	// resolver returns the planner and worker of a task. The server installs it
+	// as the task router, which has the authority. A nil,nil result means that
+	// the task cannot run now (for example, its failover chain has no profile
+	// left). There is no fallback to the global pair. The pointer is atomic, so
+	// a resolver can change while the loops of a task read it.
+	resolver      atomic.Pointer[agentResolver]
+	workerResolve func(t *Task, slot WorkerSlot) (*agent.Worker, error) // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
+	slotState     sync.Map                                              // task/slot -> slotAvailability
+	slotPlans     sync.Map                                              // task -> snapshot of slot name/profile routing that does not change
 	// readiness reports whether the user set a global LLM provider. Ready() and
 	// the llm_configured indicator use it. The server sets it one time at startup;
 	// nil means not ready.
@@ -854,16 +854,30 @@ func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn } // semscope: 
 // gives it). The server calls it one time at startup, before a task loop runs,
 // so the reads need no lock.
 func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) { // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
-	e.resolve = fn
-	e.resolveAuthoritative = false
+	assert.That(e != nil, "engine must not be nil")
+	e.resolver.Store(&agentResolver{fn: fn})
 }
 
 // SetAuthoritativeAgentResolver installs a resolver whose nil result must not
 // go to the global provider. Failover chains of a task use it, so a chain with
 // no profile left cannot go around its limit without a sign.
 func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) { // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
-	e.resolve = fn
-	e.resolveAuthoritative = true
+	assert.That(e != nil, "engine must not be nil")
+	e.resolver.Store(&agentResolver{fn: fn, authoritative: true})
+}
+
+// agentResolver is a planner/worker resolver and whether its nil result is
+// final. The engine keeps both in one value, so a reader never sees the
+// function of one resolver with the flag of another.
+type agentResolver struct {
+	fn            func(t *Task) (*agent.Planner, *agent.Worker) // semscope: allow(NASA-P10-09) the server installs this callback at startup because it closes over the server state
+	authoritative bool
+}
+
+// resolverAuthoritative reports whether the installed resolver is authoritative.
+func (e *Engine) resolverAuthoritative() bool {
+	r := e.resolver.Load()
+	return r != nil && r.authoritative
 }
 
 // SetWorkerResolver installs the resolver that gives the worker of a slot with
@@ -909,9 +923,9 @@ func (e *Engine) reportSlotAvailability(t *Task, slot WorkerSlot, err error) {
 // example, its failover chain has no profile left). There is no fallback to
 // the global pair.
 func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
-	if e.resolve != nil {
-		p, w := e.resolve(t)
-		if (p != nil && w != nil) || e.resolveAuthoritative {
+	if r := e.resolver.Load(); r != nil && r.fn != nil {
+		p, w := r.fn(t)
+		if (p != nil && w != nil) || r.authoritative {
 			return p, w
 		}
 	}
