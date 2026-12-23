@@ -141,10 +141,10 @@ Reports show the last retest of each finding. With `"require_verified_fix": true
 ```bash
 scripts/mk.sh build    # compile the commands to bin/
 scripts/mk.sh check    # run each gate that does not need a container
-scripts/mk.sh test     # run the Go tests with the race detector
+scripts/mk.sh test     # run each Go test with the race detector on its own database
 ```
 
-The store tests need a PostgreSQL database. Set `LANTERN_PG_DSN` to an empty test database. `scripts/mk.sh help` lists all targets.
+The tests need a PostgreSQL server. Set `LANTERN_TEST_ADMIN_DSN` to the DSN of a user that can create databases. `scripts/mk.sh e2e` needs `LANTERN_PG_DSN`, an empty test database. `scripts/mk.sh help` lists all targets.
 
 `scripts/mk.sh` uses [zmake](https://github.com/infrashift/zmake) and the `ZMakefile`. If zmake is not installed, it uses GNU Make and the `Makefile`. The two files have the same targets, and you can also run `zmake` or `make` directly. `scripts/install-zmake.sh ~/.local/bin` installs the version in `tools.lock`.
 

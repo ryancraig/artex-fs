@@ -7,8 +7,7 @@
 <!-- Name each check that you did not run. -->
 
 - [ ] `scripts/mk.sh check`
-- [ ] `scripts/mk.sh test`
-- [ ] `python3 ci/go-tests-isolated.py` with a test database
+- [ ] `scripts/mk.sh test` with a test PostgreSQL
 - [ ] `scripts/mk.sh image verify`, when the image or a skill changed
 
 ## Rules

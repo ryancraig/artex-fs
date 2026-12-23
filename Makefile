@@ -19,6 +19,7 @@ HELP_FILE := ZMakefile
 BIN_DIR := bin
 CMDS := $(sort $(notdir $(wildcard cmd/*)))
 IMAGE ?= infrashift/lantern:v0.1.0-dev
+TEST_JOBS ?= 4
 COMPOSE_BIN ?= docker compose
 COMPOSE := $(COMPOSE_BIN) --env-file .env.safe -f docker-compose.safe.yml
 
@@ -32,9 +33,10 @@ build:
 	@for c in $(CMDS); do echo "build $$c"; CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags="-buildid=" -o $(BIN_DIR)/$$c ./cmd/$$c || exit 1; done
 	$(GO) build ./...
 
-## test: run the Go tests with the race detector
+## test: run each Go test with the race detector on its own database (LANTERN_TEST_ADMIN_DSN)
 test:
-	$(GO) test -race -count=1 ./...
+	@test -n "$(LANTERN_TEST_ADMIN_DSN)" || { echo "LANTERN_TEST_ADMIN_DSN is required (admin DSN of a test PostgreSQL)" >&2; exit 1; }
+	python3 ci/go-tests-isolated.py --race --jobs $(TEST_JOBS)
 
 ## englishguard: verify English-only shipped source
 englishguard:

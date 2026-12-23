@@ -20,6 +20,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--output', default='artifacts/go-tests')
 parser.add_argument('--package', action='append', dest='packages')
 parser.add_argument('--jobs', type=int, default=1, help='number of tests that run at the same time')
+parser.add_argument('--race', action='store_true', help='build the test binaries with the race detector')
 args = parser.parse_args()
 if not 1 <= args.jobs <= 32:
     parser.error('--jobs must be 1 to 32')
@@ -88,7 +89,8 @@ with tempfile.TemporaryDirectory(prefix='lantern-test-binaries-') as temporary, 
         if int(internal) + int(external) == 0:
             continue
         binary = Path(temporary) / f'package-{index}.test'
-        subprocess.run(['go', 'test', '-c', '-o', str(binary), import_path], cwd=root, check=True)
+        build = ['go', 'test', '-c'] + (['-race'] if args.race else []) + ['-o', str(binary), import_path]
+        subprocess.run(build, cwd=root, check=True)
         discovery_env = dict(os.environ)
         discovery_env.pop('LANTERN_PG_DSN', None)
         listing = subprocess.check_output([str(binary), '-test.list', '^Test'], cwd=directory,
