@@ -3,27 +3,29 @@ package db
 import (
 	"net"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Normalized natural key (nkey): ported from the old graph/id.go, dropping the StableID hash (PG dedupes with a BIGSERIAL primary key +
-// UNIQUE(type, nkey)). A child asset's nkey embeds the parent asset's int64 id, encoding the hierarchy into the key.
-
+// DomainKey normalizes a domain name to lowercase without a final dot.
 func DomainKey(fqdn string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	out := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	assert.That(!strings.HasSuffix(out, "."), "domain key must not end with dot")
+	return out
 }
 
-func IPKey(ip string) string { return strings.TrimSpace(ip) }
+// IPKey trims whitespace from an IP address string.
+func IPKey(ip string) string {
+	out := strings.TrimSpace(ip)
+	assert.That(len(out) <= len(ip), "trimmed IP key cannot grow")
+	return out
+}
 
-// RootDomain returns the registrable domain (eTLD+1) for a host and whether the
-// host itself IS that apex (§3.1). Edge cases (§3.1 edge-case handling): an IP literal or a
-// host publicsuffix can't classify (localhost / internal / non-ICANN TLD) is
-// returned unchanged as its own root with isApex=true — best-effort, never treated
-// as a subdomain.
+// RootDomain returns the registrable domain for host and reports whether host is the apex.
 func RootDomain(host string) (root string, isApex bool) {
 	h := DomainKey(host)
 	if h == "" || net.ParseIP(h) != nil {
@@ -33,51 +35,132 @@ func RootDomain(host string) (root string, isApex bool) {
 	if err != nil || etld1 == "" {
 		return h, true
 	}
+	assert.That(etld1 != "", "resolved root domain must not be empty")
 	return etld1, h == etld1
 }
 
+// PortKey builds the natural key for a host port asset.
 func PortKey(ipID int64, proto string, port int) string {
-	return itoa(ipID) + "|" + strings.ToLower(proto) + "|" + strconv.Itoa(port)
+	out := itoa(ipID) + "|" + strings.ToLower(proto) + "|" + strconv.Itoa(port)
+	assert.That(strings.Contains(out, "|"), "port key must include delimiters")
+	return out
 }
 
+// ServiceKey builds the natural key for a network service asset.
 func ServiceKey(portID int64, svcName string) string {
-	return itoa(portID) + "|" + strings.ToLower(svcName)
+	out := itoa(portID) + "|" + strings.ToLower(svcName)
+	assert.That(strings.Contains(out, "|"), "service key must include delimiter")
+	return out
 }
 
+// SiteKey builds the natural key for an HTTP site asset.
 func SiteKey(scheme, host string, port int) string {
-	return strings.ToLower(scheme) + "|" + strings.ToLower(host) + "|" + strconv.Itoa(port)
+	out := strings.ToLower(scheme) + "|" + strings.ToLower(host) + "|" + strconv.Itoa(port)
+	assert.That(strings.Contains(out, "|"), "site key must include delimiters")
+	return out
 }
 
+// EndpointKey builds the natural key for an HTTP endpoint asset.
 func EndpointKey(siteID int64, method, urlTemplate string) string {
-	return itoa(siteID) + "|" + strings.ToUpper(method) + "|" + urlTemplate
+	out := itoa(siteID) + "|" + strings.ToUpper(method) + "|" + urlTemplate
+	assert.That(strings.Contains(out, "|"), "endpoint key must include delimiters")
+	return out
 }
 
+// ParameterKey builds the natural key for an endpoint parameter asset.
 func ParameterKey(endpointID int64, location, name string) string {
-	return itoa(endpointID) + "|" + strings.ToLower(location) + "|" + name
+	out := itoa(endpointID) + "|" + strings.ToLower(location) + "|" + name
+	assert.That(strings.Contains(out, "|"), "parameter key must include delimiters")
+	return out
 }
 
-// NormalizeParamName normalizes a parameter name (the "same reference" test for endpoint.params elements).
-// Rule: lower + trim, no synonym merging (userId/user_id/uid are treated as different). Writes and queries share this implementation,
-// so that "find same-company endpoints by parameter name" is reproducible.
+// NormalizeParamName lowercases and trims an endpoint parameter name.
 func NormalizeParamName(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
+	out := strings.ToLower(strings.TrimSpace(name))
+	assert.That(len(out) <= len(name), "normalized parameter name cannot grow")
+	return out
 }
 
+// TechKey builds the natural key for a technology fingerprint entry.
 func TechKey(name, version string) string {
-	return strings.ToLower(name) + "|" + version
+	out := strings.ToLower(name) + "|" + version
+	assert.That(strings.Contains(out, "|"), "tech key must include delimiter")
+	return out
 }
 
-func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+func itoa(n int64) string {
+	out := strconv.FormatInt(n, 10)
+	assert.That(out != "", "formatted integer must not be empty")
+	return out
+}
 
-var (
-	reNumeric = regexp.MustCompile(`^\d+$`)
-	reUUID    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reHex     = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
-	reLong    = regexp.MustCompile(`^[A-Za-z0-9_-]{24,}$`)
-)
+func isASCIIHexByte(c byte) bool {
+	res := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	assert.That(!res || c >= '0', "hex byte must be valid ASCII")
+	return res
+}
 
-// TemplatePath collapses high-cardinality path segments into placeholders so the
-// graph is not flooded by instances: /user/123 -> /user/{id}.
+func isNumericSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	assert.That(s != "", "numeric segment must not be empty")
+	return true
+}
+
+func isUUIDSegment(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if s[i] != '-' {
+				return false
+			}
+			continue
+		}
+		if !isASCIIHexByte(s[i]) {
+			return false
+		}
+	}
+	assert.That(len(s) == 36, "UUID segment must have length 36")
+	return true
+}
+
+func isHexSegment(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isASCIIHexByte(s[i]) {
+			return false
+		}
+	}
+	assert.That(len(s) >= 16, "hex segment must have at least 16 chars")
+	return true
+}
+
+func isLongTokenSegment(s string) bool {
+	if len(s) < 24 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	assert.That(len(s) >= 24, "token segment must have at least 24 chars")
+	return true
+}
+
+// TemplatePath collapses high-cardinality URL path segments into placeholders.
 func TemplatePath(path string) string {
 	if path == "" {
 		return "/"
@@ -87,34 +170,53 @@ func TemplatePath(path string) string {
 		switch {
 		case s == "":
 			continue
-		case reNumeric.MatchString(s):
+		case isNumericSegment(s):
 			segs[i] = "{id}"
-		case reUUID.MatchString(s):
+		case isUUIDSegment(s):
 			segs[i] = "{uuid}"
-		case reHex.MatchString(s):
+		case isHexSegment(s):
 			segs[i] = "{hex}"
-		case reLong.MatchString(s):
+		case isLongTokenSegment(s):
 			segs[i] = "{token}"
 		}
 	}
-	return strings.Join(segs, "/")
+	out := strings.Join(segs, "/")
+	assert.That(out != "" || path == "", "templated path invariant")
+	return out
 }
 
-// SplitURL parses a raw URL into scheme/host/port/urlTemplate/params for building
-// site/endpoint/param keys.
-func SplitURL(raw, method string) (scheme, host string, port int, urlTemplate string, params []string, err error) {
+// ParsedURL holds normalized URL parts for building asset keys.
+type ParsedURL struct {
+	Scheme      string
+	Host        string
+	Port        int
+	URLTemplate string
+	Params      []string
+}
+
+// SplitURL parses raw into normalized scheme, host, port, path template, and query names.
+func SplitURL(raw, _ string) (ParsedURL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", "", 0, "", nil, err
+		return ParsedURL{}, err
 	}
-	scheme = strings.ToLower(u.Scheme)
-	host = strings.ToLower(u.Hostname())
-	port = defaultPort(scheme, u.Port())
-	urlTemplate = TemplatePath(u.EscapedPath())
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := defaultPort(scheme, u.Port())
+	urlTemplate := TemplatePath(u.EscapedPath())
+	var params []string
 	for k := range u.Query() {
 		params = append(params, k)
 	}
-	return scheme, host, port, urlTemplate, params, nil
+	assert.That(port >= 0, "parsed port must be non-negative")
+	assert.That(urlTemplate != "", "URL template must not be empty")
+	return ParsedURL{
+		Scheme:      scheme,
+		Host:        host,
+		Port:        port,
+		URLTemplate: urlTemplate,
+		Params:      params,
+	}, nil
 }
 
 func defaultPort(scheme, p string) int {

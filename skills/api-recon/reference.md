@@ -1,10 +1,10 @@
 # api-recon — reference manual
 
-Grep recipes, `config.json` templates, and troubleshooting. All greps run against the `js/` directory. If a bundle is a single line, run `js-beautify` or `sed 's/}/}\n/g'` first; a raw grep with a context window is usually enough.
+Grep recipes, `config.json` templates, and fixes for problems. All greps run against the `js/` directory. If a bundle is a single line, run `js-beautify` or `sed 's/}/}\n/g'` first; a raw grep with a context window is usually enough.
 
 ## Script notes
 
-Every file in `scripts/` is a **reference template** and must be adjusted for the target site before running. Typical changes:
+Every file in `scripts/` is a **reference template**. You must adjust it for the target site before you run it. Typical changes:
 
 | Script | Common adjustments |
 |---|---|
@@ -16,7 +16,7 @@ Every file in `scripts/` is a **reference template** and must be adjusted for th
 | `build_perm_tree.py` | `userRouteAuth` parsing, `ROOTS`/`PREFIX_PARENT` hierarchy heuristics, stub outer field names |
 | `config.json` | the single entry point for all the site-specific parameters above |
 
-Place adjusted files in the task working directory (e.g. `recon/`), and note the specific changes relative to the reference scripts in the report.
+Place adjusted files in the task work directory (e.g. `recon/`), and note the specific changes relative to the reference scripts in the report.
 
 ---
 
@@ -79,9 +79,9 @@ grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 | In-bundle `userRouteAuth` | `{ CODE: { url, name? } }` | code → frontend path |
 | In-bundle `routeMap` | `{ KEY: { name, link } }` | Alias resolution (webpack `o.DASHBOARD`) |
 
-Read the consumer code to confirm: how `getResultTree(tree, permissions)` filters, and which field `v-if` / `hasAuth(code)` checks.
+Read the consumer code to verify: how `getResultTree(tree, permissions)` filters, and which field `v-if` / `hasAuth(code)` checks.
 
-**Manual forging** (small sites): build a permissive payload → `stubs`.
+**Manual forgery** (small sites): build a permissive payload → `stubs`.
 
 **Full permission-tree reconstruction** (large sites where the sidebar/submodules remain blank): see **section I**.
 
@@ -153,13 +153,13 @@ Read the consumer code to confirm: how `getResultTree(tree, permissions)` filter
 Field notes:
 - `runtimeMode`: `depth` (Puppeteer), `coverage` (browser MCP), `both`
 - `cookies[].value` prefixes: `b64json:` → base64(JSON); `json:` → raw JSON; no prefix → literal
-- `forward: true` forwards real requests and rewrites code fields; `false` is fully offline stubbing
+- `forward: true` forwards real requests and rewrites code fields; `false` uses only offline stubs
 - `mockTier`: the preload level enabled in coverage mode, e.g. `L1+L2`, `L1+L2+L3`
-- `routes` comes from `routes.txt`; after forging menus the harness automatically appends `<a href>`
+- `routes` comes from `routes.txt`; after you forge menus, the harness automatically appends `<a href>`
 - `captureResponses` / `recordWs` apply only in depth mode
-- `waitUntil`: use `domcontentloaded` for large SPAs to avoid hanging on `networkidle2`
+- `waitUntil`: use `domcontentloaded` for large SPAs so that `page.goto` does not hang on `networkidle2`
 - `routeTimeout`: per-route `page.goto` timeout (milliseconds)
-- `proxy`: Puppeteer `--proxy-server`; `HTTP_PROXY` / `HTTPS_PROXY` can also be set
+- `proxy`: Puppeteer `--proxy-server`; you can also set `HTTP_PROXY` / `HTTPS_PROXY`
 
 ### B1. Dual-stub template (role_permissions + permissions/all)
 
@@ -199,7 +199,7 @@ The outer field names (`response_code` / `code` / `data`) must match the A2 inte
 
 ## C. coverage mode: preload configuration
 
-Edit the `CONFIG` object at the top of `scripts/preload.js`, or replace it before CDP injection:
+Edit the `CONFIG` object at the top of `scripts/preload.js`, or replace it before you inject it through CDP:
 
 ```javascript
 const CONFIG = {
@@ -287,31 +287,31 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 
 ## G. Hardened targets
 
-When the server validates the session progressively (unforgeable signed cookies, server-rendered menus that cannot be stubbed), runtime stalls at the shell. Expected behavior:
+When the server verifies the session progressively (unforgeable signed cookies, server-rendered menus that you cannot stub), runtime stalls at the shell. Expected behavior:
 
 - **Static is enough for endpoint enumeration** — module paths are in the code
-- If authorization permits, run the same harness with a **real session**: `forward: true`, no neutralize needed, capturing real methods/params/responses
+- If authorization permits, run the same harness with a **real session**: `forward: true`, no neutralize needed; the harness captures real methods/params/responses
 
 ---
 
 ## H. Single-task checklist
 
-1. Confirm the authorization scope
+1. Verify the authorization scope
 2. **Read** `scripts/harvest_static.py` → adjust for the target → run → review `api_static.txt`, `routes.txt`
 3. **Phase 1b**: path anchor windowing + binding layer → `param_candidates.json` (section J)
 4. Reverse A1/A2/A3 → write the site-specific `config.json`
 5. **Read and adjust** `runtime_harvest.js` / `preload.js` before running
 6. `runtimeMode=depth`: `npm install` → run the adjusted harvest script
 7. `runtimeMode=coverage/both`: inject the adjusted preload at document-start → browser MCP dynamic enumeration + **parameter trigger matrix**
-8. Module not rendering → **section I permission-tree reconstruction** → patch stubs → rerun
+8. Module does not render → **section I permission-tree reconstruction** → patch stubs → rerun
 9. Multi-sample parameter diff + error reverse-inference → `params_merged.json`
-10. Merge → `site_map.json` + `api_merged.txt`, honestly noting coverage, gaps, and script changes
+10. Merge → `site_map.json` + `api_merged.txt`, and honestly note coverage, gaps, and script changes
 
 ---
 
 ## I. Permission-tree reconstruction (Phase 4 in depth)
 
-Use when forging simple `menus: [{ path, show: true }]` does not work and submodules still do not mount.
+Use this section when a forged simple `menus: [{ path, show: true }]` does not work and submodules still do not mount.
 
 ### I1. Locate the auth module
 
@@ -321,7 +321,7 @@ grep -l 'routeMap\|routeLink' js/*.js
 grep -rhoaE 'getResultTree|role_permissions|permissions/all' js | head
 ```
 
-Record: **permission API path**, **response field names**, **consuming chunk filenames**.
+Record: **permission API path**, **response field names**, **filenames of the chunks that use it**.
 
 ### I2. Extract routeMap
 
@@ -343,7 +343,7 @@ python3 scripts/build_perm_tree.py recon/js recon/ --config recon/config.json
 ```
 
 Script logic:
-1. Parse `userRouteAuth={MONITOR:{url:...},...}` (including webpack aliases such as `He=o.DASHBOARD`)
+1. Parse `userRouteAuth={MONITOR:{url:...},...}` (this includes webpack aliases such as `He=o.DASHBOARD`)
 2. Resolve aliases through `route_map.json` → real paths
 3. Infer parents by code prefix (`MONITOR_ALERT` → `MONITOR`)
 4. Output `permissions_tree.json`, `permissions_all_stub.json`, `role_permissions_stub.json`
@@ -378,8 +378,8 @@ node recon/runtime_harvest.js recon/config.json
 
 ### I6. If still failing
 
-- **coverage mode**: click the sidebar + tabs; permission gating may request only after interaction
-- **Stub fields**: compare the nesting of a real API (curl + real session) with the stub
+- **coverage mode**: click the sidebar + tabs; permission gating may request only after user input
+- **Stub fields**: compare the nested structure of a real API (curl + real session) with the stub
 - **Additional guards**: grep button-level checks such as `hasPermission|checkRole|func.`, and extend `role_permissions.permissions`
 - **Static fallback**: module API paths are still in `api_static.txt`; runtime only adds METHOD/body; parameters remain in `param_candidates.json` + recorded samples
 
@@ -442,7 +442,7 @@ Runtime fill-in: in DevTools → Network → request → **Initiator** (call sta
 grep -rhoaE 'encrypt|decrypt|sign|CryptoJS|sm2|sm3|sm4|RSA|AES' js | head
 ```
 
-**Do not guess fields from ciphertext** — hook the encryption function's **input** and record the plaintext payload before encryption; write conclusions into `config.json` / `param_candidates.json`.
+**Do not guess fields from ciphertext** — hook the **input** of the encrypt function, and record the plaintext payload before the function encrypts it. Write conclusions into `config.json` / `param_candidates.json`.
 
 ### J6. Parameter trigger matrix (required in Phase 3)
 

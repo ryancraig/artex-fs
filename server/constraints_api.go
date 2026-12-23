@@ -1,40 +1,37 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Manual CRUD endpoints for the overview's "Constraint management" card, plus resolution of the
-// injection-scope switches. Operation constraints (allow/deny) are written to the same task_constraints
-// table as the agent-side set_constraints tool; here a human adds/edits/deletes them directly in the UI.
-// Constraints are only prompt context -- changes do NOT notify the planner; the next planning round simply
-// reads them from the DB (product decision). Every mutating handler goes through
-// beginTaskOperation/decInflight to avoid racing with task deletion (same as the goal/intent CRUD).
+// Manual constraint CRUD endpoints and prompt-scope toggles.
+// Changes to constraints do not wake the planner; the next round reads them.
 
-// Settings keys for the injection-scope switches; both default to on (GetBool's second argument = true).
+// Settings keys for prompt scope switches. Both default to true.
 const (
 	settingConstraintsInjectPlanner = "constraints_inject_planner"
 	settingConstraintsInjectWorker  = "constraints_inject_worker"
 )
 
-// constraintInjectPlanner / constraintInjectWorker report whether operation constraints are injected
-// into the corresponding agent's system prompt (default on). Passed to the planner/worker as resolvers
-// and read every round, so flipping the switch takes effect immediately.
+// constraintInjectPlanner reports if the planner prompt includes constraints.
 func (s *Server) constraintInjectPlanner() bool {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	return s.m.pg.GetBool(settingConstraintsInjectPlanner, true)
 }
 
 func (s *Server) constraintInjectWorker() bool {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	return s.m.pg.GetBool(settingConstraintsInjectWorker, true)
 }
 
-// listConstraints returns all operation constraints of this task (allow first, deny last).
+// listConstraints returns all constraints of the task.
 func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -45,11 +42,13 @@ func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(t.ID != "", "task id must not be empty")
 	writeJSON(w, 200, map[string]any{"constraints": constraintDTOs(rows)})
 }
 
-// addConstraint manually adds one operation constraint (kind=allow|deny). Does not notify the planner.
+// addConstraint saves one constraint for the task.
 func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -65,8 +64,8 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		Text string `json:"text"`
 		Kind string `json:"kind"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ConstraintRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -84,11 +83,13 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(id > 0, "added constraint id must be positive")
 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: "human"})
 }
 
-// editConstraint manually edits one constraint (kind + text). Does not notify the planner.
+// editConstraint updates one constraint for the task.
 func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -109,8 +110,8 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		Text string `json:"text"`
 		Kind string `json:"kind"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if decErr := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ConstraintRequest", &body); decErr != nil {
+		writeErr(w, bodyErrorStatus(decErr), "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -123,15 +124,17 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "kind must be allow or deny")
 		return
 	}
-	if err := t.Store.UpdateConstraint(cid, kind, text); err != nil {
-		writeErr(w, 500, err.Error())
+	if updateErr := t.Store.UpdateConstraint(cid, kind, text); updateErr != nil {
+		writeErr(w, 500, updateErr.Error())
 		return
 	}
+	assert.That(cid > 0, "updated constraint id must be positive")
 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(cid, 10), Kind: kind, Text: text})
 }
 
-// deleteConstraint manually deletes one constraint. Does not notify the planner.
+// deleteConstraint deletes one constraint for the task.
 func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -148,14 +151,15 @@ func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad constraint id")
 		return
 	}
-	if err := t.Store.DeleteConstraint(cid); err != nil {
-		writeErr(w, 500, err.Error())
+	if delErr := t.Store.DeleteConstraint(cid); delErr != nil {
+		writeErr(w, 500, delErr.Error())
 		return
 	}
+	assert.That(cid > 0, "deleted constraint id must be positive")
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
-// normalizeConstraintKind lowercases + validates the kind; "" on invalid.
+// normalizeConstraintKind trims and checks kind; it returns "" if invalid.
 func normalizeConstraintKind(k string) string {
 	k = strings.TrimSpace(strings.ToLower(k))
 	if k == "allow" || k == "deny" {
@@ -164,7 +168,7 @@ func normalizeConstraintKind(k string) string {
 	return ""
 }
 
-// constraintDTOs converts db rows to the frontend shape.
+// constraintDTOs converts db constraint rows into API DTOs.
 func constraintDTOs(in []db.Constraint) []ConstraintDTO {
 	out := make([]ConstraintDTO, 0, len(in))
 	for _, c := range in {
@@ -176,5 +180,6 @@ func constraintDTOs(in []db.Constraint) []ConstraintDTO {
 			TS:     rfc3339(c.CreatedAt),
 		})
 	}
+	assert.That(len(out) == len(in), "dto slice length must match input")
 	return out
 }

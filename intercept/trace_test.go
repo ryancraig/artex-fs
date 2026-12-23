@@ -1,28 +1,33 @@
 package intercept
 
 import (
-	"context"
 	"strings"
 	"sync"
 	"testing"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
+type testCallCompleter struct {
+	fn func(status, output string, truncated bool)
+}
+
+func (c testCallCompleter) Complete(status, output string, truncated bool) {
+	c.fn(status, output, truncated)
+}
+
 func TestTraceExactCorrelationAndSnapshot(t *testing.T) {
-	ctx, trace := WithTrace(context.Background(), "save report", []db.InterceptContextEntry{{Kind: "user", Text: "prior message"}})
+	ctx, trace := WithTrace(t.Context(), "save report", []db.InterceptContextEntry{{Kind: "user", Text: "prior message"}})
 	trace.Start("call-a", "Write", []byte(`{"path":"a","n":12345678901234567890}`))
 	trace.Append(db.InterceptContextEntry{Kind: "text", Text: "later context"})
 	callCtx := WithCall(ctx, "Write", []byte(`{ "n":12345678901234567890, "path":"a" }`))
-	// "pending" (the ask path) keeps the full snapshot; see TestAuditAllowDropsSnapshot
-	// for why a routine allow does not.
 	a := auditFor(callCtx, Decision{Action: "ask"}, nil, "pending")
 	if a.Correlation != "exact" || a.ToolUseID != "call-a" || len(a.Context) != 1 || a.Context[0].Text != "prior message" {
 		t.Fatalf("wrong snapshot: %+v", a)
 	}
 	var got string
-	trace.bind("call-a", func(status, output string, cut bool) { got = status + ":" + output })
+	trace.bind("call-a", testCallCompleter{fn: func(status, output string, _ bool) { got = status + ":" + output }})
 	trace.Complete("different-call", "wrong", false)
 	if got != "" {
 		t.Fatal("unrelated result attached")
@@ -34,13 +39,10 @@ func TestTraceExactCorrelationAndSnapshot(t *testing.T) {
 	}
 }
 
-// A rule allow is logged for auditability but must not carry the replay
-// snapshot: with the fallback judge on those rows are emitted per tool call, and
-// keeping 24×8KiB of context plus a 32KiB prompt each would put hundreds of MB
-// into intercept_pending (and from there into the task archive). Decision
-// metadata and correlation must survive so the execution result still binds.
+// TestAuditAllowDropsSnapshot verifies that allow records drop replay context
+// and keep decision metadata so tool results still bind.
 func TestAuditAllowDropsSnapshot(t *testing.T) {
-	ctx, trace := WithTrace(context.Background(), "a long user prompt", []db.InterceptContextEntry{{Kind: "user", Text: "prior message"}})
+	ctx, trace := WithTrace(t.Context(), "a long user prompt", []db.InterceptContextEntry{{Kind: "user", Text: "prior message"}})
 	input := []byte(`{"path":"a"}`)
 	trace.Start("call-a", "Write", input)
 	a := auditFor(WithCall(ctx, "Write", input), Decision{Action: "allow", RuleName: "auto"}, input, "allowed")
@@ -52,7 +54,6 @@ func TestAuditAllowDropsSnapshot(t *testing.T) {
 		t.Fatalf("allow lost decision metadata: %+v", a)
 	}
 
-	// A denial is rare and worth the full context, so it keeps its snapshot.
 	denied := []byte(`{"path":"b"}`)
 	trace.Start("call-b", "Write", denied)
 	d := auditFor(WithCall(ctx, "Write", denied), Decision{Action: "deny"}, denied, "denied")
@@ -62,7 +63,7 @@ func TestAuditAllowDropsSnapshot(t *testing.T) {
 }
 
 func TestTraceIdenticalParallelCallsAreNeverGuessed(t *testing.T) {
-	ctx, trace := WithTrace(context.Background(), "test", nil)
+	ctx, trace := WithTrace(t.Context(), "test", nil)
 	input := []byte(`{"command":"pwd"}`)
 	trace.Start("first", "Bash", input)
 	trace.Start("second", "Bash", input)
@@ -80,13 +81,13 @@ func TestTraceIdenticalParallelCallsAreNeverGuessed(t *testing.T) {
 }
 
 func TestTraceSequentialIdenticalCallsAndRunIsolation(t *testing.T) {
-	ctx, trace := WithTrace(context.Background(), "test", nil)
+	ctx, trace := WithTrace(t.Context(), "test", nil)
 	input := []byte(`{}`)
 	trace.Start("a", "Read", input)
 	a := auditFor(WithCall(ctx, "Read", input), Decision{}, input, "pending")
 	trace.Start("b", "Read", input)
 	b := auditFor(WithCall(ctx, "Read", input), Decision{}, input, "pending")
-	other, next := WithTrace(context.Background(), "next run", nil)
+	other, next := WithTrace(t.Context(), "next run", nil)
 	next.Start("a", "Read", input)
 	c := auditFor(WithCall(other, "Read", input), Decision{}, input, "pending")
 	if a.ToolUseID != "a" || b.ToolUseID != "b" || a.RunID == c.RunID {
@@ -95,7 +96,7 @@ func TestTraceSequentialIdenticalCallsAndRunIsolation(t *testing.T) {
 }
 
 func TestTraceBoundsAndMissingResult(t *testing.T) {
-	ctx, trace := WithTrace(context.Background(), strings.Repeat("中文", promptLimit), nil)
+	ctx, trace := WithTrace(t.Context(), strings.Repeat("中文", promptLimit), nil)
 	for range contextLimit + 5 {
 		trace.Append(db.InterceptContextEntry{Kind: "text", Text: strings.Repeat("中", entryLimit)})
 	}
@@ -110,7 +111,7 @@ func TestTraceBoundsAndMissingResult(t *testing.T) {
 		}
 	}
 	got := ""
-	trace.bind("a", func(status, _ string, _ bool) { got = status })
+	trace.bind("a", testCallCompleter{fn: func(status, _ string, _ bool) { got = status }})
 	trace.Finish()
 	if got != "unknown" {
 		t.Fatalf("missing result presented as %q", got)
@@ -118,7 +119,7 @@ func TestTraceBoundsAndMissingResult(t *testing.T) {
 }
 
 func TestTraceConcurrentDistinctCalls(t *testing.T) {
-	ctx, trace := WithTrace(context.Background(), "test", nil)
+	ctx, trace := WithTrace(t.Context(), "test", nil)
 	var wg sync.WaitGroup
 	for _, id := range []string{"a", "b", "c", "d"} {
 		wg.Go(func() {

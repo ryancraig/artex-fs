@@ -1,83 +1,38 @@
 # Security policy
 
-## Reporting a vulnerability
+## Report a vulnerability
 
-Do not open a public issue for a security problem. Report it privately:
-
-- **Email:** security@failsafe.security (replace with the monitored address)
-- **GitHub:** use the repository's private vulnerability reporting form
-
-Include the affected version, a description, and a minimal reproduction. We
-will acknowledge within 3 business days and coordinate disclosure.
-
-For vulnerabilities in upstream ARTEX itself, also notify the upstream
-maintainers. For the November 2026 image backdoor, see the indicators in
-[`UPSTREAM.md`](UPSTREAM.md) and [`audit/artex-v0.3.15-audit.md`](audit/artex-v0.3.15-audit.md).
-The source review of the `v0.3.32` import is in
-[`audit/artex-v0.3.32-audit.md`](audit/artex-v0.3.32-audit.md).
+Do not open a public issue for a security problem. Use the private vulnerability report form of the GitHub repository. Give the version, a description and the shortest steps that show the problem.
 
 ## Supported versions
 
-Only the latest release built from this repository is supported. Upstream tags
-that have not been reviewed and rebuilt here are not supported.
+Only the latest build from this repository has support.
 
 ## Intended use
 
-ARTEX is an autonomous security testing agent. It can execute shell commands,
-run tools, and send arbitrary network traffic. It is intended only for systems
-you own or have explicit written authorization to test. You are responsible for
-scope, rules of engagement, and applicable law.
+Lantern runs shell commands and security tools, and it sends network traffic. Use it only on systems that you own, or with written permission from the owner. You are responsible for the scope, the rules of the test and the law.
 
-## Deployment guidance
+## Deploy safely
 
-- **Bind to localhost.** The default compose file publishes only
-  `127.0.0.1:8787`. If you expose the console, put it behind an authenticated
-  reverse proxy and TLS. Do not expose the recording proxy.
-- **Use a fresh database and keys.** Do not reuse a database or `.env` from a
-  host that ran a prebuilt ARTEX image.
-- **Treat the console as admin-equivalent.** Custom Python tools and MCP stdio
-  servers execute arbitrary code by design. A stolen admin session is code
-  execution.
-- **Expect root inside the container.** The image runs as root, matching
-  upstream, so nmap raw scans and runtime tool installation work. Keep
-  `no-new-privileges`, do not add `privileged: true`, and never mount the Docker
-  socket. Treat the container as a high-value host if it is compromised.
-- **Review skills.** `skills/` is copied into the image. A skill can instruct
-  the agent to run commands. Review any skill you add or mount.
-- **Keep secrets out of images.** The image contains no API keys, database
-  passwords, or JWT keys. Pass them at runtime through `.env.safe`. The JWT
-  signing key is generated on first boot and stored in the `artex_key` volume.
-- **Limit egress.** The agent needs network access to the targets you
-  authorize. Egress filtering is recommended for production use.
+- **Keep the API on localhost.** The compose file publishes only `127.0.0.1:8787`. For access from a different host, use an SSH tunnel, or use TLS 1.3 with client certificates (`-tls-cert`, `-tls-key`, `-tls-client-ca`).
+- **Do not publish the recording proxy.** It holds the traffic of the target.
+- **Treat an API token as administrator access.** An administrator can run commands in the container.
+- **Keep the unsafe administrator routes off.** They stay off until you set `LANTERN_ALLOW_UNSAFE_ADMIN_ENDPOINTS=1`.
+- **Use a new database and new keys.** Do not use a database from a prebuilt ARTEX image.
+- **Limit the outbound network.** The container needs access to the LLM provider and to the authorized targets only.
+- **Do not give the container more rights.** The image runs as root, because raw `nmap` scans need it. Keep `no-new-privileges`. Never use `privileged: true`, and never mount the Docker socket.
+- **Examine each skill.** A skill can tell an agent to run commands.
 
 ## Supply chain
 
-- Base images are pinned by digest in `Dockerfile.safe`.
-- The application is built from source in this repository; no prebuilt ARTEX
-  image is pulled.
-- Go module checksums are verified with `go mod verify`; there are no `replace`
-  directives in `go.mod`.
-- Node 22 is copied from the pinned `node:22-slim` stage. `@playwright/mcp`,
-  `@playwright/cli`, and `playwright` are installed at pinned versions, and
-  Chromium is installed with `playwright install --with-deps chromium`.
-- Release artifacts should be published with SHA-256 checksums and, once
-  available, a signed image and SBOM. Signing is not yet automated.
+- `Dockerfile.safe` pins each base image by digest.
+- The image compiles Lantern from this source. It does not use a prebuilt Lantern or ARTEX image.
+- `go.mod` has no `replace` directive, and the build verifies the module checksums.
+- `scripts/mk.sh verify` examines the image for the known markers of the November 2026 ARTEX backdoor. [UPSTREAM.md](UPSTREAM.md) gives the details.
 
-## Known residual risks
+## Known risks
 
-1. **Source provenance.** The `v0.3.15` and `v0.3.32` source comes from a mirror of the
-   original project because the original upstream is unavailable. The build is
-   reproducible from this tree, but that proves the binary matches the tree,
-   not that the tree matches the original author's last release.
-2. **Dependency trust.** Third-party Go modules, apt packages, npm packages,
-   and Chromium are verified by their ecosystems but not audited line by line.
-   The browser stack is the largest third-party surface in the image.
-3. **Root runtime and browser surface.** The container runs as root to preserve
-   upstream capability, and Chromium parses untrusted web content. Do not run it
-   on a host with sensitive data, and keep the console loopback-only.
-4. **No signature verification on self-update.** Online update checks and downloads are disabled
-   by the compile-time `selfupdate.Enabled = false` constant. Do not re-enable it against an untrusted
-   feed.
-5. **Browser sandboxing.** Chromium runs as root with `--no-sandbox` for
-   reliable startup, so the browser's own sandbox is not a security boundary
-   here. Rely on the container and host isolation instead.
+1. **Source origin.** The upstream source came from a mirror. The build proves that the binary agrees with this source. It does not prove that the source agrees with the last release of the first author.
+2. **Dependencies.** No person did a line-by-line review of the Go modules, system packages, npm packages and Chromium.
+3. **Root and the browser.** Chromium runs as root with `--no-sandbox`. The container is the security boundary, not the browser.
+4. **The guard cannot see all commands.** The scope guard reads tool input before a tool runs. A script file can hide a target from it. The guard does not check the IP address of a host name. Use `docker-compose.restricted.yml` as the outer control.

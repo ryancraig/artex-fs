@@ -20,16 +20,19 @@ func TestDeepSeekSearchToolUsesConfiguredKeyAndQuery(t *testing.T) {
 		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
 			t.Errorf("authorization = %q", got)
 		}
-		body, _ := io.ReadAll(r.Body)
-		if string(body) != `{"count":3,"query":"ARTEX"}` {
+		body, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read request body: %v", readErr)
+		}
+		if string(body) != `{"count":3,"query":"Lantern"}` {
 			t.Errorf("request body = %s", body)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"results":[{"title":"ARTEX","url":"https://example.test"}]}`)), Header: make(http.Header)}, nil
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"results":[{"title":"Lantern","url":"https://example.test"}]}`)), Header: make(http.Header)}, nil
 	})}
 	tool := deepSeekTool("deepseek_search", "", "search", "test-key", client, map[string]any{
 		"query": map[string]any{"type": "string"}, "count": map[string]any{"type": "integer"},
 	}, "query")
-	result, err := tool.Call(context.Background(), []byte(`{"query":"ARTEX","count":3}`), nil)
+	result, err := tool.Call(context.Background(), []byte(`{"query":"Lantern","count":3}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

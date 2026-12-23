@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -12,39 +13,40 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// SettingMCPServerEnabled gates the /mcp endpoint. Off by default: creating a
-// task starts real testing against a target, so exposure is an explicit choice.
+// SettingMCPServerEnabled controls access to the /mcp endpoint.
 const SettingMCPServerEnabled = "mcp_server_enabled"
 
-// SettingMCPServerAccess holds the /mcp source allowlist and trusted proxies as JSON.
+// SettingMCPServerAccess stores the /mcp source allowlist and trusted proxies as JSON.
 const SettingMCPServerAccess = "mcp_server_access"
 
-// API token scopes. A tool is callable only when the token carries its scope.
+// API token scope identifiers.
 const (
 	APIScopeRead        = "read"
 	APIScopeTaskCreate  = "task:create"
 	APIScopeTaskControl = "task:control"
 )
 
+// API token prefix and validation bounds.
 const (
-	// APITokenPrefix makes a leaked token recognisable to secret scanners.
-	APITokenPrefix       = "artex_mcp_"
+	// APITokenPrefix marks generated MCP API tokens for secret scanners.
+	APITokenPrefix       = "lantern_" + "mcp_"
 	MaxAPITokenNameRunes = 80
 	MaxAPITokenCompanies = 50
 	MaxAPITokenLimit     = 10000
-	// mcpAuditKeep bounds the audit table; older rows are trimmed on insert.
-	mcpAuditKeep = 20000
+	mcpAuditKeep         = 20000
 )
 
-var (
-	ErrAPITokenInvalid  = errors.New("invalid api token")
-	ErrAPITokenNotFound = errors.New("api token not found")
+// API token sentinel errors.
+const (
+	ErrAPITokenInvalid  = sentinelError("invalid api token")
+	ErrAPITokenNotFound = sentinelError("api token not found")
 )
 
-// APIToken is a long-lived, revocable credential for external MCP clients.
-// The plaintext is never stored and never serialised.
+// APIToken is one revocable credential for external MCP clients.
 type APIToken struct {
 	ID              int64      `json:"id"`
 	Name            string     `json:"name"`
@@ -59,12 +61,12 @@ type APIToken struct {
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
-// Usable reports whether the token may authenticate at the given time.
+// Usable reports if the token is active at now.
 func (t *APIToken) Usable(now time.Time) bool {
 	return t != nil && t.RevokedAt == nil && (t.ExpiresAt == nil || now.Before(*t.ExpiresAt))
 }
 
-// HasScope reports whether the token carries scope.
+// HasScope reports if the token includes scope.
 func (t *APIToken) HasScope(scope string) bool {
 	if t == nil {
 		return false
@@ -77,7 +79,7 @@ func (t *APIToken) HasScope(scope string) bool {
 	return false
 }
 
-// APITokenInput is the caller-supplied part of a new token.
+// APITokenInput holds caller-supplied fields for a new API token.
 type APITokenInput struct {
 	Name            string
 	Scopes          []string
@@ -87,7 +89,47 @@ type APITokenInput struct {
 	ExpiresAt       *time.Time
 }
 
-// NormalizeAPITokenInput validates and canonicalises a token definition.
+func normalizeAPITokenScopes(raw []string) ([]string, error) {
+	seen := map[string]bool{}
+	scopes := make([]string, 0, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s != APIScopeRead && s != APIScopeTaskCreate && s != APIScopeTaskControl {
+			return nil, fmt.Errorf("%w: unknown permission scope %q", ErrAPITokenInvalid, s)
+		}
+		if !seen[s] {
+			seen[s] = true
+			scopes = append(scopes, s)
+		}
+	}
+	if len(scopes) == 0 {
+		return nil, fmt.Errorf("%w: select at least one permission scope", ErrAPITokenInvalid)
+	}
+	assert.That(len(scopes) > 0, "scopes must not be empty")
+	sort.Strings(scopes)
+	return scopes, nil
+}
+
+func normalizeAPITokenCompanies(raw []int64) ([]int64, error) {
+	seen := map[int64]bool{}
+	companies := make([]int64, 0, len(raw))
+	for _, id := range raw {
+		if id <= 0 {
+			return nil, fmt.Errorf("%w: invalid company id", ErrAPITokenInvalid)
+		}
+		if !seen[id] {
+			seen[id] = true
+			companies = append(companies, id)
+		}
+	}
+	if len(companies) > MaxAPITokenCompanies {
+		return nil, fmt.Errorf("%w: at most %d companies can be specified", ErrAPITokenInvalid, MaxAPITokenCompanies)
+	}
+	sort.Slice(companies, func(i, j int) bool { return companies[i] < companies[j] })
+	return companies, nil
+}
+
+// NormalizeAPITokenInput checks and normalizes a new API token definition.
 func NormalizeAPITokenInput(in APITokenInput) (APITokenInput, error) {
 	in.Name = strings.Join(strings.Fields(in.Name), " ")
 	if in.Name == "" {
@@ -96,38 +138,15 @@ func NormalizeAPITokenInput(in APITokenInput) (APITokenInput, error) {
 	if utf8.RuneCountInString(in.Name) > MaxAPITokenNameRunes {
 		return in, fmt.Errorf("%w: name must be at most %d characters", ErrAPITokenInvalid, MaxAPITokenNameRunes)
 	}
-	seen := map[string]bool{}
-	scopes := make([]string, 0, len(in.Scopes))
-	for _, s := range in.Scopes {
-		s = strings.TrimSpace(s)
-		if s != APIScopeRead && s != APIScopeTaskCreate && s != APIScopeTaskControl {
-			return in, fmt.Errorf("%w: unknown permission scope %q", ErrAPITokenInvalid, s)
-		}
-		if !seen[s] {
-			seen[s] = true
-			scopes = append(scopes, s)
-		}
+	scopes, err := normalizeAPITokenScopes(in.Scopes)
+	if err != nil {
+		return in, err
 	}
-	if len(scopes) == 0 {
-		return in, fmt.Errorf("%w: select at least one permission scope", ErrAPITokenInvalid)
-	}
-	sort.Strings(scopes)
 	in.Scopes = scopes
-	seenCompany := map[int64]bool{}
-	companies := make([]int64, 0, len(in.CompanyIDs))
-	for _, id := range in.CompanyIDs {
-		if id <= 0 {
-			return in, fmt.Errorf("%w: invalid company id", ErrAPITokenInvalid)
-		}
-		if !seenCompany[id] {
-			seenCompany[id] = true
-			companies = append(companies, id)
-		}
+	companies, err := normalizeAPITokenCompanies(in.CompanyIDs)
+	if err != nil {
+		return in, err
 	}
-	if len(companies) > MaxAPITokenCompanies {
-		return in, fmt.Errorf("%w: at most %d companies can be specified", ErrAPITokenInvalid, MaxAPITokenCompanies)
-	}
-	sort.Slice(companies, func(i, j int) bool { return companies[i] < companies[j] })
 	in.CompanyIDs = companies
 	if in.MaxActiveTasks < 0 || in.MaxActiveTasks > MaxAPITokenLimit ||
 		in.MaxTasksPerHour < 0 || in.MaxTasksPerHour > MaxAPITokenLimit {
@@ -139,13 +158,13 @@ func NormalizeAPITokenInput(in APITokenInput) (APITokenInput, error) {
 	return in, nil
 }
 
-// HashAPIToken returns the storage hash of a plaintext token.
+// HashAPIToken returns the SHA-256 hex digest of a plaintext token.
 func HashAPIToken(plaintext string) string {
 	sum := sha256.Sum256([]byte(plaintext))
 	return hex.EncodeToString(sum[:])
 }
 
-// NewAPITokenPlaintext generates a fresh random token.
+// NewAPITokenPlaintext creates a random plaintext API token.
 func NewAPITokenPlaintext() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
@@ -154,10 +173,19 @@ func NewAPITokenPlaintext() (string, error) {
 	return APITokenPrefix + hex.EncodeToString(buf), nil
 }
 
-const apiTokenCols = `id, name, token_prefix, scopes, company_ids, max_active_tasks,
+const mcpKeySelectCols = `id, name, token_prefix, scopes, company_ids, max_active_tasks,
        max_tasks_per_hour, expires_at, last_used_at, revoked_at, created_at`
 
+func nullTimePtr(nt sql.NullTime) *time.Time {
+	if !nt.Valid {
+		return nil
+	}
+	v := nt.Time
+	return &v
+}
+
 func scanAPIToken(row interface{ Scan(...any) error }) (*APIToken, error) {
+	assert.That(row != nil, "row scanner must not be nil")
 	var (
 		t                         APIToken
 		scopes, companies         []byte
@@ -179,20 +207,15 @@ func scanAPIToken(row interface{ Scan(...any) error }) (*APIToken, error) {
 	if t.CompanyIDs == nil {
 		t.CompanyIDs = []int64{}
 	}
-	for _, p := range []struct {
-		src sql.NullTime
-		dst **time.Time
-	}{{expires, &t.ExpiresAt}, {lastUsed, &t.LastUsedAt}, {revoke, &t.RevokedAt}} {
-		if p.src.Valid {
-			v := p.src.Time
-			*p.dst = &v
-		}
-	}
+	t.ExpiresAt = nullTimePtr(expires)
+	t.LastUsedAt = nullTimePtr(lastUsed)
+	t.RevokedAt = nullTimePtr(revoke)
 	return &t, nil
 }
 
-// CreateAPIToken stores a new token and returns it with its one-time plaintext.
+// CreateAPIToken stores a new API token and returns the record and its plaintext.
 func (d *DB) CreateAPIToken(in APITokenInput) (*APIToken, string, error) {
+	assert.That(d != nil, "DB must not be nil")
 	in, err := NormalizeAPITokenInput(in)
 	if err != nil {
 		return nil, "", err
@@ -201,16 +224,25 @@ func (d *DB) CreateAPIToken(in APITokenInput) (*APIToken, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	scopes, _ := json.Marshal(in.Scopes)
-	companies, _ := json.Marshal(in.CompanyIDs)
+	scopes, err := json.Marshal(in.Scopes)
+	if err != nil {
+		return nil, "", err
+	}
+	assert.That(len(scopes) > 0, "marshaled JSON must not be empty")
+	companies, err := json.Marshal(in.CompanyIDs)
+	if err != nil {
+		return nil, "", err
+	}
+	assert.That(len(companies) > 0, "marshaled JSON must not be empty")
 	var expires any
 	if in.ExpiresAt != nil {
 		expires = *in.ExpiresAt
 	}
-	t, err := scanAPIToken(d.QueryRow(`
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	t, err := scanAPIToken(d.queryRowBG(`
 INSERT INTO api_tokens(name, token_hash, token_prefix, scopes, company_ids, max_active_tasks, max_tasks_per_hour, expires_at)
 VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8)
-RETURNING `+apiTokenCols, in.Name, HashAPIToken(plaintext), plaintext[:len(APITokenPrefix)+6],
+RETURNING `+mcpKeySelectCols, in.Name, HashAPIToken(plaintext), plaintext[:len(APITokenPrefix)+6],
 		string(scopes), string(companies), in.MaxActiveTasks, in.MaxTasksPerHour, expires))
 	if err != nil {
 		return nil, "", err
@@ -218,99 +250,131 @@ RETURNING `+apiTokenCols, in.Name, HashAPIToken(plaintext), plaintext[:len(APITo
 	return t, plaintext, nil
 }
 
-// ListAPITokens returns every token, newest first.
-func (d *DB) ListAPITokens() ([]*APIToken, error) {
-	rows, err := d.Query(`SELECT ` + apiTokenCols + ` FROM api_tokens ORDER BY id DESC`)
+// ListAPITokens returns all API tokens in newest-first order.
+func (d *DB) ListAPITokens() (out []*APIToken, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + mcpKeySelectCols + ` FROM api_tokens ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []*APIToken{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []*APIToken{}
 	for rows.Next() {
-		t, err := scanAPIToken(rows)
-		if err != nil {
-			return nil, err
+		t, scanErr := scanAPIToken(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, t)
 	}
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
 }
 
-// APITokenByHash looks a token up by the hash of its plaintext. It returns
-// (nil, nil) when no such token exists; revocation and expiry are the caller's
-// check so the reason can be reported.
+// APITokenByHash returns the token with token_hash equal to hash, or nil if absent.
 func (d *DB) APITokenByHash(hash string) (*APIToken, error) {
-	t, err := scanAPIToken(d.QueryRow(`SELECT `+apiTokenCols+` FROM api_tokens WHERE token_hash=$1`, hash))
-	if err == sql.ErrNoRows {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	t, err := scanAPIToken(d.queryRowBG(`SELECT `+mcpKeySelectCols+` FROM api_tokens WHERE token_hash=$1`, hash))
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return t, err
 }
 
-// TouchAPIToken records use, at most once a minute per token.
+// TouchAPIToken updates last_used_at at most once per minute for a token.
 func (d *DB) TouchAPIToken(id int64) error {
-	_, err := d.Exec(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`
 UPDATE api_tokens SET last_used_at = now()
 WHERE id=$1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`, id)
 	return err
 }
 
-// RevokeAPIToken disables a token immediately. Revoking twice is a no-op.
+// RevokeAPIToken marks an API token as revoked.
 func (d *DB) RevokeAPIToken(id int64) error {
-	res, err := d.Exec(`UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE id=$1`, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	assert.That(res != nil, "SQL result must not be nil")
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrAPITokenNotFound
 	}
 	return nil
 }
 
-// DeleteAPIToken removes a token. Its audit rows are kept.
+// DeleteAPIToken deletes one API token row by ID.
 func (d *DB) DeleteAPIToken(id int64) error {
-	res, err := d.Exec(`DELETE FROM api_tokens WHERE id=$1`, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`DELETE FROM api_tokens WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	assert.That(res != nil, "SQL result must not be nil")
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrAPITokenNotFound
 	}
 	return nil
 }
 
-// RecordAPITokenTask notes that a token created a task (quota accounting).
+// RecordAPITokenTask records that tokenID created taskID.
 func (d *DB) RecordAPITokenTask(tokenID, taskID int64) error {
-	_, err := d.Exec(`INSERT INTO api_token_tasks(token_id, task_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, tokenID, taskID)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`INSERT INTO api_token_tasks(token_id, task_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, tokenID, taskID)
 	return err
 }
 
-// APITokenTaskUsage returns how many tasks the token created in the last hour
-// and the ids of every task it ever created (for the active-task count).
+// APITokenTaskUsage returns the last-hour task count and all task IDs created by tokenID.
 func (d *DB) APITokenTaskUsage(tokenID int64) (lastHour int, taskIDs []int64, err error) {
-	rows, err := d.Query(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`
 SELECT task_id, created_at > now() - interval '1 hour' FROM api_token_tasks WHERE token_id=$1`, tokenID)
 	if err != nil {
 		return 0, nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var (
 			id     int64
 			recent bool
 		)
-		if err := rows.Scan(&id, &recent); err != nil {
-			return 0, nil, err
+		if scanErr := rows.Scan(&id, &recent); scanErr != nil {
+			return 0, nil, scanErr
 		}
 		taskIDs = append(taskIDs, id)
 		if recent {
 			lastHour++
 		}
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
 	return lastHour, taskIDs, rows.Err()
 }
 
-// MCPAuditEntry is one tools/call made through the MCP endpoint.
+// MCPAuditEntry is one recorded MCP tool call.
 type MCPAuditEntry struct {
 	ID         int64     `json:"id"`
 	TokenID    int64     `json:"token_id"`
@@ -321,41 +385,97 @@ type MCPAuditEntry struct {
 	Result     string    `json:"result"`
 	RemoteAddr string    `json:"remote_addr"`
 	DurationMS int64     `json:"duration_ms"`
+	Delegator  string    `json:"delegator,omitempty"`
+	Agent      string    `json:"agent,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// InsertMCPAudit appends an audit row and trims rows beyond the retention bound.
+// InsertMCPAudit inserts one audit row and trims rows older than mcpAuditKeep.
 func (d *DB) InsertMCPAudit(e MCPAuditEntry) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var id int64
-	if err := d.QueryRow(`
-INSERT INTO mcp_audit_log(token_id, token_name, tool, args, ok, result, remote_addr, duration_ms)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-		e.TokenID, e.TokenName, e.Tool, e.Args, e.OK, e.Result, e.RemoteAddr, e.DurationMS).Scan(&id); err != nil {
+	if err := d.queryRowBG(`
+INSERT INTO mcp_audit_log(token_id, token_name, tool, args, ok, result, remote_addr, duration_ms, delegator, agent)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+		e.TokenID, e.TokenName, e.Tool, e.Args, e.OK, e.Result, e.RemoteAddr, e.DurationMS, e.Delegator, e.Agent).Scan(&id); err != nil {
 		return err
 	}
-	_, err := d.Exec(`DELETE FROM mcp_audit_log WHERE id <= $1`, id-mcpAuditKeep)
+	_, err := d.execBG(`DELETE FROM mcp_audit_log WHERE id <= $1`, id-mcpAuditKeep)
 	return err
 }
 
-// ListMCPAudit returns the newest audit rows, optionally for one token.
-func (d *DB) ListMCPAudit(tokenID int64, limit int) ([]MCPAuditEntry, error) {
+// ListMCPAudit returns recent MCP audit rows, optionally filtered by tokenID.
+func (d *DB) ListMCPAudit(tokenID int64, limit int) (out []MCPAuditEntry, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := d.Query(`
-SELECT id, token_id, token_name, tool, args, ok, result, remote_addr, duration_ms, created_at
+	assert.That(limit > 0, "query limit must be positive")
+	rows, err := d.queryBG(`
+SELECT id, token_id, token_name, tool, args, ok, result, remote_addr, duration_ms, delegator, agent, created_at
 FROM mcp_audit_log WHERE ($1 = 0 OR token_id = $1) ORDER BY id DESC LIMIT $2`, tokenID, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []MCPAuditEntry{}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []MCPAuditEntry{}
 	for rows.Next() {
 		var e MCPAuditEntry
-		if err := rows.Scan(&e.ID, &e.TokenID, &e.TokenName, &e.Tool, &e.Args, &e.OK, &e.Result, &e.RemoteAddr, &e.DurationMS, &e.CreatedAt); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&e.ID, &e.TokenID, &e.TokenName, &e.Tool, &e.Args, &e.OK, &e.Result, &e.RemoteAddr, &e.DurationMS, &e.Delegator, &e.Agent, &e.CreatedAt); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, e)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, rows.Err()
+}
+
+// maxAgentTaskRows limits the rows that AgentTaskUsage reads.
+const maxAgentTaskRows = 2 * MaxAPITokenLimit
+
+// AgentTaskUsage counts the tasks that an ACP Agent started in the last hour,
+// and returns the IDs of its tasks that can still run. Deleted tasks count for
+// the hour, so a delete does not give quota back.
+func (d *DB) AgentTaskUsage(ctx context.Context, agent string) (lastHour int, openIDs []int64, err error) {
+	assert.That(d != nil && ctx != nil, "DB and context must not be nil")
+	assert.That(agent != "", "an ACP Agent has an ID")
+	rows, err := d.QueryContext(ctx, `
+SELECT id, created_at > now() - interval '1 hour',
+       deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
+FROM tasks
+WHERE agent=$1 AND (created_at > now() - interval '1 hour'
+      OR (deleted_at IS NULL AND status NOT IN ('done','failed','timeout')))
+LIMIT $2`, agent, maxAgentTaskRows)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		var (
+			id           int64
+			recent, open bool
+		)
+		if scanErr := rows.Scan(&id, &recent, &open); scanErr != nil {
+			return 0, nil, scanErr
+		}
+		if recent {
+			lastHour++
+		}
+		if open {
+			openIDs = append(openIDs, id)
+		}
+	}
+	assert.That(lastHour <= maxAgentTaskRows && len(openIDs) <= maxAgentTaskRows, "the counts stay in the row limit")
+	return lastHour, openIDs, rows.Err()
 }

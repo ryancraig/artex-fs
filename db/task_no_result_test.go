@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"testing"
 	"time"
@@ -22,24 +21,37 @@ func TestNormalizeNoResultOptions(t *testing.T) {
 	}
 }
 
+func assertQualifyingCountsForTasks(t *testing.T, d *DB, taskID, childID int64) {
+	t.Helper()
+	for severity, want := range map[string]int{"": 4, "low": 3, "medium": 2, "high": 1, "critical": 0} {
+		got, err := d.CountQualifyingFindings(taskID, severity)
+		if err != nil || got != want {
+			t.Errorf("severity %q: count=%d, err=%v, want %d", severity, got, err, want)
+		}
+		if childGot, childErr := d.CountQualifyingFindings(childID, severity); childErr != nil || childGot != 0 {
+			t.Errorf("inherited findings counted: %d, %v", childGot, childErr)
+		}
+	}
+}
+
 func TestCountQualifyingFindings(t *testing.T) {
 	d, task, ids := caseTestDB(t)
 	caseID, err := d.MergeFindingCase(t.Context(), task.ID, ids[:3], "same defect", "same cause", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The case's severity overrides the high/medium/low original reports.
-	if _, err := d.Exec(`UPDATE finding_cases SET severity='medium' WHERE id=$1`, caseID); err != nil {
+	// Case severity overrides original finding severities.
+	if _, err = d.execBG(`UPDATE finding_cases SET severity='medium' WHERE id=$1`, caseID); err != nil {
 		t.Fatal(err)
 	}
 	for _, severity := range []string{"", "critical", "low"} {
-		id, err := d.AddFinding(task.ID, 0, "test", "test", severity, "", "", "test", nil)
-		if err != nil {
-			t.Fatal(err)
+		id, addErr := d.AddFinding(task.ID, 0, "test", "test", severity, "", "", "test", nil)
+		if addErr != nil {
+			t.Fatal(addErr)
 		}
 		if severity == "critical" {
-			if _, err := d.Exec(`UPDATE findings SET status='false_positive' WHERE id=$1`, id); err != nil {
-				t.Fatal(err)
+			if _, updErr := d.execBG(`UPDATE findings SET status='false_positive' WHERE id=$1`, id); updErr != nil {
+				t.Fatal(updErr)
 			}
 		}
 	}
@@ -47,22 +59,40 @@ func TestCountQualifyingFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(child.ID) })
-	for severity, want := range map[string]int{"": 4, "low": 3, "medium": 2, "high": 1, "critical": 0} {
-		got, err := d.CountQualifyingFindings(task.ID, severity)
-		if err != nil || got != want {
-			t.Errorf("severity %q: count=%d, err=%v, want %d", severity, got, err, want)
-		}
-		if got, err := d.CountQualifyingFindings(child.ID, severity); err != nil || got != 0 {
-			t.Errorf("inherited findings counted: %d, %v", got, err)
-		}
-	}
-	// A case with only false-positive observations contributes nothing.
-	if _, err := d.Exec(`UPDATE findings SET status='false_positive' WHERE id=ANY($1)`, ids[:3]); err != nil {
+	t.Cleanup(func() { cleanupDeleteTask(d, child.ID) })
+	assertQualifyingCountsForTasks(t, d, task.ID, child.ID)
+	// A case with only false-positive items adds zero to the count.
+	if _, err = d.execBG(`UPDATE findings SET status='false_positive' WHERE id=ANY($1)`, ids[:3]); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := d.CountQualifyingFindings(task.ID, ""); err != nil || got != 3 {
-		t.Fatalf("false-positive case: count=%d err=%v", got, err)
+	if got, countErr := d.CountQualifyingFindings(task.ID, ""); countErr != nil || got != 3 {
+		t.Fatalf("false-positive case: count=%d err=%v", got, countErr)
+	}
+}
+
+func assertLegacyArchiveTaskDefaults(t *testing.T, d *DB, taskID int64) {
+	t.Helper()
+	var raw []byte
+	mustScan(t, d.queryRowBG(`SELECT to_jsonb(t) FROM tasks t WHERE id=$1`, taskID), &raw)
+	var row map[string]any
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"no_result_seconds", "no_result_min_findings", "no_result_min_severity", "no_result_base_seconds", "no_result_checked_at", "stop_reason"} {
+		delete(row, key)
+	}
+	tx, err := d.beginBG()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackTx(tx)
+	if err = restoreTaskStub(context.Background(), tx, row, taskID, 0); err != nil {
+		t.Fatalf("restore old archive without checkpoint fields: %v", err)
+	}
+	var seconds, minimum int
+	var severity, reason string
+	if err = queryRowTx(context.Background(), tx, `SELECT no_result_seconds,no_result_min_findings,no_result_min_severity,stop_reason FROM tasks WHERE id=$1`, taskID).Scan(&seconds, &minimum, &severity, &reason); err != nil || seconds != 0 || minimum != 1 || severity != "" || reason != "" {
+		t.Fatalf("legacy defaults: %d %d %q %q, %v", seconds, minimum, severity, reason, err)
 	}
 }
 
@@ -71,80 +101,55 @@ func TestNoResultPersistenceGuardAndLegacyArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTaskWithOptions("checkpoint", "goal", TaskCreateOptions{
 		NoResultSeconds: 1, NoResultMinFindings: 0, NoResultMinSeverity: "high",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
-	if stored, err := d.GetTask(task.ID); err != nil || stored.NoResultSeconds != 60 || stored.NoResultMinFindings != 1 || stored.NoResultMinSeverity != "high" {
-		t.Fatalf("creation round trip: %+v, %v", stored, err)
+	defer cleanupDeleteTask(d, task.ID)
+	if stored := mustGetTask(t, d, task.ID); stored.NoResultSeconds != 60 || stored.NoResultMinFindings != 1 || stored.NoResultMinSeverity != "high" {
+		t.Fatalf("creation round trip: %+v", stored)
 	}
-	if _, _, checked, err := d.CheckNoResultCheckpoint(t.Context(), task.ID, 1, "high"); err != nil || checked == nil {
-		t.Fatalf("first check: %v, %v", checked, err)
+	if _, _, checked, checkErr := d.CheckNoResultCheckpoint(t.Context(), task.ID, 1, "high"); checkErr != nil || checked == nil {
+		t.Fatalf("first check: %v, %v", checked, checkErr)
 	}
-	if _, _, checked, err := d.CheckNoResultCheckpoint(t.Context(), task.ID, 1, "high"); err != nil || checked != nil {
-		t.Fatalf("second check: %v, %v", checked, err)
+	if _, _, checked, checkErr := d.CheckNoResultCheckpoint(t.Context(), task.ID, 1, "high"); checkErr != nil || checked != nil {
+		t.Fatalf("second check: %v, %v", checked, checkErr)
 	}
-	if _, _, won, err := d.SetTerminalStatusGuardedReasonRuntime(task.ID, "timeout", StopReasonNoResult); err != nil || !won {
-		t.Fatalf("stop: won=%v err=%v", won, err)
+	if _, _, won, guardErr := d.SetTerminalStatusGuardedReasonRuntime(task.ID, "timeout", StopReasonNoResult); guardErr != nil || !won {
+		t.Fatalf("stop: won=%v err=%v", won, guardErr)
 	}
-	if _, _, won, err := d.SetTerminalStatusGuardedReasonRuntime(task.ID, "done", ""); err != nil || won {
-		t.Fatalf("terminal guard: won=%v err=%v", won, err)
+	if _, _, won, guardErr := d.SetTerminalStatusGuardedReasonRuntime(task.ID, "done", ""); guardErr != nil || won {
+		t.Fatalf("terminal guard: won=%v err=%v", won, guardErr)
 	}
-	stored, err := d.GetTask(task.ID)
-	if err != nil || stored.StopReason != StopReasonNoResult || stored.NoResultCheckedAt == nil {
-		t.Fatalf("persisted decision: %+v, %v", stored, err)
+	if stored := mustGetTask(t, d, task.ID); stored.StopReason != StopReasonNoResult || stored.NoResultCheckedAt == nil {
+		t.Fatalf("persisted decision: %+v", stored)
 	}
-	if err := d.SetStatus(task.ID, "running"); err != nil {
+	if err = d.SetStatus(task.ID, "running"); err != nil {
 		t.Fatal(err)
 	}
-	if stored, err := d.GetTask(task.ID); err != nil || stored.StopReason != "" {
-		t.Fatalf("nonterminal reason not cleared: %+v, %v", stored, err)
+	if stored := mustGetTask(t, d, task.ID); stored.StopReason != "" {
+		t.Fatalf("nonterminal reason not cleared: %+v", stored)
 	}
-	if _, _, won, err := d.SetTerminalStatusGuardedReasonRuntime(task.ID, "done", StopReasonNoResult); err != nil || !won {
-		t.Fatalf("completed stop: won=%v err=%v", won, err)
+	if _, _, won, guardErr := d.SetTerminalStatusGuardedReasonRuntime(task.ID, "done", StopReasonNoResult); guardErr != nil || !won {
+		t.Fatalf("completed stop: won=%v err=%v", won, guardErr)
 	}
-	if stored, err := d.GetTask(task.ID); err != nil || stored.StopReason != "" {
-		t.Fatalf("done must have no stop reason: %+v, %v", stored, err)
+	if stored := mustGetTask(t, d, task.ID); stored.StopReason != "" {
+		t.Fatalf("done must have no stop reason: %+v", stored)
 	}
-	var raw []byte
-	if err := d.QueryRow(`SELECT to_jsonb(t) FROM tasks t WHERE id=$1`, task.ID).Scan(&raw); err != nil {
-		t.Fatal(err)
-	}
-	var row map[string]any
-	if err := json.Unmarshal(raw, &row); err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{"no_result_seconds", "no_result_min_findings", "no_result_min_severity", "no_result_base_seconds", "no_result_checked_at", "stop_reason"} {
-		delete(row, key)
-	}
-	tx, err := d.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if err := restoreTaskStub(tx, row, task.ID, 0); err != nil {
-		t.Fatalf("restore old archive without checkpoint fields: %v", err)
-	}
-	var seconds, minimum int
-	var severity, reason string
-	if err := tx.QueryRow(`SELECT no_result_seconds,no_result_min_findings,no_result_min_severity,stop_reason FROM tasks WHERE id=$1`, task.ID).Scan(&seconds, &minimum, &severity, &reason); err != nil || seconds != 0 || minimum != 1 || severity != "" || reason != "" {
-		t.Fatalf("legacy defaults: %d %d %q %q, %v", seconds, minimum, severity, reason, err)
-	}
+	assertLegacyArchiveTaskDefaults(t, d, task.ID)
 }
 
-// Register close first so all test data (including non-cascading notification
-// events) is removed before the database connection is closed.
+// Register close first so cleanup removes all test rows before close runs.
 func noResultTestDB(t *testing.T) (*DB, *Task) {
 	t.Helper()
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
+	t.Cleanup(func() { closeDBForTest(d) })
 	task, err := d.CreateTaskWithOptions("checkpoint concurrency", "goal", TaskCreateOptions{NoResultSeconds: 60})
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +159,7 @@ func noResultTestDB(t *testing.T) (*DB, *Task) {
 			`DELETE FROM notification_events WHERE finding_id IN (SELECT id FROM findings WHERE task_id=$1)`,
 			`DELETE FROM findings WHERE task_id=$1`,
 		} {
-			if _, err := d.Exec(query, task.ID); err != nil {
+			if _, err := d.execBG(query, task.ID); err != nil {
 				t.Error(err)
 			}
 		}
@@ -165,8 +170,7 @@ func noResultTestDB(t *testing.T) (*DB, *Task) {
 	return d, task
 }
 
-// Observe an actual PostgreSQL lock wait before starting the 500ms assertion,
-// rather than assuming the goroutine has been scheduled by then.
+// Wait for a real PostgreSQL lock wait before the 500ms assertion.
 func waitForNoResultLockWait(t *testing.T, d *DB, blockerPID int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -201,24 +205,30 @@ func TestNoResultCheckpointWaitsForFindingCommit(t *testing.T) {
 	writerErr := make(chan error, 1)
 	go func() {
 		defer close(writerDone)
-		writerErr <- d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-			if _, err := RecordFindingTx(ctx, tx, RecordFindingInput{
-				TaskID: task.ID, ExplorationID: task.ExplorationID, Severity: "high", Worker: "test",
-			}, nil); err != nil {
-				return err
-			}
-			var pid int
-			if err := tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
-				return err
-			}
-			ready <- pid
-			select {
-			case <-release:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
+		tx, err := d.BeginEvidenceTx(ctx)
+		if err != nil {
+			writerErr <- err
+			return
+		}
+		defer rollbackTx(tx)
+		if _, err := RecordFindingTx(ctx, tx, RecordFindingInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, Severity: "high", Worker: "test",
+		}, nil); err != nil {
+			writerErr <- err
+			return
+		}
+		var pid int
+		if err := tx.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			writerErr <- err
+			return
+		}
+		ready <- pid
+		select {
+		case <-release:
+			writerErr <- tx.Commit()
+		case <-ctx.Done():
+			writerErr <- ctx.Err()
+		}
 	}()
 	defer func() { cancel(); <-writerDone }()
 	var pid int
@@ -275,47 +285,54 @@ func TestNoResultCheckpointBlocksLaterFinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback()
-	if err := LockTaskEvidenceTx(tx, task.ID); err != nil {
+	defer rollbackTx(tx)
+	if err = LockTaskEvidenceTx(ctx, tx, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	var pid int
-	if err := tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+	if err = queryRowTx(ctx, tx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
 	writerErr := make(chan error, 1)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		writerErr <- d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-			_, err := RecordFindingTx(ctx, tx, RecordFindingInput{
-				TaskID: task.ID, ExplorationID: task.ExplorationID, Severity: "high", Worker: "test",
-			}, nil)
-			return err
-		})
+		writeTx, beginErr := d.BeginEvidenceTx(ctx)
+		if beginErr != nil {
+			writerErr <- beginErr
+			return
+		}
+		defer rollbackTx(writeTx)
+		if _, recErr := RecordFindingTx(ctx, writeTx, RecordFindingInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, Severity: "high", Worker: "test",
+		}, nil); recErr != nil {
+			writerErr <- recErr
+			return
+		}
+		writerErr <- writeTx.Commit()
 	}()
 	defer func() { cancel(); <-writerDone }()
 	waitForNoResultLockWait(t, d, pid)
 	select {
-	case err := <-writerErr:
-		t.Fatalf("finding bypassed task lock: %v", err)
+	case writeErr := <-writerErr:
+		t.Fatalf("finding bypassed task lock: %v", writeErr)
 	case <-time.After(500 * time.Millisecond):
 	}
-	if err := tx.Commit(); err != nil {
+	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-writerErr; err != nil {
+	if err = <-writerErr; err != nil {
 		t.Fatal(err)
 	}
-	stored, err := d.GetTask(task.ID)
-	if err != nil || stored.StopReason != StopReasonNoResult || stored.NoResultCheckedAt == nil || !stored.NoResultCheckedAt.Equal(*checked) {
-		t.Fatalf("later finding changed checkpoint: %+v, %v", stored, err)
+	stored := mustGetTask(t, d, task.ID)
+	if stored.StopReason != StopReasonNoResult || stored.NoResultCheckedAt == nil || !stored.NoResultCheckedAt.Equal(*checked) {
+		t.Fatalf("later finding changed checkpoint: %+v", stored)
 	}
-	if count, err := d.CountQualifyingFindings(task.ID, "high"); err != nil || count != 1 {
-		t.Fatalf("later finding not committed: %d, %v", count, err)
+	if laterCount, countErr := d.CountQualifyingFindings(task.ID, "high"); countErr != nil || laterCount != 1 {
+		t.Fatalf("later finding not committed: %d, %v", laterCount, countErr)
 	}
-	if _, _, again, err := d.CheckNoResultCheckpoint(ctx, task.ID, 1, "high"); err != nil || again != nil {
-		t.Fatalf("checkpoint claimed again: %v, %v", again, err)
+	if _, _, again, checkErr := d.CheckNoResultCheckpoint(ctx, task.ID, 1, "high"); checkErr != nil || again != nil {
+		t.Fatalf("checkpoint claimed again: %v, %v", again, checkErr)
 	}
 }
 
@@ -326,7 +343,7 @@ func TestNoResultCheckpointSkipsUnavailableTasks(t *testing.T) {
 			id := task.ID
 			switch status {
 			case "deleted":
-				_, err := d.Exec(`UPDATE tasks SET deleted_at=clock_timestamp() WHERE id=$1`, id)
+				_, err := d.execBG(`UPDATE tasks SET deleted_at=clock_timestamp() WHERE id=$1`, id)
 				if err != nil {
 					t.Fatal(err)
 				}

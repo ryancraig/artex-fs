@@ -1,70 +1,60 @@
 # Out-of-band callbacks (OAST)
 
-ARTEX can mint callback tokens so an agent can confirm vulnerability classes that
-only produce a side effect elsewhere: blind SSRF, XXE, blind SQL injection and
-out-of-band command execution.
+Some types of issue cause an effect only on a different system. Examples are blind SSRF, XXE, blind SQL injection and out-of-band commands.
+To find these issues, an agent can get a callback token from Lantern.
 
-This is **phase 1**: an HTTP callback listener. DNS and SMTP listeners, external
-(interactsh-compatible) providers and automatic finding promotion are not
-implemented yet. An interaction is evidence the target made the request; the
-agent still correlates it with the injected payload and records the finding.
+This is **phase 1**: an HTTP callback listener. Lantern does not have DNS or SMTP listeners yet.
+It does not support external providers (interactsh and similar), and it does not make findings from callbacks automatically.
+A callback shows that the target sent the request. The agent must match the callback to the payload, and then record the finding.
 
-## Enabling
+## Turn on the feature
 
 The feature is off by default.
 
 ```bash
-export ARTEX_OAST=1
-export ARTEX_OAST_PUBLIC_URL=https://oast.example.com   # tunnel / public endpoint
-export ARTEX_OAST_ZONE=oast.example.com                  # optional host-style tokens
-export ARTEX_OAST_BIND=127.0.0.1:8088                    # optional; loopback only
+export LANTERN_OAST=1
+export LANTERN_OAST_PUBLIC_URL=https://oast.example.com   # tunnel / public endpoint
+export LANTERN_OAST_ZONE=oast.example.com                  # optional host-style tokens
+export LANTERN_OAST_BIND=127.0.0.1:8088                    # optional; loopback only
 ```
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ARTEX_OAST` | off | `1`, `true`, `yes` or `on` enables the listener |
-| `ARTEX_OAST_BIND` | `127.0.0.1:0` | listener address; a non-loopback host is refused |
-| `ARTEX_OAST_PUBLIC_URL` | empty | absolute `http(s)` base URL of the operator's tunnel |
-| `ARTEX_OAST_ZONE` | empty | bare DNS zone used to also return `token.zone` |
+| `LANTERN_OAST` | off | `1`, `true`, `yes` or `on` starts the listener |
+| `LANTERN_OAST_BIND` | `127.0.0.1:0` | The listener address. Lantern refuses a host that is not loopback. |
+| `LANTERN_OAST_PUBLIC_URL` | empty | The absolute `http(s)` base URL of the operator's tunnel |
+| `LANTERN_OAST_ZONE` | empty | A DNS zone. With it, Lantern also gives a `token.zone` host name. |
 
-Without `ARTEX_OAST_PUBLIC_URL`, minted URLs point at the loopback listener and
-are useful only for local testing — a target cannot reach your loopback address.
-Expose the listener with a tunnel or port-forward you control; ARTEX never binds
-a public interface itself.
+Without `LANTERN_OAST_PUBLIC_URL`, the callback URLs point to the loopback listener.
+A target cannot get to a loopback address, so these URLs are only for local tests.
+Use a tunnel or a port forward that you control to make the listener available. Lantern never listens on a public interface itself.
 
-When `ARTEX_OAST_ZONE` is set, tokens also come with a `callback_host` such as
-`abc234def567.oast.example.com`. This does not start a DNS server: point the
-wildcard `*.oast.example.com` at the same tunnel (or add an HTTP DNS listener in
-a later phase).
+When you set `LANTERN_OAST_ZONE`, each token also has a `callback_host`, such as `abc234def567.oast.example.com`.
+Lantern does not start a DNS server for this.
+Point the wildcard `*.oast.example.com` to the same tunnel.
 
-## Agent workflow
+## Agent procedure
 
-1. `oast_token` returns a token, `callback_url` (and `callback_host` if a zone is
-   configured). A token lives for 60 minutes by default, up to 24 hours.
-2. Inject the URL or host into the payload under test.
-3. `oast_poll` lists callbacks received for the token. Pass `next_after_id` from
-   the previous poll to fetch only new ones.
-4. Correlate the interaction with the payload, then record the fact or finding
-   with the normal graph tools. `oast_poll` is read-only and does not promote
-   anything by itself.
+1. `oast_token` gives a token and a `callback_url`. It also gives a `callback_host` when you set a zone.
+   A token is valid for 60 minutes by default, and for 24 hours at most.
+2. Put the URL or the host in the payload that you test.
+3. `oast_poll` shows the callbacks that the token received. To get only new callbacks, send `next_after_id` from the last poll.
+4. Match the callback to the payload. Then record the fact or the finding with the usual graph tools.
+   `oast_poll` only reads data. It does not make a finding.
 
 ## Storage and safety
 
-- Tokens and interactions are appended to the `oast_tokens` and
-  `oast_interactions` tables; rows are never updated by the runtime.
-- Unknown, expired and rate-limited callbacks receive a normal `200 ok` but are
-  not persisted, so the tables stay free of unauthenticated noise.
-- Request bodies are capped at 64 KiB; the tool returns at most 8 KiB per body
-  in its result. Nothing is relayed anywhere.
-- The listener enforces 200 callbacks/second globally and 20/second per token.
-  On a loopback listener a local flood can still consume the global budget.
-- Token access is capability-based: whoever holds the 60-bit random token can
-  poll it. Tokens are bound to the task that minted them, and a tool call from a
-  different task is rejected.
+- Lantern adds tokens to the `oast_tokens` table and callbacks to the `oast_interactions` table. It never changes a row after it writes it.
+- A callback with an unknown or expired token, or one over the rate limit, gets a usual `200 ok` answer.
+  Lantern does not keep it, so the tables do not fill with requests from unknown senders.
+- Lantern keeps at most 64 KiB of each request body. The tool shows at most 8 KiB of each body. Lantern sends no callback data to other systems.
+- The listener accepts at most 200 callbacks each second in total, and 20 each second for one token.
+  On a loopback listener, a local flood can still use all of the total limit.
+- The token is the key: each person or agent with the 60-bit random token can poll it.
+  Each token belongs to the task that made it. Lantern refuses a tool call from a different task.
 
-## Follow-ups
+## Work for later
 
-- DNS and SMTP listeners, authoritative-only and non-relaying.
-- An `external` provider mode for deployments that cannot accept inbound traffic.
-- Automatic promotion of a matched interaction to a verified finding with
-  `poe_level=3`.
+- DNS and SMTP listeners that only answer for their own zone and send nothing on.
+- An `external` provider mode for systems that cannot accept traffic from outside.
+- A finding with `poe_level=3` that Lantern makes automatically from a matched callback.

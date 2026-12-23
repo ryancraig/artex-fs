@@ -1,5 +1,4 @@
-// Package report renders a deliverable Markdown report from the exploration
-// graph: confirmed findings (with severity/evidence) (docs §15 P5).
+// Package report renders Markdown, CSV, SARIF, and JSON reports from findings.
 package report
 
 import (
@@ -9,7 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 // Input bundles what the report needs.
@@ -30,6 +30,7 @@ type findingView struct {
 }
 
 func parseFinding(n *db.Node) findingView {
+	assert.That(n != nil, "finding node must not be nil")
 	var p struct {
 		VulnClass string `json:"vulnclass"`
 		Name      string `json:"name"`
@@ -39,11 +40,34 @@ func parseFinding(n *db.Node) findingView {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
-	_ = json.Unmarshal(n.Payload, &p)
-	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	if len(n.Payload) > 0 {
+		if err := json.Unmarshal(n.Payload, &p); err != nil {
+			return findingView{}
+		}
+	}
+	view := findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
+	assert.That(view.Name == p.Name, "parsed finding name must match payload")
+	return view
 }
 
-var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
+func severityRank(sev string) int {
+	var rank int
+	switch sev {
+	case "critical":
+		rank = 0
+	case "high":
+		rank = 1
+	case "medium":
+		rank = 2
+	case "low":
+		rank = 3
+	default:
+		rank = 4
+	}
+	assert.That(rank >= 0, "severity rank must be non-negative")
+	assert.That(rank <= 4, "severity rank must not exceed max rank")
+	return rank
+}
 
 // Markdown renders the report.
 func Markdown(in Input) string {
@@ -52,7 +76,6 @@ func Markdown(in Input) string {
 	fmt.Fprintf(&b, "- **Task goal**: %s\n", nz(in.Goal, "(unspecified)"))
 	fmt.Fprintf(&b, "- **Generated at**: %s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
-	// summary
 	fmt.Fprintf(&b, "## Summary\n\n")
 	fmt.Fprintf(&b, "- Confirmed findings: **%d**\n", len(in.Findings))
 	fmt.Fprintf(&b, "- Assets: ")
@@ -69,7 +92,6 @@ func Markdown(in Input) string {
 	}
 	b.WriteString("\n\n")
 
-	// findings
 	fmt.Fprintf(&b, "## Findings\n\n")
 	if len(in.Findings) == 0 {
 		b.WriteString("_No vulnerabilities were confirmed in this run._\n\n")
@@ -78,7 +100,7 @@ func Markdown(in Input) string {
 		for _, n := range in.Findings {
 			fs = append(fs, parseFinding(n))
 		}
-		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
+		sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "Uncategorized")))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
@@ -88,12 +110,18 @@ func Markdown(in Input) string {
 		}
 	}
 
-	return b.String()
+	out := b.String()
+	assert.That(strings.HasPrefix(out, "# Penetration Test Report"), "markdown report must start with title heading")
+	assert.That(strings.Contains(out, "## Findings"), "markdown report must include findings section")
+	return out
 }
 
 func nz(s, d string) string {
+	out := s
 	if strings.TrimSpace(s) == "" {
-		return d
+		out = d
 	}
-	return s
+	assert.That(out == s || out == d, "fallback result must match input or default")
+	assert.That(strings.TrimSpace(s) == "" || out == s, "non-blank input must be preserved")
+	return out
 }

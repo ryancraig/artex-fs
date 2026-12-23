@@ -4,18 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// goalsDefaultTmpl is the built-in EDITABLE body (section [A]) of the goals-decomposer
-// prompt, seeded into agent_prompts. No template vars are used today.
 const goalsDefaultTmpl = `You are a penetration-testing goal decomposer. Your job is to identify, from the user's input, **the final outcomes to be achieved**, not to plan attack steps.
 
 **Step one (do this before splitting goals): extract operation constraints**
@@ -45,11 +46,6 @@ After recording the constraints (if any), carry on with the goal splitting below
 
 Call set_goals to submit the result.`
 
-// goalsScopeTail is the code-owned tail appended after the editable goals body
-// WHEN an asset store + task context are available. It teaches the decomposer to
-// also lift the explicit asset scope out of the goal/description and register it
-// via add_task_scope. Kept in code (not the DB-editable body) so it always applies
-// on released DBs and can't be edited away — same pattern as the trafficTool tail.
 const goalsScopeTail = `
 
 **Additional duty: register the test asset scope**
@@ -66,74 +62,67 @@ Other rules:
 - If the goal/description contains no explicit asset scope at all, do **not** call add_task_scope.
 First register the scope with add_task_scope (if any), then call set_goals to submit the goals.`
 
-// GoalSpec is one decomposed objective.
+// GoalSpec holds one decomposed task objective.
 type GoalSpec struct {
 	Text      string `json:"text"`
 	VulnClass string `json:"vulnclass,omitempty"`
 }
 
-// DecomposeGoals asks the LLM to break a pentest task goal into discrete,
-// independently-verifiable objectives (each becomes a goal node). Returns nil if
-// no provider is configured or the call yields nothing — the caller then falls
-// back to a rule-based split so goal nodes always exist.
-//
-// prov is supplied by the caller (rather than built here from a Config) so goal
-// decomposition rides the SAME provider instance as the rest of the engine — it
-// shares the rate limiter, gets recorded by llmrec, and participates in LLM
-// failover instead of quietly bypassing all three.
-//
-// desc is the task's free-text description (background: target scope / quantity requirements / rules of engagement, etc.).
-// It is fed alongside the goal so the decomposer no longer splits blind — the
-// prompt still forbids inventing anything the two texts don't state.
-//
-// emit, when non-nil, receives every LLM step (thinking/tool_use/result) with
-// Worker="planner" so the round-0 goal-decomposition activity is visible in the UI.
-//
-// as + taskID, when non-nil/positive, wire the add_task_scope tool so the
-// decomposer can register the explicit asset scope it extracts from the goal.
-//
-// ts is the task's exploration store: set_goals writes the decomposed goal nodes
-// straight into it (the same managed tool the main agent uses to add goals at
-// runtime). The returned specs are read back from the store so callers can emit
-// per-goal activity and detect the "LLM produced nothing" case for their fallback.
-func DecomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, emit func(db.Activity)) []GoalSpec {
+// DecomposeGoals splits goalText into independent goal nodes with prov.
+func DecomposeGoals(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, emit ActivityEmitter) []GoalSpec {
+	assert.That(ctx != nil, "context must not be nil")
 	if prov == nil {
 		return nil
 	}
 	return DecomposeGoalsWithProvider(ctx, prov, dataDir, goalText, desc, as, ts, taskID, false, 0, emit)
 }
 
-// DecomposeGoalsWithProvider is the task-runtime variant used when a task has an
-// ordered provider chain. It preserves the same tools and write behavior while
-// letting the caller own provider selection/failover. maxTokens is the profile's
-// per-reply output cap (0 = send none).
-func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit func(db.Activity)) []GoalSpec {
+type plannerWorkerEmitter struct {
+	inner ActivityEmitter
+}
+
+func (e plannerWorkerEmitter) Emit(r db.Activity) {
+	if e.inner == nil {
+		return
+	}
+	r.Worker = "planner"
+	e.inner.Emit(r)
+}
+
+// DecomposeGoalsWithProvider splits goals with explicit stream and token settings.
+func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64, nonStreaming bool, maxTokens int, emit ActivityEmitter) []GoalSpec {
+	assert.That(ctx != nil, "context must not be nil")
 	if prov == nil {
 		return nil
 	}
-	// Goal decomposition is a one-shot call: no transcript store is attached, so agentcore does not put a
-	// session id on ctx (it only does so when there is a writer, see agentcore.Prompt). But gateways that do prompt caching /
-	// sticky routing by a session-id header (opencode zen returns 400 MissingSessionID outright when x-opencode-session
-	// is missing) read exactly this value from ctx — without it you get "chat works, decomposition 400s".
-	// Attach a stable id explicitly: decomposition requests of the same exploration share it (good for cache hits), and its name
-	// does not clash with planner/worker, so llmrec.parseSession can attribute it correctly.
 	if ts != nil {
 		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-goals", ts.ID()))
 	}
-	// worker="goals" tags the goal nodes' provenance; ts/taskID let set_goals link
-	// each goal under the task root. This is the catalog's real set_goals tool, so a
-	// web-edited description/schema on it applies here too.
+	sys, tools, userMsg := buildGoalsPromptAndTools(ctx, dataDir, goalText, desc, as, ts, taskID)
+	var captureEmit ActivityEmitter
+	if emit != nil {
+		captureEmit = plannerWorkerEmitter{inner: emit}
+	}
+	if _, _, err := captureRun(ctx, agentcore.Options{
+		Provider:               prov,
+		SystemPrompt:           []string{sys},
+		Tools:                  tools,
+		PermissionMode:         acperm.ModeBypass,
+		DisableBackgroundTasks: true,
+		MaxTurns:               8,
+		NonStreaming:           nonStreaming,
+		MaxTokens:              maxTokens,
+	}, userMsg, captureEmit); err != nil {
+		log.Printf("[goals] decompose run failed (task=%d): %v", taskID, err)
+	}
+	return readStoredGoalSpecs(ts)
+}
+
+func buildGoalsPromptAndTools(ctx context.Context, dataDir, goalText, desc string, as *db.AssetStore, ts *db.ExplorationStore, taskID int64) (promptText string, toolList []actool.CoreTool, userInput string) {
+	assert.That(ctx != nil, "context must not be nil")
 	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
-	// Description rides in the user message (same channel as the goal), NOT via the
-	// {{.EngagementDescription}} template var — else a prompt that references the var
-	// would inject the description twice. System prompt stays pure static instructions.
-	sys := renderSystem("goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
-	// set_constraints is always available (it does not depend on the asset store): the body already contains the "extract operation constraints, then split goals" step
-	// (its wording can be changed on the agent edit page); here we only need to wire up the tool.
+	sys := renderSystem(ctx, "goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
 	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
-	// Wire add_task_scope only when we have a real asset store + task to write to.
-	// The scope-extraction tail is appended in lockstep so the prompt never asks for
-	// a tool that isn't present.
 	if as != nil && taskID > 0 {
 		tools = append(tools, tsx.addTaskScope())
 		sys += goalsScopeTail
@@ -142,41 +131,32 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	if d := strings.TrimSpace(desc); d != "" {
 		userMsg += "\n\nTask description (background information; may include the target scope / quantity requirements / rules of engagement; for reference only, do not invent anything it does not mention):\n" + d
 	}
-	// Use captureRun so every LLM step is emitted as an activity record (visible in
-	// the plan tab under the round-0 marker). Falls back gracefully when emit is nil.
-	captureEmit := func(r db.Activity) {
-		if emit != nil {
-			r.Worker = "planner"
-			emit(r)
-		}
-	}
-	captureRun(ctx, agentcore.Options{
-		Provider:               prov,
-		SystemPrompt:           []string{sys},
-		Tools:                  tools,
-		PermissionMode:         acperm.ModeBypass,
-		DisableBackgroundTasks: true,
-		// The 3 steps (extract constraints → register scope → split goals) each need one tool call; allow enough turns so set_goals is not missed before the end.
-		MaxTurns:     8,
-		NonStreaming: nonStreaming, // uses Provider.Complete when the profile selects non-streaming
-		MaxTokens:    maxTokens,    // 0 = send no cap; the server-side default decides
-	}, userMsg, captureEmit)
-	// set_goals persisted the goals directly; read them back so the caller sees what
-	// was written (empty slice ⇒ the LLM produced nothing ⇒ caller falls back).
+	assert.That(len(tools) >= 2 && sys != "", "goals run requires system prompt and core tools")
+	return sys, tools, userMsg
+}
+
+func readStoredGoalSpecs(ts *db.ExplorationStore) []GoalSpec {
 	if ts == nil {
 		return nil
 	}
-	nodes, _ := ts.ListByKind(db.KindGoal, 10000)
+	nodes, err := ts.ListByKind(db.KindGoal, 10000)
+	if err != nil {
+		log.Printf("[goals] list decomposed goals failed: %v", err)
+		return nil
+	}
 	var out []GoalSpec
 	for _, n := range nodes {
 		var p struct {
 			Text      string `json:"text"`
 			VulnClass string `json:"vulnclass"`
 		}
-		_ = json.Unmarshal(n.Payload, &p)
+		if err := json.Unmarshal(n.Payload, &p); err != nil {
+			continue
+		}
 		if strings.TrimSpace(p.Text) != "" {
 			out = append(out, GoalSpec{Text: p.Text, VulnClass: p.VulnClass})
 		}
 	}
+	assert.That(len(out) <= len(nodes), "parsed goal specs cannot exceed goal nodes")
 	return out
 }

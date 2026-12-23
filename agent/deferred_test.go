@@ -10,10 +10,10 @@ import (
 )
 
 func TestDeferredSystem_NoGlobal(t *testing.T) {
-	// No global MCP names → plain single-segment system, no cache boundary.
+	// No global MCP names: one segment, and the boundary caches all of it.
 	sys, boundary := deferredSystem("SYS", DeferredInfo{})
-	if len(sys) != 1 || sys[0] != "SYS" || boundary != 0 {
-		t.Fatalf("expected [SYS],0 — got %v,%d", sys, boundary)
+	if len(sys) != 1 || sys[0] != "SYS" || boundary != 1 {
+		t.Fatalf("expected [SYS],1, got %v,%d", sys, boundary)
 	}
 }
 
@@ -36,7 +36,7 @@ func TestDeferredSystem_WithGlobal(t *testing.T) {
 }
 
 func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
-	// A skill-gated server's tools are deferred but NOT in the global block.
+	// Skill-gated server tools stay out of the global deferred block.
 	def := DeferredInfo{
 		Deferred:    []string{"mcp__browser__navigate", "mcp__secret__do"},
 		GlobalNames: []string{"mcp__browser__navigate"}, // secret gated → excluded
@@ -61,10 +61,10 @@ func TestSeedUnlockFromHistory(t *testing.T) {
 			skillCall("recon"),
 		}},
 	}
-	var got []string
-	seedUnlockFromHistory(msgs, func(name string) { got = append(got, name) })
-	if strings.Join(got, ",") != "browsing,recon" {
-		t.Fatalf("unlocked=%v want [browsing recon]", got)
+	got := &skillUnlockCollector{}
+	seedUnlockFromHistory(msgs, got)
+	if strings.Join(got.names, ",") != "browsing,recon" {
+		t.Fatalf("unlocked=%v want [browsing recon]", got.names)
 	}
 	seedUnlockFromHistory(msgs, nil) // nil → no-op, no panic
 }

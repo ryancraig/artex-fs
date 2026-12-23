@@ -4,6 +4,6 @@ package toolguard
 
 func watchdogAvailable() bool { return false }
 
-func readProcessTreeMemory(_, _, _ int) (int64, []int, bool) {
+func readProcessTreeMemory(_, _, _ int) (bytes int64, pids []int, ok bool) {
 	return 0, nil, false
 }

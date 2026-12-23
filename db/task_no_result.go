@@ -3,14 +3,37 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
+// StopReasonNoResult marks tasks stopped when no finding meets the threshold.
 const StopReasonNoResult = "no_result"
 
-// NormalizeNoResultOptions is shared by task creation and API validation.
+// StopReasonNoNewFindings marks a task that wrapped up because a number of its
+// intents ended in a row with no new finding (stop_after_idle_intents).
+const StopReasonNoNewFindings = "no_new_findings"
+
+// TerminalStopReason returns the stop reason to store with a terminal status. A
+// timeout keeps each reason. A done task keeps only StopReasonNoNewFindings: it
+// ended because its search found nothing new, not because the planner met
+// its goals. The other statuses store no reason.
+func TerminalStopReason(status, reason string) string {
+	switch {
+	case status == "timeout":
+		return reason
+	case status == "done" && reason == StopReasonNoNewFindings:
+		return reason
+	}
+	return ""
+}
+
+// NormalizeNoResultOptions clamps and validates no-result checkpoint fields.
 func NormalizeNoResultOptions(opts *TaskCreateOptions) error {
+	assert.That(opts != nil, "task create options must not be nil")
 	if opts.NoResultSeconds < 0 {
 		opts.NoResultSeconds = 0
 	} else if opts.NoResultSeconds > 0 && opts.NoResultSeconds < 60 {
@@ -39,59 +62,56 @@ SELECT count(DISTINCT entity) FROM observations
 WHERE $2='' OR array_position(ARRAY['low','medium','high','critical'],severity)
  >= array_position(ARRAY['low','medium','high','critical'],$2)`
 
-// CountQualifyingFindings counts task-local independent findings, using the case
-// severity for grouped observations. False positives never count; unassessed
-// findings count only when the caller sets no severity threshold.
+// CountQualifyingFindings counts task-local distinct findings at or above minSeverity.
 func (d *DB) CountQualifyingFindings(taskID int64, minSeverity string) (int, error) {
+	assert.That(d != nil, "DB must not be nil")
 	if err := NormalizeNoResultOptions(&TaskCreateOptions{NoResultMinSeverity: minSeverity}); err != nil {
 		return 0, err
 	}
 	var count int
-	err := d.QueryRow(countQualifyingFindingsSQL, taskID, minSeverity).Scan(&count)
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	err := d.queryRowBG(countQualifyingFindingsSQL, taskID, minSeverity).Scan(&count)
 	return count, err
 }
 
-// CheckNoResultCheckpoint serializes the count and decision with finding writes
-// using their task row lock. A nil checked timestamp means the checkpoint was
-// not claimed. Findings committed before the lock is acquired count; later
-// writes cannot reverse a persisted stop, even during restart/settling.
+// CheckNoResultCheckpoint locks the task row, counts eligible findings, and stamps the checkpoint.
 func (d *DB) CheckNoResultCheckpoint(ctx context.Context, taskID int64, minFindings int, minSeverity string) (count int, stop bool, checked *time.Time, err error) {
-	if err = NormalizeNoResultOptions(&TaskCreateOptions{NoResultMinSeverity: minSeverity}); err != nil {
-		return
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	if optErr := NormalizeNoResultOptions(&TaskCreateOptions{NoResultMinSeverity: minSeverity}); optErr != nil {
+		return 0, false, nil, optErr
 	}
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, nil, err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
 	var status string
 	var previous sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT status, no_result_checked_at FROM tasks
- WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&status, &previous)
-	if err == sql.ErrNoRows {
+	if scanErr := tx.QueryRowContext(ctx, `SELECT status, no_result_checked_at FROM tasks
+ WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&status, &previous); scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return 0, false, nil, nil
+		}
+		return 0, false, nil, scanErr
+	}
+	if previous.Valid || IsTerminal(status) {
 		return 0, false, nil, nil
 	}
-	if err != nil {
-		return 0, false, nil, err
-	}
-	if previous.Valid || status == "done" || status == "failed" || status == "timeout" {
-		return 0, false, nil, nil
-	}
-	// READ COMMITTED takes a fresh snapshot for this separate statement, after
-	// any finding transaction that held the task lock has committed. Combining
-	// this with the locking SELECT would retain the snapshot from before waiting.
-	if err = tx.QueryRowContext(ctx, countQualifyingFindingsSQL, taskID, minSeverity).Scan(&count); err != nil {
-		return 0, false, nil, err
+	if scanErr := tx.QueryRowContext(ctx, countQualifyingFindingsSQL, taskID, minSeverity).Scan(&count); scanErr != nil {
+		return 0, false, nil, scanErr
 	}
 	stop = count < max(1, minFindings)
 	var at time.Time
-	if err = tx.QueryRowContext(ctx, `UPDATE tasks SET no_result_checked_at=clock_timestamp(),
+	if updErr := tx.QueryRowContext(ctx, `UPDATE tasks SET no_result_checked_at=clock_timestamp(),
  stop_reason=CASE WHEN $2 THEN 'no_result' ELSE '' END WHERE id=$1
- RETURNING no_result_checked_at`, taskID, stop).Scan(&at); err != nil {
-		return 0, false, nil, err
+ RETURNING no_result_checked_at`, taskID, stop).Scan(&at); updErr != nil {
+		return 0, false, nil, updErr
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, false, nil, err
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, false, nil, commitErr
 	}
 	return count, stop, &at, nil
 }

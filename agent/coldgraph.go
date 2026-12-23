@@ -1,56 +1,43 @@
 package agent
 
-// cold-digest §2/§3: pure graph algorithms for cold-node compression.
-//
-// This file is deliberately free of any DB or LLM dependency so the hot/cold
-// judgment, connectivity grouping (§3) and the same-parent singleton rescue
-// (§3.1) can be unit-tested in isolation. Callers translate db.Node/db.Edge into
-// the light cgNode/cgEdge structs and feed the per-node bookkeeping (cold_since
-// stamps, content versions) alongside.
-//
-// Edge direction convention (matches db + agent/tools.go graphOverviewData):
-// every edge From→To means From is the parent/upstream and To the child/
-// downstream, for ALL relations (yields: intent→fact, derived_from/spawns:
-// parent→child). "Downstream" therefore follows From→To.
-
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"sort"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// cgNode is the minimal node view the cold-graph algorithms need.
 type cgNode struct {
 	ID    int64
 	Kind  string
 	State string
 }
 
-// cgEdge is one exploration edge (From = parent/upstream, To = child/downstream).
 type cgEdge struct {
 	From int64
 	Rel  string
 	To   int64
 }
 
-// coldParams are the tunable thresholds (cold-digest §7).
 type coldParams struct {
-	R int // debounce: a node must be continuously inactive ≥R planner rounds (§7 R=6)
-	K int // min block size to fold; K=2 skips only degenerate singletons (§7 K=2)
+	R int
+	K int
 }
 
-func defaultColdParams() coldParams { return coldParams{R: 6, K: 2} }
+func defaultColdParams() coldParams {
+	p := coldParams{R: 6, K: 2}
+	assert.That(p.R > 0, "cold debounce rounds must be positive")
+	assert.That(p.K >= 2, "cold minimum block size must be at least two")
+	return p
+}
 
-// coldGraph is an in-memory adjacency view over real exploration edges. The
-// derived view layer (kind=digest nodes, rel=covers edges) is filtered out at
-// construction so it can never distort causal reachability or grouping (§2/§3).
 type coldGraph struct {
 	nodes    map[int64]cgNode
-	children map[int64][]int64 // From → [To]   (downstream)
-	parents  map[int64][]int64 // To   → [From] (upstream)
+	children map[int64][]int64
+	parents  map[int64][]int64
 }
 
 func newColdGraph(nodes []cgNode, edges []cgEdge) *coldGraph {
@@ -63,7 +50,7 @@ func newColdGraph(nodes []cgNode, edges []cgEdge) *coldGraph {
 		g.nodes[n.ID] = n
 	}
 	for _, e := range edges {
-		if e.Rel == db.RelCovers { // derived view layer, not exploration causality (§2/§3)
+		if e.Rel == db.RelCovers {
 			continue
 		}
 		if _, ok := g.nodes[e.From]; !ok {
@@ -75,34 +62,32 @@ func newColdGraph(nodes []cgNode, edges []cgEdge) *coldGraph {
 		g.children[e.From] = append(g.children[e.From], e.To)
 		g.parents[e.To] = append(g.parents[e.To], e.From)
 	}
+	assert.That(g.nodes != nil && g.children != nil && g.parents != nil, "cold graph maps must be initialized")
+	assert.That(len(g.nodes) <= len(nodes), "indexed nodes cannot exceed input")
 	return g
 }
 
-// isLiveIntent reports whether a node is a not-yet-settled intent — the frontier
-// that keeps its ancestors hot. paused counts as live (it may still resume);
-// settled = done/blocked/exhausted/stopped.
 func isLiveIntent(n cgNode) bool {
 	if n.Kind != db.KindIntent {
 		return false
 	}
 	switch n.State {
 	case "open", "running", "paused":
+		assert.That(n.Kind == db.KindIntent, "live node must be an intent")
 		return true
 	}
 	return false
 }
 
-// foldableKind reports whether a node kind is eligible for folding at all (§2:
-// only fact and settled intent; finding/goal/hint/begin/digest never fold).
-func foldableKind(k string) bool { return k == db.KindIntent || k == db.KindFact }
+func foldableKind(k string) bool {
+	fold := k == db.KindIntent || k == db.KindFact
+	assert.That(!fold || k != "", "foldable kind must not be empty")
+	return fold
+}
 
-// hotSet computes the hot nodes (§2 rule 1+2): a node is hot iff it can reach a
-// live intent by going downstream (it is an ancestor of a live intent), OR it is
-// a live intent, OR it is a direct child of a live intent (rule 1: an open/
-// running intent's freshly produced facts stay hot). Everything else is cold-
-// eligible. "Any live branch keeps the whole chain hot" falls out of ancestor
-// marking. Iterative (no recursion) to tolerate deep chains and cycles.
+// hotSet marks all live intents, their upstream ancestors, and their direct children hot.
 func (g *coldGraph) hotSet() map[int64]bool {
+	assert.That(g != nil, "cold graph must not be nil")
 	hot := map[int64]bool{}
 	var stack []int64
 	for _, n := range g.nodes {
@@ -110,7 +95,6 @@ func (g *coldGraph) hotSet() map[int64]bool {
 			stack = append(stack, n.ID)
 		}
 	}
-	// Walk upstream from every live intent, marking all ancestors hot.
 	for len(stack) > 0 {
 		id := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -120,7 +104,6 @@ func (g *coldGraph) hotSet() map[int64]bool {
 		hot[id] = true
 		stack = append(stack, g.parents[id]...)
 	}
-	// A live intent's direct children (its fresh facts) stay hot (rule 1).
 	for _, n := range g.nodes {
 		if isLiveIntent(n) {
 			for _, c := range g.children[n.ID] {
@@ -128,36 +111,28 @@ func (g *coldGraph) hotSet() map[int64]bool {
 			}
 		}
 	}
+	assert.That(len(hot) <= len(g.nodes), "hot set cannot exceed total graph nodes")
 	return hot
 }
 
-// structuralCold is the set of foldable nodes that are currently not hot — i.e.
-// settled + blood-inactive (§2 rules 1+2), before the ≥R debounce is applied.
 func (g *coldGraph) structuralCold(hot map[int64]bool) map[int64]bool {
+	assert.That(g != nil, "cold graph must not be nil")
 	cold := map[int64]bool{}
 	for id, n := range g.nodes {
 		if foldableKind(n.Kind) && !hot[id] {
 			cold[id] = true
 		}
 	}
+	assert.That(len(cold) <= len(g.nodes), "cold set cannot exceed total graph nodes")
 	return cold
 }
 
-// stampOp is one cold_since_round bookkeeping change (§2.3): Set=true stamps the
-// round a node went cold; Set=false clears the stamp (the node revived / turned
-// hot again).
 type stampOp struct {
 	ID    int64
 	Set   bool
 	Round int64
 }
 
-// computeStampOps derives the cold_since_round updates for this round. It stamps
-// a node the round it FIRST goes cold (empty→round_no) and clears the stamp when
-// it is no longer cold. It never re-stamps an already-stamped cold node — that is
-// what preserves "how long it has been cold" (§2.3: measure the round it turned
-// cold, not the round it last turned hot). coldSince maps node id → stamp (nil =
-// unstamped / hot).
 func computeStampOps(structCold map[int64]bool, coldSince map[int64]*int64, roundNo int64) []stampOp {
 	var ops []stampOp
 	seen := map[int64]bool{}
@@ -167,49 +142,39 @@ func computeStampOps(structCold map[int64]bool, coldSince map[int64]*int64, roun
 			ops = append(ops, stampOp{ID: id, Set: true, Round: roundNo})
 		}
 	}
-	// Clear stamps on nodes that are stamped but no longer cold (revived/hot).
 	for id, cs := range coldSince {
 		if cs != nil && !seen[id] {
 			ops = append(ops, stampOp{ID: id, Set: false})
 		}
 	}
 	sort.Slice(ops, func(i, j int) bool { return ops[i].ID < ops[j].ID })
+	assert.That(len(ops) <= len(structCold)+len(coldSince), "stamp op count must stay bounded")
 	return ops
 }
 
-// eligibleCold narrows structuralCold to nodes that have been continuously cold
-// for ≥R rounds (§2.3 / §3②). A node with no stamp, or one that has not yet
-// aged R rounds, is held in the hot region a while longer (bias to conservative).
 func (g *coldGraph) eligibleCold(structCold map[int64]bool, coldSince map[int64]*int64, roundNo int64, p coldParams) map[int64]bool {
+	assert.That(g != nil, "cold graph must not be nil")
+	assert.That(p.R >= 0, "cold debounce rounds must be non-negative")
 	out := map[int64]bool{}
 	for id := range structCold {
 		if cs := coldSince[id]; cs != nil && roundNo-*cs >= int64(p.R) {
 			out[id] = true
 		}
 	}
+	assert.That(len(out) <= len(structCold), "eligible cold set must be a subset of structural cold")
 	return out
 }
 
-// block is a group of cold nodes to fold into one digest, plus the external
-// parent nodes that anchor them (§3.1 "parents act as anchors, not members"): anchors are fed to the
-// compressor as context but never become members / never get a covers edge.
 type block struct {
-	Members []int64 // sorted; the nodes this digest covers
-	Anchors []int64 // sorted; external (non-member) parents, context only
+	Members []int64
+	Anchors []int64
 }
 
-// group partitions `set` into foldable blocks (§3 + §3.1). Two passes of
-// union-find:
-//
-//	rule ①  connect cold nodes joined by a real exploration edge (§3);
-//	rule ②  connect the LEFTOVER singletons that share a common direct parent
-//	        (§3.1 — rescues the "hot hub + flat dead leaves" fan-out), without
-//	        disturbing any already-formed ≥2 block.
-//
-// Only components of size ≥K survive (§3① skips degenerate singletons).
+// group partitions set into connected cold blocks of size >= p.K.
 func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
+	assert.That(g != nil, "cold graph must not be nil")
+	assert.That(p.K >= 1, "cold minimum block size must be positive")
 	uf := newUnionFind(set)
-	// rule ①: real cold↔cold edges.
 	for from := range set {
 		for _, to := range g.children[from] {
 			if set[to] {
@@ -217,16 +182,23 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 			}
 		}
 	}
-	// rule ②: leftover singletons sharing a common parent.
-	comps := uf.components()
+	g.rescueSameParentSingletons(uf)
+	blocks := g.collectBlocks(uf, p.K)
+	assert.That(len(blocks) <= len(set), "block count cannot exceed input set")
+	return blocks
+}
+
+func (g *coldGraph) rescueSameParentSingletons(uf *unionFind) {
+	assert.That(g != nil, "cold graph must not be nil")
+	assert.That(uf != nil, "union-find must not be nil")
 	byParent := map[int64][]int64{}
-	for _, ids := range comps {
+	for _, ids := range uf.components() {
 		if len(ids) != 1 {
-			continue // only rescue singletons; never re-shuffle ≥2 blocks
+			continue
 		}
 		s := ids[0]
 		for _, par := range g.parents[s] {
-			if g.nodes[par].Kind == db.KindDigest { // anchor must be a real node, not a digest
+			if g.nodes[par].Kind == db.KindDigest {
 				continue
 			}
 			byParent[par] = append(byParent[par], s)
@@ -234,66 +206,75 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 	}
 	for _, sibs := range byParent {
 		if len(sibs) < 2 {
-			continue // a lone cold child under a parent stays a true singleton (§3①)
+			continue
 		}
 		for i := 1; i < len(sibs); i++ {
 			uf.union(sibs[0], sibs[i])
 		}
 	}
-	// Emit surviving components as blocks, each with its external-parent anchors.
-	comps = uf.components()
+}
+
+func (g *coldGraph) collectBlocks(uf *unionFind, minSize int) []block {
+	assert.That(g != nil, "cold graph must not be nil")
+	assert.That(uf != nil, "union-find must not be nil")
+	assert.That(minSize >= 1, "minimum block size must be positive")
 	var blocks []block
-	for _, ids := range comps {
-		if len(ids) < p.K {
+	for _, ids := range uf.components() {
+		if len(ids) < minSize {
 			continue
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		memberSet := make(map[int64]bool, len(ids))
-		for _, m := range ids {
-			memberSet[m] = true
-		}
-		anchorSet := map[int64]bool{}
-		for _, m := range ids {
-			for _, par := range g.parents[m] {
-				if memberSet[par] {
-					continue
-				}
-				pn, ok := g.nodes[par]
-				if !ok || pn.Kind == db.KindDigest {
-					continue
-				}
-				anchorSet[par] = true
-			}
-		}
-		anchors := make([]int64, 0, len(anchorSet))
-		for a := range anchorSet {
-			anchors = append(anchors, a)
-		}
-		sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
-		blocks = append(blocks, block{Members: ids, Anchors: anchors})
+		blocks = append(blocks, block{Members: ids, Anchors: g.externalAnchors(ids)})
 	}
-	// Deterministic order: by smallest member id.
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Members[0] < blocks[j].Members[0] })
+	assert.That(len(blocks) <= len(uf.parent), "emitted blocks cannot exceed element count")
 	return blocks
 }
 
-// blockSignature is the change-detection key (§5.3): a hash over the sorted
-// member ids + each member's content_version, plus the anchor ids + versions
-// (so an anchor's summary/state change also invalidates the cached body). A
-// re-compaction whose block matches an existing active digest's signature
-// reuses the stored body and skips the LLM entirely.
+func (g *coldGraph) externalAnchors(ids []int64) []int64 {
+	assert.That(g != nil, "cold graph must not be nil")
+	assert.That(len(ids) > 0, "member IDs must not be empty")
+	memberSet := make(map[int64]bool, len(ids))
+	for _, m := range ids {
+		memberSet[m] = true
+	}
+	anchorSet := map[int64]bool{}
+	for _, m := range ids {
+		for _, par := range g.parents[m] {
+			if memberSet[par] {
+				continue
+			}
+			pn, ok := g.nodes[par]
+			if !ok || pn.Kind == db.KindDigest {
+				continue
+			}
+			anchorSet[par] = true
+		}
+	}
+	anchors := make([]int64, 0, len(anchorSet))
+	for a := range anchorSet {
+		anchors = append(anchors, a)
+	}
+	sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
+	assert.That(len(anchors) == len(anchorSet), "sorted anchor count must match anchor set")
+	return anchors
+}
+
+// blockSignature hashes sorted member and anchor IDs with their content versions.
 func blockSignature(b block, contentVer map[int64]int) string {
 	h := sha256.New()
 	for _, m := range b.Members {
-		fmt.Fprintf(h, "m:%d:%d;", m, contentVer[m])
+		_, err := fmt.Fprintf(h, "m:%d:%d;", m, contentVer[m])
+		assert.That(err == nil, "sha256 write cannot fail")
 	}
 	for _, a := range b.Anchors {
-		fmt.Fprintf(h, "a:%d:%d;", a, contentVer[a])
+		_, err := fmt.Fprintf(h, "a:%d:%d;", a, contentVer[a])
+		assert.That(err == nil, "sha256 write cannot fail")
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sig := hex.EncodeToString(h.Sum(nil))
+	assert.That(len(sig) == 64, "block signature must be 64 hex chars")
+	return sig
 }
-
-// --- union-find ---
 
 type unionFind struct{ parent map[int64]int64 }
 
@@ -302,29 +283,36 @@ func newUnionFind(set map[int64]bool) *unionFind {
 	for id := range set {
 		uf.parent[id] = id
 	}
+	assert.That(len(uf.parent) == len(set), "union-find size must match input set")
 	return uf
 }
 
 func (u *unionFind) find(x int64) int64 {
+	assert.That(u != nil, "union-find must not be nil")
 	for u.parent[x] != x {
 		u.parent[x] = u.parent[u.parent[x]]
 		x = u.parent[x]
 	}
+	assert.That(u.parent[x] == x, "root must point to itself")
 	return x
 }
 
 func (u *unionFind) union(a, b int64) {
+	assert.That(u != nil, "union-find must not be nil")
 	ra, rb := u.find(a), u.find(b)
 	if ra != rb {
 		u.parent[ra] = rb
 	}
+	assert.That(u.find(a) == u.find(b), "unioned nodes must share root")
 }
 
 func (u *unionFind) components() map[int64][]int64 {
+	assert.That(u != nil, "union-find must not be nil")
 	out := map[int64][]int64{}
 	for id := range u.parent {
 		r := u.find(id)
 		out[r] = append(out[r], id)
 	}
+	assert.That(len(out) <= len(u.parent), "component count cannot exceed nodes")
 	return out
 }

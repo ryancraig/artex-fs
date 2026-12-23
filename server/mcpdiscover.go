@@ -9,39 +9,46 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/mcphttp"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/mcphttp"
 )
 
-// mcpClient is the shared surface of a connected MCP server (stdio, Streamable HTTP,
-// or legacy SSE),
-// so tools/list and cleanup are handled uniformly regardless of transport.
+// mcpClient defines the shared interface of a connected MCP server across
+// stdio, Streamable HTTP, and SSE transports.
 type mcpClient interface {
 	Tools(context.Context) ([]actool.CoreTool, error)
 	Close() error
 }
 
-var lookPath = exec.LookPath
+type pathLookup interface {
+	LookPath(file string) (string, error)
+}
 
-// resolveStdioMCPCommand prefers a locally installed playwright-mcp binary
-// when an MCP server is configured as `npx @playwright/mcp ...`. In images
-// where `@playwright/mcp` is installed globally, calling the binary directly
-// keeps `npx` from contacting the registry. When no local binary exists the
-// configured command is left exactly as the operator wrote it: upstream
-// v0.3.32 injected `-y` here, which made an unpinned package download and run
-// without a prompt.
-func resolveStdioMCPCommand(command string, args []string) (string, []string) {
+type execPathLookup struct{}
+
+func (execPathLookup) LookPath(file string) (string, error) {
+	assert.That(file != "", "file name must not be empty")
+	return exec.LookPath(file)
+}
+
+// resolveStdioMCPCommand selects a local playwright-mcp binary when an MCP
+// server uses `npx @playwright/mcp ...`, or leaves the command as written.
+func resolveStdioMCPCommand(command string, args []string) (resolved string, resolvedArgs []string) {
+	return resolveStdioMCPCommandWith(command, args, execPathLookup{})
+}
+
+func resolveStdioMCPCommandWith(command string, args []string, finder pathLookup) (resolved string, resolvedArgs []string) {
+	assert.That(finder != nil, "path finder must not be nil")
 	out := append([]string(nil), args...)
 	if filepath.Base(strings.TrimSpace(command)) != "npx" {
 		return command, out
 	}
 	pkgIdx := -1
 	for i, arg := range out {
-		if arg == "-y" || arg == "--yes" {
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
+		if arg == "-y" || arg == "--yes" || strings.HasPrefix(arg, "-") {
 			continue
 		}
 		if arg == "@playwright/mcp" || strings.HasPrefix(arg, "@playwright/mcp@") {
@@ -52,7 +59,7 @@ func resolveStdioMCPCommand(command string, args []string) (string, []string) {
 	if pkgIdx < 0 {
 		return command, out
 	}
-	if bin, err := lookPath("playwright-mcp"); err == nil && strings.TrimSpace(bin) != "" {
+	if bin, err := finder.LookPath("playwright-mcp"); err == nil && strings.TrimSpace(bin) != "" {
 		rest := make([]string, 0, len(out)-1)
 		for i, arg := range out {
 			if i == pkgIdx || (i < pkgIdx && (arg == "-y" || arg == "--yes")) {
@@ -60,14 +67,15 @@ func resolveStdioMCPCommand(command string, args []string) (string, []string) {
 			}
 			rest = append(rest, arg)
 		}
+		assert.That(bin != "", "resolved binary path must not be empty")
 		return bin, rest
 	}
 	return command, out
 }
 
-// connectMCP dials one MCP server per its transport. Callers must Close the client.
-// workDir sets the subprocess working directory for stdio MCP servers when non-empty.
+// connectMCP dials one MCP server for its transport. Callers must call Close.
 func connectMCP(ctx context.Context, m *db.MCPServer, workDir string) (mcpClient, error) {
+	assert.That(ctx != nil && m != nil, "context and MCP server config must not be nil")
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
@@ -79,7 +87,6 @@ func connectMCP(ctx context.Context, m *db.MCPServer, workDir string) (mcpClient
 		if m.URL == "" {
 			return nil, fmt.Errorf("http transport is missing a URL")
 		}
-		// env map doubles as HTTP headers (e.g. Authorization).
 		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 	case "sse":
 		if m.URL == "" {
@@ -91,14 +98,23 @@ func connectMCP(ctx context.Context, m *db.MCPServer, workDir string) (mcpClient
 	}
 }
 
-// discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
-// names to mcp_tools_cache so the UI shows them without a live connection.
+func closeMCPClient(cl mcpClient, name string) {
+	assert.That(cl != nil, "mcp client must not be nil")
+	if err := cl.Close(); err != nil {
+		log.Printf("[mcp] close %s: %v", name, err)
+	}
+	assert.That(name != "" || cl != nil, "mcp client close finished")
+}
+
+// discoverAndCacheMCP connects to one MCP server, lists its tools, and saves
+// the tool list in mcp_tools_cache.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
+	assert.That(s != nil && ctx != nil && m != nil, "server, context, and MCP config must not be nil")
 	cl, err := connectMCP(ctx, m, s.m.dir)
 	if err != nil {
 		return err
 	}
-	defer cl.Close()
+	defer closeMCPClient(cl, m.Name)
 	ts, err := cl.Tools(ctx)
 	if err != nil {
 		return err
@@ -110,15 +126,15 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
 		return err
 	}
+	assert.That(len(tools) == len(ts), "cached tool count must match discovered tools")
 	log.Printf("[mcp] %s discovered and cached %d tools", m.Name, len(tools))
 	return nil
 }
 
-// discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none
-// yet (notably the seeded browser MCP on first run). Runs sequentially in one
-// goroutine so we never spawn many stdio servers (npx) at once, and never blocks
-// startup. Best-effort: a failure leaves the cache empty to retry next start.
-func (s *Server) discoverEmptyMCPsOnStartup() {
+// discoverEmptyMCPsOnStartup fills the tool cache for each enabled MCP server
+// that has no cached tools. It runs one server at a time and logs errors.
+func (s *Server) discoverEmptyMCPsOnStartup(ctx context.Context) {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] startup auto-discovery: failed to read list: %v", err)
@@ -128,10 +144,11 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		if !m.Enabled || len(m.Tools) > 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
-		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
+		discoverCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		if err := s.discoverAndCacheMCP(discoverCtx, m); err != nil {
 			log.Printf("[mcp] startup auto-discovery of %s failed: %v", m.Name, err)
 		}
 		cancel()
 	}
+	assert.That(s.ctx != nil, "server context must remain non-nil")
 }

@@ -3,27 +3,19 @@ package db
 import (
 	"encoding/json"
 	"time"
-)
 
-// LLM retry policy: the global "attempts + interval" configuration for the five retry layers; see the LLM retry design doc.
-// Stored as a single JSON value in the settings table -- it is one machine-wide runtime parameter and does not deserve its own table;
-// reads fall back to the built-in defaults, so when the key is missing (fresh database / never configured) the behaviour is identical to the hard-coded-constant era.
+	"github.com/infrashift/lantern/internal/assert"
+)
 
 const settingLLMRetryPolicy = "llm_retry_policy"
 
-// RetryRule is one layer's knob pair. The zero value means "unset":
-//
-//	Attempts   0 = use the built-in default count; -1 = disable this retry layer; >0 = use this value
-//	IntervalMS 0 = use the layer's original interval strategy (usually exponential backoff); >0 = use a fixed interval in milliseconds
-//
-// -1 means "explicitly off" rather than "0 times", because 0 is already taken by "unset".
+// RetryRule holds try count and interval limits for one retry layer.
 type RetryRule struct {
 	Attempts   int `json:"attempts"`
 	IntervalMS int `json:"interval_ms"`
 }
 
-// Interval returns the configured fixed interval, or 0 when unset (caller keeps
-// its own default ladder).
+// Interval returns the fixed retry interval, or 0 if unset.
 func (r RetryRule) Interval() time.Duration {
 	if r.IntervalMS <= 0 {
 		return 0
@@ -31,9 +23,7 @@ func (r RetryRule) Interval() time.Duration {
 	return time.Duration(r.IntervalMS) * time.Millisecond
 }
 
-// Or returns the rule with each unset field filled in from fallback. Used to
-// layer a profile override on top of the global policy field by field, so a
-// profile that only pins the interval still inherits the global count.
+// Or fills zero fields of r from fallback.
 func (r RetryRule) Or(fallback RetryRule) RetryRule {
 	if r.Attempts == 0 {
 		r.Attempts = fallback.Attempts
@@ -44,15 +34,12 @@ func (r RetryRule) Or(fallback RetryRule) RetryRule {
 	return r
 }
 
-// retry knob bounds. A count above the cap turns a blip into a token bonfire;
-// an interval above an hour outlives any transient failure worth waiting out.
 const (
 	maxRetryAttempts   = 20
-	maxRetryIntervalMS = 3600_000 // 1h
+	maxRetryIntervalMS = 3600_000
 )
 
-// Clamped returns the rule with out-of-range values pulled back into the sane
-// band (attempts within [-1, 20], interval within [0, 1h]).
+// Clamped bounds r to safe try and interval limits.
 func (r RetryRule) Clamped() RetryRule {
 	if r.Attempts < -1 {
 		r.Attempts = -1
@@ -66,42 +53,34 @@ func (r RetryRule) Clamped() RetryRule {
 	if r.IntervalMS > maxRetryIntervalMS {
 		r.IntervalMS = maxRetryIntervalMS
 	}
+	assert.That(r.Attempts >= -1 && r.Attempts <= maxRetryAttempts, "clamped attempts must be in [-1, max]")
+	assert.That(r.IntervalMS >= 0 && r.IntervalMS <= maxRetryIntervalMS, "clamped interval must be in [0, max]")
 	return r
 }
 
-// Clamped bounds a profile's override the same way the global policy is bounded,
-// so a hand-crafted API payload can't land a value the CHECK constraint rejects.
+// Clamped bounds all fields of o to safe retry limits.
 func (o RetryOverride) Clamped() RetryOverride {
 	o.Connect, o.Empty, o.Stream = o.Connect.Clamped(), o.Empty.Clamped(), o.Stream.Clamped()
 	return o
 }
 
-// LLMRetryPolicy holds the five-layer retry configuration. Connect/Empty/Stream are the
-// per-request layers (a profile may override them, see LLMProfile.Retry);
-// Breaker and Intent are process-wide by nature and live only here.
+// LLMRetryPolicy holds global retry settings for all five retry layers.
 type LLMRetryPolicy struct {
-	// Connect: SDK connection retry (connection reset / timeout / 429 / 5xx, before the stream starts). Default 3 attempts, exponential backoff.
 	Connect RetryRule `json:"connect"`
-	// Empty: SDK empty-response retry (completed but no content block, openai format only). Default 2 attempts, exponential backoff.
-	Empty RetryRule `json:"empty"`
-	// Stream: same-provider safe-window retry (replay after a stream drop before any output was delivered). Default 2 attempts, exponential from 0.5s (capped at 4s).
-	Stream RetryRule `json:"stream"`
-	// Breaker: failover circuit breaker. Attempts = number of consecutive transient failures that trip the breaker (default 3; -1 = transient failures never trip it,
-	// hard failures such as insufficient balance / invalid key still trip it immediately); IntervalMS = fixed cooldown duration (0 = default 1/5/30min ladder).
+	Empty   RetryRule `json:"empty"`
+	Stream  RetryRule `json:"stream"`
 	Breaker RetryRule `json:"breaker"`
-	// Intent: rerun of the whole intent after a worker ends with model_error. Default 2 attempts, fixed 3s.
-	Intent RetryRule `json:"intent"`
+	Intent  RetryRule `json:"intent"`
 }
 
-// Clamped returns the policy with every rule clamped.
+// Clamped bounds all five rules of p to safe retry limits.
 func (p LLMRetryPolicy) Clamped() LLMRetryPolicy {
 	p.Connect, p.Empty, p.Stream = p.Connect.Clamped(), p.Empty.Clamped(), p.Stream.Clamped()
 	p.Breaker, p.Intent = p.Breaker.Clamped(), p.Intent.Clamped()
 	return p
 }
 
-// LLMRetryPolicy reads the global retry policy. A missing or unparseable value
-// yields the zero policy — i.e. every layer on its built-in default.
+// LLMRetryPolicy reads the global retry policy, or returns the zero value when unset.
 func (d *DB) LLMRetryPolicy() LLMRetryPolicy {
 	var p LLMRetryPolicy
 	if d == nil {
@@ -117,11 +96,13 @@ func (d *DB) LLMRetryPolicy() LLMRetryPolicy {
 	return p.Clamped()
 }
 
-// SetLLMRetryPolicy persists the global retry policy (values are clamped first).
+// SetLLMRetryPolicy clamps and stores the global retry policy.
 func (d *DB) SetLLMRetryPolicy(p LLMRetryPolicy) error {
+	assert.That(d != nil, "DB must not be nil")
 	raw, err := json.Marshal(p.Clamped())
 	if err != nil {
 		return err
 	}
+	assert.That(len(raw) > 0, "marshaled JSON must not be empty")
 	return d.SetSetting(settingLLMRetryPolicy, string(raw))
 }

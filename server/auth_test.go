@@ -1,18 +1,22 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// GetSetting's return values for "key does not exist" and "read failed" differ only in
-// the error: value is the empty string in both cases. Once a password-related handler
-// treats the error as "no password set yet", it leaves the init entry point wide open
-// during database flakiness: authInit lets an unauthenticated request overwrite the
-// existing admin password, and authStatus sends the frontend straight to /setup to do
-// exactly that.
+// GetSetting returns the empty string for "key does not exist" and for "read failed".
+// Only the error is different. If a password handler treats the error as
+// "no password set yet", the init entry point is wide open when the database fails.
+// Then authInit lets an unauthenticated request overwrite the current admin
+// password. Also, authStatus sends the frontend directly to /setup to do
+// that.
 //
 // These two tests close the handler's connection pool to force a read failure and
 // assert that both places fail closed.
@@ -21,7 +25,7 @@ func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	// Close the pool so later GetSetting calls return an error rather than sql.ErrNoRows.
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
@@ -29,7 +33,7 @@ func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
-	s.authStatus(w, httptest.NewRequest("GET", "/api/auth/status", nil))
+	s.authStatus(w, newTestRequest(t, "GET", "/api/auth/status", http.NoBody))
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (treating a read failure as uninitialized sends the user to /setup to overwrite the password); body=%s", w.Code, w.Body.String())
@@ -47,7 +51,7 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +59,7 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
 	body := strings.NewReader(`{"password":"correct horse battery"}`)
-	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", body))
+	s.authInit(w, newTestRequest(t, "POST", "/api/auth/init", body))
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (letting requests through on a read failure allows an unauthenticated request to overwrite the existing password); body=%s", w.Code, w.Body.String())
@@ -83,5 +87,44 @@ func TestValidatePassword(t *testing.T) {
 				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestLoadOrCreateJWTKeyFollowsRelativeLink covers the image layout: keyDir
+// holds jwt.key as a relative link to keys/jwt.key, and keys/ is a volume.
+func TestLoadOrCreateJWTKeyFollowsRelativeLink(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "keys"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("keys", jwtKeyFilename), filepath.Join(base, jwtKeyFilename)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := loadOrCreateJWTKey(base, t.TempDir())
+	if err != nil {
+		t.Fatalf("create the key through the link: %v", err)
+	}
+	stored, err := os.ReadFile(filepath.Join(base, "keys", jwtKeyFilename)) //nolint:gosec // The test wrote this file under t.TempDir().
+	if err != nil || !bytes.Equal(stored, first) {
+		t.Fatalf("the key is not in keys/: %q, %v", stored, err)
+	}
+	second, err := loadOrCreateJWTKey(base, t.TempDir())
+	if err != nil || !bytes.Equal(second, first) {
+		t.Fatalf("read the key again: %q, %v", second, err)
+	}
+}
+
+// TestLoadOrCreateJWTKeyRefusesAbsoluteLink shows why the image link is
+// relative: os.Root refuses each absolute link.
+func TestLoadOrCreateJWTKeyRefusesAbsoluteLink(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(filepath.Join(base, "keys"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "keys", jwtKeyFilename), filepath.Join(base, jwtKeyFilename)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOrCreateJWTKey(base, t.TempDir()); err == nil {
+		t.Fatal("expected an error for an absolute link")
 	}
 }

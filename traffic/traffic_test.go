@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -26,36 +27,35 @@ func TestRequestHeaderLinesIncludesHost(t *testing.T) {
 	}
 }
 
-// TestDeleteHost verifies the delete contract: rows for hosts containing the
-// substring are removed together with their file trees, non-matching hosts are
-// untouched, and the count is right.
+// TestDeleteHost verifies that DeleteHost deletes matched hosts and trees
+// while it leaves other hosts intact.
 func TestDeleteHost(t *testing.T) {
 	dir := t.TempDir()
 	tr, err := Open(dir, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 
-	// Seed two hosts' index rows + trees directly (record() needs a live Flow).
+	// Seed two hosts' index rows and trees directly.
 	for i, h := range []string{"a.example.com", "b.example.com"} {
 		id := fmt.Sprintf("1-%04d", i+1)
 		exDir := filepath.Join(dir, h, "GET", id)
-		if err := os.MkdirAll(exDir, 0o755); err != nil {
-			t.Fatal(err)
+		if mkErr := os.MkdirAll(exDir, 0o750); mkErr != nil {
+			t.Fatal(mkErr)
 		}
-		if err := os.WriteFile(filepath.Join(exDir, "meta.json"), []byte(fmt.Sprintf(`{"id":%q,"host":%q}`, id, h)), 0o644); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(filepath.Join(exDir, "meta.json"), []byte(fmt.Sprintf(`{"id":%q,"host":%q}`, id, h)), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
 		}
-		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+		if _, execErr := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, i+1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, h+"/GET/"+id); err != nil {
-			t.Fatal(err)
+			id, i+1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, h+"/GET/"+id); execErr != nil {
+			t.Fatal(execErr)
 		}
 	}
 
-	// Substring: "a.example" matches a.example.com only, leaves b.example.com.
-	n, err := tr.DeleteHost("a.example")
+	// Partial host match "a.example" removes a.example.com and keeps b.example.com.
+	n, err := tr.DeleteHost(context.Background(), "a.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,31 +63,31 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		t.Fatalf("deleted=%d, want 1", n)
 	}
 	// Tree removed for the target, intact for the other host.
-	if _, err := os.Stat(filepath.Join(dir, "a.example.com")); !os.IsNotExist(err) {
-		t.Fatalf("a.example.com tree still exists (stat err=%v)", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "a.example.com")); !os.IsNotExist(statErr) {
+		t.Fatalf("a.example.com tree still exists (stat err=%v)", statErr)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "b.example.com")); err != nil {
-		t.Fatalf("b.example.com tree removed: %v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "b.example.com")); statErr != nil {
+		t.Fatalf("b.example.com tree removed: %v", statErr)
 	}
 	// Index reduced to the other host's single row.
 	var c int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
-		t.Fatal(err)
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges`).Scan(&c); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if c != 1 {
 		t.Fatalf("rows=%d, want 1", c)
 	}
-	// A substring matching nothing is a no-op, not an error.
-	n, err = tr.DeleteHost("nope.example")
+	// A pattern with no match returns zero without error.
+	n, err = tr.DeleteHost(context.Background(), "nope.example")
 	if err != nil || n != 0 {
 		t.Fatalf("DeleteHost(missing)=%d, err=%v; want 0, nil", n, err)
 	}
-	// A broader substring sweeps the remaining host too.
-	if n, err = tr.DeleteHost("example.com"); err != nil || n != 1 {
+	// A broader pattern removes the last host too.
+	if n, err = tr.DeleteHost(context.Background(), "example.com"); err != nil || n != 1 {
 		t.Fatalf("DeleteHost(example.com)=%d, err=%v; want 1, nil", n, err)
 	}
 	c = 0
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err == nil && c != 0 {
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges`).Scan(&c); scanErr == nil && c != 0 {
 		t.Fatalf("rows=%d, want 0 after full sweep", c)
 	}
 }
@@ -100,19 +100,19 @@ func TestHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 	for i, row := range []struct {
 		host string
 		ts   int64
 	}{{"old.example.com", 1}, {"new.example.com", 3}, {"old.example.com", 2}} {
 		id := fmt.Sprintf("1-%04d", i+1)
-		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+		if _, execErr := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, row.ts, row.host, "GET", "/", "http://"+row.host+"/", 200, "text/html", 0, 0, row.host+"/GET/"+id); err != nil {
-			t.Fatal(err)
+			id, row.ts, row.host, "GET", "/", "http://"+row.host+"/", 200, "text/html", 0, 0, row.host+"/GET/"+id); execErr != nil {
+			t.Fatal(execErr)
 		}
 	}
-	hosts, err := tr.Hosts()
+	hosts, err := tr.Hosts(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,52 +128,51 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	}
 }
 
-// TestDeleteHostsExact verifies the batch delete: exact host match only — a
-// host whose name contains another as a substring is untouched — duplicates in
-// the batch are harmless, and the per-host trees are removed.
+// TestDeleteHostsExact verifies exact host batch deletes. It keeps partial-prefix
+// hosts intact, skips duplicate inputs, and removes matched trees.
 func TestDeleteHostsExact(t *testing.T) {
 	dir := t.TempDir()
 	tr, err := Open(dir, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 	seed := func(id, h string) {
 		exDir := filepath.Join(dir, h, "GET", id)
-		if err := os.MkdirAll(exDir, 0o755); err != nil {
-			t.Fatal(err)
+		if mkErr := os.MkdirAll(exDir, 0o750); mkErr != nil {
+			t.Fatal(mkErr)
 		}
-		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+		if _, execErr := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, 1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, h+"/GET/"+id); err != nil {
-			t.Fatal(err)
+			id, 1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, h+"/GET/"+id); execErr != nil {
+			t.Fatal(execErr)
 		}
 	}
-	// "api.example.com" is a substring of "api.example.com.cn".
+	// "api.example.com" is a prefix of "api.example.com.cn".
 	seed("1-0001", "api.example.com")
 	seed("1-0002", "api.example.com.cn")
 	seed("1-0003", "shop.example.com")
 
 	// Duplicate entry in the batch must not double-delete or error.
-	n, err := tr.DeleteHostsExact([]string{"api.example.com", "api.example.com", "shop.example.com"})
+	n, err := tr.DeleteHostsExact(context.Background(), []string{"api.example.com", "api.example.com", "shop.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n != 2 {
 		t.Fatalf("deleted=%d, want 2", n)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !os.IsNotExist(err) {
-		t.Fatalf("api.example.com tree still exists: %v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "api.example.com")); !os.IsNotExist(statErr) {
+		t.Fatalf("api.example.com tree still exists: %v", statErr)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "shop.example.com")); !os.IsNotExist(err) {
-		t.Fatalf("shop.example.com tree still exists: %v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "shop.example.com")); !os.IsNotExist(statErr) {
+		t.Fatalf("shop.example.com tree still exists: %v", statErr)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "api.example.com.cn")); err != nil {
-		t.Fatalf("api.example.com.cn removed by an exact delete that shouldn't match: %v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, "api.example.com.cn")); statErr != nil {
+		t.Fatalf("api.example.com.cn removed by an exact delete that shouldn't match: %v", statErr)
 	}
 	var c int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
-		t.Fatal(err)
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges`).Scan(&c); scanErr != nil {
+		t.Fatal(scanErr)
 	}
 	if c != 1 {
 		t.Fatalf("rows=%d, want 1 (api.example.com.cn only)", c)
@@ -186,22 +185,22 @@ func TestDeleteHostsExactReportsTreeRemovalFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 
 	const host = "api.example.com"
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	if _, execErr := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		"1-0001", 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/1-0001"); err != nil {
-		t.Fatal(err)
+		"1-0001", 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/1-0001"); execErr != nil {
+		t.Fatal(execErr)
 	}
 
 	notDir := filepath.Join(dir, "not-a-directory")
-	if err := os.WriteFile(notDir, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(notDir, []byte("x"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	tr.dir = notDir
 
-	n, err := tr.DeleteHostsExact([]string{host})
+	n, err := tr.DeleteHostsExact(context.Background(), []string{host})
 	if err == nil {
 		t.Fatal("DeleteHostsExact returned nil after traffic tree removal failed")
 	}
@@ -209,8 +208,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		t.Fatalf("deleted=%d, want 0 after atomic rollback", n)
 	}
 	var count int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges WHERE host=?`, host).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("rolled-back index count=%d err=%v, want 1", count, err)
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges WHERE host=?`, host).Scan(&count); scanErr != nil || count != 1 {
+		t.Fatalf("rolled-back index count=%d err=%v, want 1", count, scanErr)
 	}
 }
 
@@ -220,33 +219,33 @@ func TestDeleteHostsExactRollsBackWholeIndexBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 
 	for i, host := range []string{"a.example.com", "b.example.com"} {
 		id := fmt.Sprintf("1-%04d", i+1)
-		if err := os.MkdirAll(filepath.Join(dir, host, "GET", id), 0o755); err != nil {
-			t.Fatal(err)
+		if mkErr := os.MkdirAll(filepath.Join(dir, host, "GET", id), 0o750); mkErr != nil {
+			t.Fatal(mkErr)
 		}
-		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/"+id); err != nil {
-			t.Fatal(err)
+		if _, execErr := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/"+id); execErr != nil {
+			t.Fatal(execErr)
 		}
 	}
-	if _, err := tr.DB().Exec(`CREATE TRIGGER fail_second_host BEFORE DELETE ON exchanges
-WHEN OLD.host='b.example.com' BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END`); err != nil {
-		t.Fatal(err)
+	if _, execErr := tr.DB().ExecContext(t.Context(), `CREATE TRIGGER fail_second_host BEFORE DELETE ON exchanges
+WHEN OLD.host='b.example.com' BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END`); execErr != nil {
+		t.Fatal(execErr)
 	}
 
-	if n, err := tr.DeleteHostsExact([]string{"a.example.com", "b.example.com"}); err == nil || n != 0 {
-		t.Fatalf("DeleteHostsExact failure=(%d,%v), want (0,error)", n, err)
+	if n, delErr := tr.DeleteHostsExact(context.Background(), []string{"a.example.com", "b.example.com"}); delErr == nil || n != 0 {
+		t.Fatalf("DeleteHostsExact failure=(%d,%v), want (0,error)", n, delErr)
 	}
 	var count int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("rolled-back index count=%d err=%v, want 2", count, err)
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges`).Scan(&count); scanErr != nil || count != 2 {
+		t.Fatalf("rolled-back index count=%d err=%v, want 2", count, scanErr)
 	}
 	for _, host := range []string{"a.example.com", "b.example.com"} {
-		if _, err := os.Stat(filepath.Join(dir, host)); err != nil {
-			t.Fatalf("tree %s changed despite index rollback: %v", host, err)
+		if _, statErr := os.Stat(filepath.Join(dir, host)); statErr != nil {
+			t.Fatalf("tree %s changed despite index rollback: %v", host, statErr)
 		}
 	}
 }
@@ -257,42 +256,51 @@ func TestStageDeleteHostsExactRollbackRestoresIndexAndTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 
 	const host = "rollback.example.com"
 	const id = "1-0001"
 	tree := filepath.Join(dir, host, "GET", id)
-	if err := os.MkdirAll(tree, 0o755); err != nil {
-		t.Fatal(err)
+	if mkErr := os.MkdirAll(tree, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
 	}
 	marker := filepath.Join(tree, "request.http")
-	if err := os.WriteFile(marker, []byte("original"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(marker, []byte("original"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
-	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/"+id); err != nil {
-		t.Fatal(err)
+	if _, execErr := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/"+id); execErr != nil {
+		t.Fatal(execErr)
 	}
 
-	stage, err := tr.StageDeleteHostsExact([]string{host})
+	stage, err := tr.StageDeleteHostsExact(context.Background(), []string{host})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stage.Deleted() != 1 {
 		t.Fatalf("staged deleted=%d, want 1", stage.Deleted())
 	}
-	if _, err := os.Stat(filepath.Join(dir, host)); !os.IsNotExist(err) {
-		t.Fatalf("host tree was not staged: %v", err)
+	if _, statErr := os.Stat(filepath.Join(dir, host)); !os.IsNotExist(statErr) {
+		t.Fatalf("host tree was not staged: %v", statErr)
 	}
-	if err := stage.Rollback(); err != nil {
+	if rbErr := stage.Rollback(); rbErr != nil {
+		t.Fatal(rbErr)
+	}
+	root, err := os.OpenRoot(tree)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(marker); err != nil || string(got) != "original" {
-		t.Fatalf("restored tree content=%q err=%v", got, err)
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Errorf("close root: %v", closeErr)
+		}
+	}()
+	if got, readErr := root.ReadFile("request.http"); readErr != nil || string(got) != "original" {
+		t.Fatalf("restored tree content=%q err=%v", got, readErr)
 	}
 	var count int
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges WHERE host=?`, host).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("restored index count=%d err=%v, want 1", count, err)
+	if scanErr := tr.DB().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM exchanges WHERE host=?`, host).Scan(&count); scanErr != nil || count != 1 {
+		t.Fatalf("restored index count=%d err=%v, want 1", count, scanErr)
 	}
 }
 
@@ -302,109 +310,117 @@ func TestStageDeleteHostsExactRollbackReportsRestoreFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 
 	const host = "conflict.example.com"
 	hostDir := filepath.Join(dir, host)
-	if err := os.MkdirAll(hostDir, 0o755); err != nil {
-		t.Fatal(err)
+	if mkErr := os.MkdirAll(hostDir, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
 	}
-	stage, err := tr.StageDeleteHostsExact([]string{host})
+	stage, err := tr.StageDeleteHostsExact(context.Background(), []string{host})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an out-of-band conflicting destination. Rollback must surface the
-	// failed rename instead of claiming the external data was restored.
-	if err := os.WriteFile(hostDir, []byte("conflict"), 0o644); err != nil {
-		t.Fatal(err)
+	// Create a file at the host path so Rollback reports the rename failure.
+	if writeErr := os.WriteFile(hostDir, []byte("conflict"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
-	if err := stage.Rollback(); err == nil || !strings.Contains(err.Error(), "restore") {
-		t.Fatalf("rollback err=%v, want restore failure", err)
+	if rbErr := stage.Rollback(); rbErr == nil || !strings.Contains(rbErr.Error(), "restore") {
+		t.Fatalf("rollback err=%v, want restore failure", rbErr)
 	}
-	if _, err := os.Stat(stage.stageDir); err != nil {
-		t.Fatalf("staging was removed after failed restore: %v", err)
+	if _, statErr := os.Stat(stage.stageDir); statErr != nil {
+		t.Fatalf("staging was removed after failed restore: %v", statErr)
 	}
 }
 
-// TestDeleteHostGCBlobs verifies blob garbage collection: after a host's trees
-// are removed, blobs referenced by no remaining exchange are deleted, while
-// blobs still referenced (including shared ones) survive.
+// TestDeleteHostGCBlobs verifies blob GC. DeleteHost deletes unreferenced blobs
+// and keeps blobs that another host still references.
 func TestDeleteHostGCBlobs(t *testing.T) {
 	dir := t.TempDir()
 	tr, err := Open(dir, "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tr.Close()
+	mustCloseTraffic(t, tr)
 
-	// Two distinct blobs + one shared blob (referenced by two hosts).
-	blobA := filepath.Join(dir, "_blobs", "sha256", "aa", "aa", strings.Repeat("a", 64)+".bin")
-	blobB := filepath.Join(dir, "_blobs", "sha256", "bb", "bb", strings.Repeat("b", 64)+".bin")
-	blobC := filepath.Join(dir, "_blobs", "sha256", "cc", "cc", strings.Repeat("c", 64)+".bin")
-	for _, b := range []string{blobA, blobB, blobC} {
-		if err := os.MkdirAll(filepath.Dir(b), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(b, []byte("x"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seed := func(id, h, ref string) {
-		exDir := filepath.Join(dir, h, "GET", id)
-		if err := os.MkdirAll(exDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		body := "no blob"
-		if ref != "" {
-			body = "@blob sha256:" + ref + " (len=1)"
-		}
-		if err := os.WriteFile(filepath.Join(exDir, "request.http"), []byte("GET / HTTP/1.1\n\n"+body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(exDir, "response.http"), []byte("HTTP 200 OK\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, 1, h, "GET", "/", "http://"+h+"/", 200, "text/html", 0, 0, h+"/GET/"+id); err != nil {
-			t.Fatal(err)
-		}
-	}
 	ha := strings.Repeat("a", 64)
 	hb := strings.Repeat("b", 64)
 	hc := strings.Repeat("c", 64)
-	seed("1-0001", "a.example.com", ha) // sole reference to blobA
-	seed("1-0002", "b.example.com", hb) // sole reference to blobB
-	seed("1-0003", "c.example.com", hc) // shares blobC with d
-	seed("1-0004", "d.example.com", hc)
+	blobA := createTestBlob(t, dir, "aa", ha)
+	blobB := createTestBlob(t, dir, "bb", hb)
+	blobC := createTestBlob(t, dir, "cc", hc)
 
-	// Delete a: blobA orphaned → removed; blobB/blobC still referenced → kept.
-	if n, err := tr.DeleteHost("a.example"); err != nil || n != 1 {
-		t.Fatalf("DeleteHost(a.example)=%d, err=%v; want 1, nil", n, err)
+	seedLegacyBlobHost(t, tr, dir, "1-0001", "a.example.com", ha)
+	seedLegacyBlobHost(t, tr, dir, "1-0002", "b.example.com", hb)
+	seedLegacyBlobHost(t, tr, dir, "1-0003", "c.example.com", hc)
+	seedLegacyBlobHost(t, tr, dir, "1-0004", "d.example.com", hc)
+
+	// Delete a: blobA becomes unreferenced; blobB and blobC stay referenced.
+	if n, delErr := tr.DeleteHost(context.Background(), "a.example"); delErr != nil || n != 1 {
+		t.Fatalf("DeleteHost(a.example)=%d, err=%v; want 1, nil", n, delErr)
 	}
-	if _, err := os.Stat(blobA); !os.IsNotExist(err) {
-		t.Fatalf("orphaned blobA still exists: %v", err)
-	}
-	if _, err := os.Stat(blobB); err != nil {
-		t.Fatalf("referenced blobB removed: %v", err)
-	}
-	if _, err := os.Stat(blobC); err != nil {
-		t.Fatalf("shared blobC removed while d still references it: %v", err)
-	}
+	assertPathAbsent(t, blobA, "orphaned blobA")
+	assertPathExists(t, blobB, "referenced blobB")
+	assertPathExists(t, blobC, "shared blobC")
 
 	// Delete c (shares blobC with d): blobC must survive.
-	if n, err := tr.DeleteHost("c.example"); err != nil || n != 1 {
-		t.Fatalf("DeleteHost(c.example)=%d, err=%v; want 1, nil", n, err)
+	if n, delErr := tr.DeleteHost(context.Background(), "c.example"); delErr != nil || n != 1 {
+		t.Fatalf("DeleteHost(c.example)=%d, err=%v; want 1, nil", n, delErr)
 	}
-	if _, err := os.Stat(blobC); err != nil {
-		t.Fatalf("shared blobC removed after deleting one sharer: %v", err)
-	}
+	assertPathExists(t, blobC, "shared blobC after first sharer delete")
 
-	// Delete d: last reference gone → blobC collected.
-	if n, err := tr.DeleteHost("d.example"); err != nil || n != 1 {
-		t.Fatalf("DeleteHost(d.example)=%d, err=%v; want 1, nil", n, err)
+	// Delete d: last reference disappears and GC removes blobC.
+	if n, delErr := tr.DeleteHost(context.Background(), "d.example"); delErr != nil || n != 1 {
+		t.Fatalf("DeleteHost(d.example)=%d, err=%v; want 1, nil", n, delErr)
 	}
-	if _, err := os.Stat(blobC); !os.IsNotExist(err) {
-		t.Fatalf("blobC still exists after last reference removed: %v", err)
+	assertPathAbsent(t, blobC, "blobC after last reference")
+}
+
+func createTestBlob(t *testing.T, dir, bucket, hash string) string {
+	t.Helper()
+	path := filepath.Join(dir, "_blobs", "sha256", bucket, bucket, hash+".bin")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func seedLegacyBlobHost(t *testing.T, tr *Traffic, dir, id, host, ref string) {
+	t.Helper()
+	exDir := filepath.Join(dir, host, "GET", id)
+	if err := os.MkdirAll(exDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	body := "no blob"
+	if ref != "" {
+		body = "@blob sha256:" + ref + " (len=1)"
+	}
+	if err := os.WriteFile(filepath.Join(exDir, "request.http"), []byte("GET / HTTP/1.1\n\n"+body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(exDir, "response.http"), []byte("HTTP 200 OK\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.DB().ExecContext(t.Context(), `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		id, 1, host, "GET", "/", "http://"+host+"/", 200, "text/html", 0, 0, host+"/GET/"+id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertPathAbsent(t *testing.T, path, label string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("%s still exists: %v", label, err)
+	}
+}
+
+func assertPathExists(t *testing.T, path, label string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("%s missing: %v", label, err)
 	}
 }

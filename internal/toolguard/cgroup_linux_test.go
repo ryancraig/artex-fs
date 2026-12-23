@@ -5,7 +5,6 @@ package toolguard
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,11 +17,11 @@ func TestDelegatedCgroupLimitsAndCleanup(t *testing.T) {
 		t.Skip("no delegated cgroup v2 subtree with the memory controller")
 	}
 	t.Cleanup(scope.Cleanup)
-	if raw, err := os.ReadFile(filepath.Join(scope.dir, "memory.max")); err != nil || strings.TrimSpace(string(raw)) != "25165824" {
+	if raw, err := readRootFile(scope.dir, "memory.max"); err != nil || strings.TrimSpace(string(raw)) != "25165824" {
 		t.Fatalf("memory.max = %q, %v", raw, err)
 	}
-	if cgControllers["pids"] {
-		if raw, err := os.ReadFile(filepath.Join(scope.dir, "pids.max")); err != nil || strings.TrimSpace(string(raw)) != "128" {
+	if scope.hasPids {
+		if raw, err := readRootFile(scope.dir, "pids.max"); err != nil || strings.TrimSpace(string(raw)) != "128" {
 			t.Fatalf("pids.max = %q, %v", raw, err)
 		}
 	}

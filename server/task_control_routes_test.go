@@ -13,10 +13,10 @@ func TestWorkerControlRoutes(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := New(context.Background(), m, td, td, td, BuildInfo{})
 	h := s.Handler()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
@@ -24,7 +24,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 	}
 
 	request := func(path string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"action":"pause"}`))
+		req := newTestRequest(t, http.MethodPost, path, strings.NewReader(`{"action":"pause"}`))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -38,7 +38,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 		t.Fatalf("single control route unavailable: status=%d body=%s", single.Code, single.Body.String())
 	}
 
-	// The former batch route must fall through the mux instead of reaching a task handler.
+	// The former batch route must fall through the mux. It must not get to a task handler.
 	batch := request("/api/tasks/missing/intents/control/batch")
 	if batch.Code != http.StatusNotFound || !strings.Contains(batch.Body.String(), "404 page not found") {
 		t.Fatalf("batch control route still registered: status=%d body=%s", batch.Code, batch.Body.String())

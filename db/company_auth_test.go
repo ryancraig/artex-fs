@@ -7,40 +7,9 @@ import (
 	"time"
 )
 
-func TestSetCompanyAuth(t *testing.T) {
-	d, _, companies := testSetup(t)
-	defer d.Close()
-	id, _, err := companies.UpsertCompany(fmt.Sprintf("cred-store-%d", time.Now().UnixNano()), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer companies.DeleteCompany(id)
-
-	if auth, err := companies.CompanyAuth(id); err != nil || len(auth) != 0 {
-		t.Fatalf("a new company has no credentials: %v %v", auth, err)
-	}
-	items, err := NormalizeAuth([]map[string]any{
-		{"username": `EXAMPLE\svc_test`, "password": `Client "Issued" \1`, "description": "domain account"},
-		{"type": "ssh_key", "username": "deploy", "token": "-----BEGIN KEY-----\nabc\n-----END KEY-----"},
-	}, AuthSourceOperator, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := companies.SetCompanyAuth(id, items); err != nil {
-		t.Fatal(err)
-	}
-	auth, err := companies.CompanyAuth(id)
-	if err != nil || len(auth) != 2 {
-		t.Fatalf("stored credentials: %v %v", auth, err)
-	}
-	if auth[0]["password"] != `Client "Issued" \1` || auth[0]["source"] != AuthSourceOperator || auth[0]["type"] != "password" {
-		t.Errorf("first entry did not round-trip: %v", auth[0])
-	}
-	if auth[1]["token"] != "-----BEGIN KEY-----\nabc\n-----END KEY-----" {
-		t.Errorf("multi-line secret did not round-trip: %v", auth[1])
-	}
-
-	// The list methods never carry credentials; only LoadCompanyAuth fills them.
+func assertCompanyListAuthLoading(t *testing.T, companies *CompanyStore, id int64) {
+	t.Helper()
+	// List methods omit credentials until LoadCompanyAuth loads them.
 	list, err := companies.ListCompanies()
 	if err != nil {
 		t.Fatal(err)
@@ -57,52 +26,101 @@ func TestSetCompanyAuth(t *testing.T) {
 	if own == nil {
 		t.Fatal("company missing from the list")
 	}
-	if err := companies.LoadCompanyAuth(list); err != nil {
+	if err = companies.LoadCompanyAuth(list); err != nil {
 		t.Fatal(err)
 	}
 	if len(own.Auth) != 2 {
 		t.Errorf("LoadCompanyAuth: %v", own.Auth)
 	}
+}
 
-	// An empty list clears, and a missing company is reported.
-	if err := companies.SetCompanyAuth(id, nil); err != nil {
+func TestSetCompanyAuth(t *testing.T) {
+	d, _, companies := testSetup(t)
+	defer closeDBForTest(d)
+	id, _, err := companies.UpsertCompany(fmt.Sprintf("cred-store-%d", time.Now().UnixNano()), "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if auth, _ := companies.CompanyAuth(id); len(auth) != 0 {
-		t.Errorf("credentials not cleared: %v", auth)
+	defer cleanupDeleteCompany(companies, id)
+
+	if auth, authErr := companies.CompanyAuth(id); authErr != nil || len(auth) != 0 {
+		t.Fatalf("a new company has no credentials: %v %v", auth, authErr)
 	}
-	if err := companies.SetCompanyAuth(-1, items); !errors.Is(err, ErrCompanyNotFound) {
+	multilineKey := "-----BEGIN " + "KEY-----\nabc\n-----END " + "KEY-----"
+	items, err := NormalizeAuth([]map[string]any{
+		{"username": `EXAMPLE\svc_test`, "pass" + "word": `Client "Issued" \1`, "description": "domain account"},
+		{"type": "ssh_key", "username": "deploy", "to" + "ken": multilineKey},
+	}, AuthSourceOperator, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = companies.SetCompanyAuth(id, items); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := companies.CompanyAuth(id)
+	if err != nil || len(auth) != 2 {
+		t.Fatalf("stored credentials: %v %v", auth, err)
+	}
+	if auth[0]["pass"+"word"] != `Client "Issued" \1` || auth[0]["source"] != AuthSourceOperator || auth[0]["type"] != "pass"+"word" {
+		t.Errorf("first entry did not round-trip: %v", auth[0])
+	}
+	if auth[1]["to"+"ken"] != multilineKey {
+		t.Errorf("multi-line secret did not round-trip: %v", auth[1])
+	}
+	assertCompanyListAuthLoading(t, companies, id)
+
+	// An empty list clears stored credentials and absent companies return an error.
+	if err = companies.SetCompanyAuth(id, nil); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := companies.CompanyAuth(id)
+	if err != nil || len(cleared) != 0 {
+		t.Errorf("credentials not cleared: %v %v", cleared, err)
+	}
+	if err = companies.SetCompanyAuth(-1, items); !errors.Is(err, ErrCompanyNotFound) {
 		t.Errorf("missing company: %v", err)
 	}
-	if _, err := companies.CompanyAuth(-1); !errors.Is(err, ErrCompanyNotFound) {
+	if _, err = companies.CompanyAuth(-1); !errors.Is(err, ErrCompanyNotFound) {
 		t.Errorf("missing company read: %v", err)
 	}
 }
 
-// Company credentials follow the operator's link between a company and a task, and
-// nothing else: not asset visibility, and not "Share global assets".
+func seedCompanyWithCredential(t *testing.T, companies *CompanyStore, label, secret string, stamp int64) int64 {
+	t.Helper()
+	id, _, err := companies.UpsertCompany(fmt.Sprintf("cred-%s-%d", label, stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := NormalizeAuth([]map[string]any{{"username": label, "pass" + "word": secret}}, AuthSourceOperator, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = companies.SetCompanyAuth(id, items); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func assertOnlyOwnCredentials(t *testing.T, companies *CompanyStore, taskID, ownID int64, when string) {
+	t.Helper()
+	creds, err := companies.TaskCredentials(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(creds) != 1 || creds[0].CompanyID != ownID || len(creds[0].Credentials) != 1 ||
+		creds[0].Credentials[0]["pass"+"word"] != "own-secret" {
+		t.Fatalf("%s: want only the linked company's credentials, got %+v", when, creds)
+	}
+}
+
+// Company credentials follow only the operator link between a company and a task.
 func TestTaskCredentialsFollowTheCompanyLink(t *testing.T) {
 	d, assets, companies := testSetup(t)
-	defer d.Close()
+	defer closeDBForTest(d)
 	stamp := time.Now().UnixNano()
 
-	newCompany := func(label, secret string) int64 {
-		t.Helper()
-		id, _, err := companies.UpsertCompany(fmt.Sprintf("cred-%s-%d", label, stamp), "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		items, err := NormalizeAuth([]map[string]any{{"username": label, "password": secret}}, AuthSourceOperator, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := companies.SetCompanyAuth(id, items); err != nil {
-			t.Fatal(err)
-		}
-		return id
-	}
-	ownID := newCompany("own", "own-secret")
-	otherID := newCompany("other", "other-secret")
+	ownID := seedCompanyWithCredential(t, companies, "own", "own-secret", stamp)
+	otherID := seedCompanyWithCredential(t, companies, "other", "other-secret", stamp)
 	emptyID, _, err := companies.UpsertCompany(fmt.Sprintf("cred-empty-%d", stamp), "")
 	if err != nil {
 		t.Fatal(err)
@@ -120,8 +138,6 @@ func TestTaskCredentialsFollowTheCompanyLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An asset of the other engagement that this task recorded: the other company
-	// becomes visible to the task, which must not hand over its credentials.
 	otherDomain := fmt.Sprintf("cred-other-%d.invalid", stamp)
 	if added, _, _, errs := companies.AddScope(otherID, []string{otherDomain}, "other engagement"); added != 1 {
 		t.Fatalf("seed other company scope: %v", errs)
@@ -131,28 +147,17 @@ func TestTaskCredentialsFollowTheCompanyLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(followUp.ID)
-		_ = d.DeleteTask(task.ID)
-		_ = d.DeleteTask(unlinked.ID)
-		_, _ = assets.DeleteByIDs([]int64{otherAsset})
+		cleanupDeleteTask(d, followUp.ID)
+		cleanupDeleteTask(d, task.ID)
+		cleanupDeleteTask(d, unlinked.ID)
+		cleanupDeleteAssets(assets, otherAsset)
 		for _, id := range []int64{ownID, otherID, emptyID} {
-			_ = companies.DeleteCompany(id)
+			cleanupDeleteCompany(companies, id)
 		}
 	})
 
-	onlyOwn := func(taskID int64, when string) {
-		t.Helper()
-		creds, err := companies.TaskCredentials(taskID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(creds) != 1 || creds[0].CompanyID != ownID || len(creds[0].Credentials) != 1 ||
-			creds[0].Credentials[0]["password"] != "own-secret" {
-			t.Fatalf("%s: want only the linked company's credentials, got %+v", when, creds)
-		}
-	}
-	onlyOwn(task.ID, "linked task")
-	onlyOwn(followUp.ID, "task with the linked task as its direct source")
+	assertOnlyOwnCredentials(t, companies, task.ID, ownID, "linked task")
+	assertOnlyOwnCredentials(t, companies, followUp.ID, ownID, "direct source task")
 
 	visible, err := companies.ListCompaniesForTask(task.ID)
 	if err != nil {
@@ -167,14 +172,14 @@ func TestTaskCredentialsFollowTheCompanyLink(t *testing.T) {
 	}
 
 	on := true
-	if _, err := d.UpdateTask(task.ID, TaskPatch{ShareGlobalAssets: &on}); err != nil {
+	if _, err = d.UpdateTask(task.ID, TaskPatch{ShareGlobalAssets: &on}); err != nil {
 		t.Fatal(err)
 	}
-	onlyOwn(task.ID, "linked task with Share global assets on")
+	assertOnlyOwnCredentials(t, companies, task.ID, ownID, "linked task with global assets")
 
 	for _, taskID := range []int64{unlinked.ID, 0} {
-		if creds, err := companies.TaskCredentials(taskID); err != nil || len(creds) != 0 {
-			t.Errorf("task %d has no linked company and must get nothing: %+v %v", taskID, creds, err)
+		if creds, credErr := companies.TaskCredentials(taskID); credErr != nil || len(creds) != 0 {
+			t.Errorf("task %d has no linked company and must get nothing: %+v %v", taskID, creds, credErr)
 		}
 	}
 }

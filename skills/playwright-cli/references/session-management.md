@@ -1,6 +1,6 @@
 # Browser Session Management
 
-Run multiple isolated browser sessions concurrently with state persistence.
+Run multiple isolated browser sessions concurrently with persistent state.
 
 ## Named Browser Sessions
 
@@ -25,7 +25,7 @@ Each browser session has independent:
 - LocalStorage / SessionStorage
 - IndexedDB
 - Cache
-- Browsing history
+- Browser history
 - Open tabs
 
 ## Browser Session Commands
@@ -95,7 +95,7 @@ playwright-cli -s=variant-b screenshot
 
 ### Persistent Profile
 
-By default, browser profile is kept in memory only. Use `--persistent` flag on `open` to persist the browser profile to disk:
+By default, `playwright-cli` keeps the browser profile in memory only. Use `--persistent` flag on `open` to persist the browser profile to disk:
 
 ```bash
 # Use persistent profile (auto-generated location)
@@ -107,11 +107,11 @@ playwright-cli open https://example.com --profile=/path/to/profile
 
 ## Attaching to a Running Browser
 
-Use `attach` to connect to a browser that is already running, instead of launching a new one.
+Use `attach` to connect to a browser that is already running. This does not launch a new browser.
 
 ### Attach by channel name
 
-Connect to a running Chrome or Edge instance by its channel name. The browser must have remote debugging enabled — navigate to `chrome://inspect/#remote-debugging` in the target browser and check "Allow remote debugging for this browser instance".
+Connect to a running Chrome or Edge instance by its channel name. The browser must have `remote debugging` enabled. To enable it, navigate to `chrome://inspect/#remote-debugging` in the target browser and check `Allow remote debugging for this browser instance`.
 
 ```bash
 # Attach to Chrome
@@ -129,7 +129,7 @@ playwright-cli attach --cdp=msedge-dev
 
 Supported channels: `chrome`, `chrome-beta`, `chrome-dev`, `chrome-canary`, `msedge`, `msedge-beta`, `msedge-dev`, `msedge-canary`.
 
-When `--session` is not provided, the session is named after the channel (e.g. `--cdp=msedge` creates a session called `msedge`), so parallel attaches to Chrome and Edge don't collide on `default`. Pass `--session=<name>` to override.
+When you do not give `--session`, `attach` uses the channel as the session name (e.g. `--cdp=msedge` creates a session called `msedge`). As a result, parallel attaches to Chrome and Edge do not collide on `default`. Pass `--session=<name>` to override.
 
 ### Attach via CDP endpoint
 
@@ -149,7 +149,7 @@ playwright-cli attach --extension
 
 ### Detach
 
-Tear down an attached session without affecting the external browser:
+Tear down an attached session (the external browser does not change):
 
 ```bash
 # Detach the default attached session
@@ -163,7 +163,7 @@ playwright-cli -s=msedge detach
 
 ## Default Browser Session
 
-When `-s` is omitted, commands use the default browser session:
+When you omit `-s`, commands use the default browser session:
 
 ```bash
 # These use the same default browser session
@@ -174,7 +174,7 @@ playwright-cli close  # Stops default browser
 
 ## Browser Session Configuration
 
-Configure a browser session with specific settings when opening:
+Configure a browser session with specific settings when you open it:
 
 ```bash
 # Open with config file

@@ -7,17 +7,17 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 type toolUsageRecorder interface {
 	InsertToolUsage(*db.ToolUsage) error
 }
 
-// meteredTool records one row immediately before a catalog tool is invoked. It
-// embeds the resolved tool so schema overrides, defaults and permission behavior
-// remain unchanged.
+// meteredTool records one row right before it runs a catalog tool. It embeds
+// the resolved tool so schema overrides, defaults, and permission rules do not
+// change.
 type meteredTool struct {
 	actool.CoreTool
 	recorder toolUsageRecorder

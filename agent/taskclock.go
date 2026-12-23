@@ -3,52 +3,57 @@ package agent
 import (
 	"context"
 	"time"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// TaskClock carries a task's absolute deadline into a worker/planner run so the run
-// can clamp its own wall-clock budget to the task's remaining time and pick the
-// right wrap-up words (per-run vs task-timeout). Attached to the run ctx by the
-// engine. Zero value = no task-level timeout (behaves exactly as before).
+// TaskClock carries a task deadline into a worker or planner run.
+// A zero DeadlineUnix value disables task-level timeout clamp logic.
 type TaskClock struct {
-	DeadlineUnix int64 // absolute deadline (unix seconds); 0 = no task timeout
-	Final        bool  // coordinator-driven FINAL planner round (task ending now)
+	DeadlineUnix int64
+	Final        bool
+	// Reason is the stop reason of a final round, such as
+	// db.StopReasonNoNewFindings. It is empty for a timeout.
+	Reason string
 }
 
 type taskClockKey struct{}
 
-// WithTaskClock attaches a TaskClock to ctx for the run.
+// WithTaskClock attaches tc to ctx.
 func WithTaskClock(ctx context.Context, tc TaskClock) context.Context {
-	return context.WithValue(ctx, taskClockKey{}, tc)
+	assert.That(ctx != nil, "context must not be nil")
+	out := context.WithValue(ctx, taskClockKey{}, tc)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
 }
 
-// taskClockFrom reads the TaskClock (zero value if none attached).
 func taskClockFrom(ctx context.Context) TaskClock {
+	if ctx == nil {
+		return TaskClock{}
+	}
 	if v, ok := ctx.Value(taskClockKey{}).(TaskClock); ok {
+		assert.That(v.DeadlineUnix >= 0, "deadline unix seconds must be non-negative")
 		return v
 	}
 	return TaskClock{}
 }
 
-// clampMaxDuration folds a task deadline into a run's own wall-clock budget.
-//   - ownBudget = the agent's own run_seconds (0 = unlimited).
-//   - Returns eff = the MaxDuration to use (floored at 1s so we never pass ≤0, which
-//     harness reads as "unlimited"), and clamped = whether the TASK deadline is the
-//     binding constraint (remaining ≤ ownBudget, or ownBudget unlimited). When there
-//     is no deadline, returns (ownBudget, false) unchanged.
+// clampMaxDuration folds a task deadline into a run wall-clock budget.
+// It floors positive clamped durations at one second because zero means unlimited.
 func clampMaxDuration(deadlineUnix int64, ownBudget time.Duration) (eff time.Duration, clamped bool) {
 	if deadlineUnix <= 0 {
 		return ownBudget, false
 	}
 	remaining := time.Until(time.Unix(deadlineUnix, 0))
 	if remaining < time.Second {
-		remaining = time.Second // max(1, …): never pass ≤0 (harness treats 0 as unlimited)
+		remaining = time.Second
 	}
-	// clamped when the task deadline binds this run's time: remaining ≤ own budget,
-	// or the agent has no own time budget (then remaining always binds).
 	clamped = ownBudget <= 0 || remaining <= ownBudget
 	eff = remaining
 	if ownBudget > 0 && ownBudget < remaining {
 		eff = ownBudget
 	}
+	assert.That(eff >= time.Second, "clamped duration must be at least one second")
+	assert.That(ownBudget <= 0 || eff <= ownBudget, "effective duration cannot exceed own budget")
 	return eff, clamped
 }

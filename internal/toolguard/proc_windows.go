@@ -8,15 +8,20 @@ import (
 	"os/exec"
 	"strconv"
 	"time"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 func setProcessGroup(_ *exec.Cmd) {}
 
 func killProcessGroup(p *os.Process) {
+	assert.That(p != nil, "process must not be nil")
+	assert.That(p.Pid > 0, "process PID must be positive")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run()
-	_ = p.Kill()
+	cmd := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid))
+	noteCleanup("stop the process tree", cmd.Run())
+	noteCleanup("kill the process", p.Kill())
 }
 
 func killProcessIDs(_ []int) {}

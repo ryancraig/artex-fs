@@ -1,20 +1,19 @@
 package db
 
-import "time"
+import (
+	"time"
 
-// AssetInterceptRule is one row of asset_intercept_rules — a global asset
-// blocklist entry. Unlike intercept_rules (which matches tool name / input),
-// these match the *target asset*: an exact/fuzzy domain·ip·url, or a CIDR range.
-// This layer only stores rules; the matching/enforcement logic lives elsewhere.
+	"github.com/infrashift/lantern/internal/assert"
+)
+
+// AssetInterceptRule holds one global or task-level target asset intercept rule.
 type AssetInterceptRule struct {
 	ID        int64     `json:"id"`
 	Enabled   bool      `json:"enabled"`
-	Kind      string    `json:"kind"` // exact_domain|exact_ip|exact_url|fuzzy_domain|fuzzy_ip|fuzzy_url|cidr
+	Kind      string    `json:"kind"`
 	Pattern   string    `json:"pattern"`
 	Note      string    `json:"note"`
 	Builtin   bool      `json:"builtin"`
-	// Action is only used for task-level rules: 'block' = intercept, 'allow' = allow (whitelist).
-	// Global rules (asset_intercept_rules) do not have this column; it is always empty and treated as block.
 	Action    string    `json:"action,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -23,32 +22,44 @@ type AssetInterceptRule struct {
 const assetInterceptRuleCols = `id, enabled, kind, pattern, note, builtin, created_at, updated_at`
 
 func scanAssetInterceptRule(row interface{ Scan(...any) error }) (AssetInterceptRule, error) {
+	assert.That(row != nil, "row scanner must not be nil")
 	var r AssetInterceptRule
 	err := row.Scan(&r.ID, &r.Enabled, &r.Kind, &r.Pattern, &r.Note, &r.Builtin, &r.CreatedAt, &r.UpdatedAt)
+	assert.That(err != nil || r.ID >= 0, "scanned rule ID must be non-negative")
 	return r, err
 }
 
-// ListAssetInterceptRules returns all rules, built-ins first then newest first.
-func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
-	rows, err := d.Query(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
+// ListAssetInterceptRules returns all global asset intercept rules.
+func (d *DB) ListAssetInterceptRules() (out []AssetInterceptRule, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []AssetInterceptRule
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
-		r, err := scanAssetInterceptRule(rows)
-		if err != nil {
-			return nil, err
+		r, scanErr := scanAssetInterceptRule(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, r)
 	}
+	assert.That(d != nil, "DB remained non-nil")
 	return out, rows.Err()
 }
 
-// CreateAssetInterceptRule inserts a new user rule (builtin is always false here).
+// CreateAssetInterceptRule inserts a user-defined global asset intercept rule.
 func (d *DB) CreateAssetInterceptRule(kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	row := d.QueryRow(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(kind != "", "rule kind must not be empty")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	row := d.queryRowBG(`
 INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
 VALUES ($1, $2, $3, $4, false)
 RETURNING `+assetInterceptRuleCols,
@@ -56,9 +67,12 @@ RETURNING `+assetInterceptRuleCols,
 	return scanAssetInterceptRule(row)
 }
 
-// UpdateAssetInterceptRule replaces the editable fields of an existing rule.
+// UpdateAssetInterceptRule updates editable fields on a global rule.
 func (d *DB) UpdateAssetInterceptRule(id int64, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	row := d.QueryRow(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(id > 0, "rule ID must be positive")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	row := d.queryRowBG(`
 UPDATE asset_intercept_rules
    SET enabled=$2, kind=$3, pattern=$4, note=$5
 WHERE id=$1
@@ -67,14 +81,20 @@ RETURNING `+assetInterceptRuleCols,
 	return scanAssetInterceptRule(row)
 }
 
-// DeleteAssetInterceptRule removes a rule (built-in rules are deletable too).
+// DeleteAssetInterceptRule removes a global asset intercept rule by ID.
 func (d *DB) DeleteAssetInterceptRule(id int64) error {
-	_, err := d.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(id > 0, "rule ID must be positive")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`DELETE FROM asset_intercept_rules WHERE id=$1`, id)
 	return err
 }
 
-// ToggleAssetInterceptRule flips the enabled state of a rule.
+// ToggleAssetInterceptRule sets the enabled state of a global rule.
 func (d *DB) ToggleAssetInterceptRule(id int64, enabled bool) error {
-	_, err := d.Exec(`UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(id > 0, "rule ID must be positive")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
 	return err
 }

@@ -81,22 +81,8 @@ func TestTaskLifecycleSnapshotConcurrentConsistency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 1000; i++ {
-				state := task.lifecycleSnapshot()
-				if state.Queued == state.Paused {
-					errCh <- fmt.Errorf("queued=%v paused=%v", state.Queued, state.Paused)
-					return
-				}
-				wantStatus := map[bool]string{true: "queued", false: "paused"}[state.Queued]
-				wantMode := map[bool]string{true: "resume", false: "bootstrap"}[state.Queued]
-				if state.Status != wantStatus || state.QueueMode != wantMode {
-					errCh <- fmt.Errorf("inconsistent status/mode: %+v", state)
-					return
-				}
-				generation := state.QueuedAt
-				if state.CompletedAt != generation || state.FirstRunAt != generation || state.DeadlineAt != generation ||
-					state.WorkerCount != int(generation%51) || len(state.SourceTaskIDs) != 2 || len(state.CompanyIDs) != 2 ||
-					state.SourceTaskIDs[0] != generation || state.CompanyIDs[0] != generation {
-					errCh <- fmt.Errorf("mixed lifecycle snapshot: %+v", state)
+				if err := checkLifecycleSnapshotConsistent(task.lifecycleSnapshot()); err != nil {
+					errCh <- err
 					return
 				}
 			}
@@ -107,6 +93,26 @@ func TestTaskLifecycleSnapshotConcurrentConsistency(t *testing.T) {
 	for err := range errCh {
 		t.Fatal(err)
 	}
+}
+
+// checkLifecycleSnapshotConsistent returns an error when the fields of state
+// do not come from one single write.
+func checkLifecycleSnapshotConsistent(state taskLifecycleState) error {
+	if state.Queued == state.Paused {
+		return fmt.Errorf("queued=%v paused=%v", state.Queued, state.Paused)
+	}
+	wantStatus := map[bool]string{true: "queued", false: "paused"}[state.Queued]
+	wantMode := map[bool]string{true: "resume", false: "bootstrap"}[state.Queued]
+	if state.Status != wantStatus || state.QueueMode != wantMode {
+		return fmt.Errorf("inconsistent status/mode: %+v", state)
+	}
+	generation := state.QueuedAt
+	if state.CompletedAt != generation || state.FirstRunAt != generation || state.DeadlineAt != generation ||
+		state.WorkerCount != int(generation%51) || len(state.SourceTaskIDs) != 2 || len(state.CompanyIDs) != 2 ||
+		state.SourceTaskIDs[0] != generation || state.CompanyIDs[0] != generation {
+		return fmt.Errorf("mixed lifecycle snapshot: %+v", state)
+	}
+	return nil
 }
 
 func TestTaskLifecycleWorkerCountSnapshot(t *testing.T) {

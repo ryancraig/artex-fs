@@ -4,17 +4,21 @@ import (
 	"encoding/json"
 	"log"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// refreshScopeGuardToolText pushes the scope-guard wording of the three scope tools
-// into already-seeded rows, once. SeedTool is first-insert-only and the model reads a
-// tool's description from its DB row, so on an upgraded database the planner would
-// otherwise keep being told that add_task_scope can bring in "a whole company" while
-// the handler rejects exactly that. Agent bindings and enabled flags are preserved.
+// refreshScopeGuardToolText updates the scope-guard text of the three scope tools
+// in saved rows one time. Agent bindings and enabled flags do not change.
 func (s *Server) refreshScopeGuardToolText() {
+	assert.That(s != nil && s.m != nil && s.m.pg != nil, "server database must not be nil")
 	const flag = "tool_text_scope_guard_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+	v, ok, err := s.m.pg.GetSetting(flag)
+	if err != nil {
+		log.Printf("[tools] read scope guard flag: %v", err)
+		return
+	}
+	if ok && v == "true" {
 		return
 	}
 	guarded := map[string]bool{"add_task_scope": true, "add_company_scope": true, "list_companies": true}
@@ -22,11 +26,18 @@ func (s *Server) refreshScopeGuardToolText() {
 		if !guarded[seed.Key] {
 			continue
 		}
-		schema, _ := json.Marshal(seed.Schema)
-		if err := s.m.pg.RefreshToolDefaults(seed.Key, seed.Desc, schema); err != nil {
-			log.Printf("[tools] refresh %s for the scope guard failed: %v", seed.Key, err)
-			return // leave the flag unset so the next start retries
+		schema, marshalErr := json.Marshal(seed.Schema)
+		if marshalErr != nil {
+			log.Printf("[tools] marshal schema %s failed: %v", seed.Key, marshalErr)
+			return
+		}
+		if refreshErr := s.m.pg.RefreshToolDefaults(seed.Key, seed.Desc, schema); refreshErr != nil {
+			log.Printf("[tools] refresh %s for scope guard failed: %v", seed.Key, refreshErr)
+			return
 		}
 	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	assert.That(flag != "", "scope guard flag key must not be empty")
+	if setErr := s.m.pg.SetSetting(flag, "true"); setErr != nil {
+		log.Printf("[tools] set scope guard flag failed: %v", setErr)
+	}
 }

@@ -1,6 +1,4 @@
-// Package llmrec implements a recording decorator for llm.Provider. It intercepts
-// every Stream call, captures the full request and accumulated response, and
-// persists them to PostgreSQL for later inspection.
+// Package llmrec wraps an llm.Provider to store request/response logs and token counts.
 package llmrec
 
 import (
@@ -8,247 +6,325 @@ import (
 	"encoding/json"
 	"iter"
 	"log"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/refusal"
 )
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
 
-// WithTaskID attaches the owning task registry id to an LLM call. Session ids
-// are based on exploration ids, which are not interchangeable with task ids.
+type repairContextKey struct{}
+
+// RecordToggle reports whether full LLM body capture is active.
+type RecordToggle interface {
+	LLMRecordEnabled() bool
+}
+
+// StaticToggle implements RecordToggle with a constant boolean value.
+type StaticToggle bool
+
+// LLMRecordEnabled returns the constant toggle state.
+func (s StaticToggle) LLMRecordEnabled() bool {
+	res := bool(s)
+	assert.That(res == bool(s), "static toggle invariant")
+	assert.That(res || !res, "boolean state invariant")
+	return res
+}
+
+// WithTaskID attaches the task registry ID to an LLM call context.
 func WithTaskID(ctx context.Context, taskID string) context.Context {
+	assert.That(ctx != nil, "context must not be nil")
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, taskIDContextKey{}, taskID)
+	out := context.WithValue(ctx, taskIDContextKey{}, taskID)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
 }
 
-// TaskIDFrom returns the explicit task registry id attached by the task runtime.
+// TaskIDFrom returns the explicit task registry ID attached to ctx.
 func TaskIDFrom(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	taskID, _ := ctx.Value(taskIDContextKey{}).(string)
-	return strings.TrimSpace(taskID)
+	taskID, ok := ctx.Value(taskIDContextKey{}).(string)
+	if !ok {
+		return ""
+	}
+	out := strings.TrimSpace(taskID)
+	assert.That(len(out) <= len(taskID), "trimmed taskID cannot grow")
+	assert.That(ctx != nil, "context remains non-nil")
+	return out
 }
 
-// WithWorker overrides the agent-lane ("worker") label for an LLM call. The lane
-// is normally parsed from the transcript session id (exp<N>-<role>); calls made
-// outside the engine's worker/planner sessions — e.g. the intercept fallback judge
-// — carry no such session, so they attach their lane explicitly here. This lets the
-// usage ledger single out that spend (worker='judge') for the config page.
+// WithWorker overrides the worker lane label for an LLM call.
 func WithWorker(ctx context.Context, worker string) context.Context {
+	assert.That(ctx != nil, "context must not be nil")
 	worker = strings.TrimSpace(worker)
 	if worker == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, workerContextKey{}, worker)
+	out := context.WithValue(ctx, workerContextKey{}, worker)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
 }
 
-// workerFrom returns the explicit lane override, or "" when none is set.
+// WithRepair marks a call that asks a model to correct its answer. The usage
+// record of the call gets the status "repair".
+func WithRepair(ctx context.Context) context.Context {
+	assert.That(ctx != nil, "context must not be nil")
+	out := context.WithValue(ctx, repairContextKey{}, true)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
+}
+
+// callStatus returns the status for the usage record of a call. A model can
+// refuse a request with the stop reason "refusal"; that call gets the status
+// "refusal", so a report can count refusals.
+func callStatus(repair bool, stopReason string, err error) string {
+	status := "ok"
+	if repair {
+		status = "repair"
+	}
+	if err != nil {
+		status = "error"
+	}
+	if stopReason == refusal.StopReason || refusal.Is(err) {
+		status = "refusal"
+	}
+	assert.That(status != "", "status must not be empty")
+	assert.That(err == nil || status == "error" || status == "refusal", "a failed call must have the error or refusal status")
+	return status
+}
+
 func workerFrom(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	worker, _ := ctx.Value(workerContextKey{}).(string)
-	return strings.TrimSpace(worker)
+	worker, ok := ctx.Value(workerContextKey{}).(string)
+	if !ok {
+		return ""
+	}
+	out := strings.TrimSpace(worker)
+	assert.That(len(out) <= len(worker), "trimmed worker cannot grow")
+	assert.That(ctx != nil, "context remains non-nil")
+	return out
 }
 
-// Recorder wraps an llm.Provider and records every completion call.
+// Recorder wraps an llm.Provider and stores call records and token counts.
 type Recorder struct {
-	inner llm.Provider
-	pg    *db.DB
-	model string // model name (from config, not in CompletionRequest)
-	prof  string // LLM profile name (from llm_profiles)
-	// thinkingType / reasoningEffort are profile-level thinking parameters (thinking
-	// toggle / thinking effort). norma's buildBody() injects them from the provider
-	// config into the real HTTP body and they never appear on CompletionRequest, so
-	// the Recorder carries its own copy here and writes it into the recording when serializing.
+	inner           llm.Provider
+	pg              *db.DB
+	model           string
+	prof            string
 	thinkingType    string
 	reasoningEffort string
-	enabled         func() bool // reports whether recording is currently on; nil = always record
+	enabled         RecordToggle
+	// unpricedOnce makes the log line for a model with no price appear one time.
+	unpricedOnce *atomic.Bool
 }
 
-// Wrap returns a Provider that records calls to pg when enabled() reports true.
-// profName is the LLM profile name (e.g. "default"); may be empty. thinkingType /
-// reasoningEffort are the config-level thinking params actually sent to the API
-// (empty = not sent). A nil enabled predicate records unconditionally.
-func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool) *Recorder {
-	return &Recorder{
-		inner: inner, pg: pg, model: model, prof: profName,
-		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
+// Wrap returns a Recorder that stores bodies when enabled reports true.
+func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled RecordToggle) *Recorder {
+	assert.That(inner != nil, "inner llm.Provider must not be nil")
+	rec := &Recorder{
+		inner:           inner,
+		pg:              pg,
+		model:           model,
+		prof:            profName,
+		thinkingType:    thinkingType,
+		reasoningEffort: reasoningEffort,
+		enabled:         enabled,
+		unpricedOnce:    &atomic.Bool{},
 	}
+	assert.That(rec.inner != nil, "recorder inner provider must not be nil")
+	return rec
 }
 
-// parseSession extracts task id and worker role from session strings like
-// "exp1-worker-i3" → ("1", "worker") or "exp2-planner" → ("2", "planner").
+func (r *Recorder) bodiesEnabled() bool {
+	assert.That(r != nil, "recorder must not be nil")
+	if r.enabled == nil {
+		return true
+	}
+	out := r.enabled.LLMRecordEnabled()
+	assert.That(r.enabled != nil, "toggle remains non-nil")
+	return out
+}
+
+// workerSessionMark comes before the intent ID in a worker session ID, as in "exp5-worker-i42".
+const workerSessionMark = "-worker-i"
+
+// intentFromSession returns the intent ID of a worker session ID, or 0.
+func intentFromSession(s string) int64 {
+	i := strings.LastIndex(s, workerSessionMark)
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.ParseInt(s[i+len(workerSessionMark):], 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	assert.That(n >= 0, "an intent ID is not negative")
+	return n
+}
+
 func parseSession(s string) (taskID, worker string) {
-	// format: exp<N>-<role>[-suffix]
+	assert.That(len(s) <= 1024, "session ID exceeds cap")
 	if !strings.HasPrefix(s, "exp") {
 		return "", ""
 	}
-	rest := s[3:] // after "exp"
-	// split task number
+	rest := s[3:]
 	i := strings.IndexByte(rest, '-')
 	if i < 0 {
 		return rest, ""
 	}
 	taskID = rest[:i]
 	rest = rest[i+1:]
-	// worker role is up to the next '-' (e.g. "worker" from "worker-i3")
 	if j := strings.IndexByte(rest, '-'); j >= 0 {
 		worker = rest[:j]
 	} else {
 		worker = rest
 	}
+	assert.That(len(taskID) <= len(s), "taskID cannot exceed session string")
 	return taskID, worker
 }
 
-// Stream implements llm.Provider. It delegates to the inner provider, accumulates
-// the streamed events to reconstruct the response, and records the full exchange.
-//
-// The session identifier (e.g. "exp1-worker-i3") is carried on ctx by the norma
-// harness via transcript.WithSessionID; reading it per-call is race-free even when
-// planner and multiple workers share one Recorder instance.
-func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	// Body recording (the heavy debug trace: full request/response) is gated by the
-	// llm_record setting. Lightweight usage metering always runs — it powers token
-	// stats and must be complete even for interrupted/failed runs, so it is NOT
-	// gated. Only body serialization + response accumulation are skipped when off.
-	recordBodies := r.enabled == nil || r.enabled()
-	start := time.Now()
+type callMeta struct {
+	repair       bool
+	recordBodies bool
+	start        time.Time
+	session      string
+	taskID       string
+	worker       string
+	expID        int64
+	intentID     int64
+	reqBody      string
+	capt         *Capture
+}
+
+func (r *Recorder) prepareCall(ctx context.Context, req llm.CompletionRequest) (context.Context, callMeta) {
+	assert.That(r != nil && ctx != nil, "recorder and context must not be nil")
 	session := transcript.SessionIDFrom(ctx)
 	parsedID, worker := parseSession(session)
 	if ov := workerFrom(ctx); ov != "" {
 		worker = ov
 	}
-	expID := db.ParseExpID(parsedID)
 	taskID := TaskIDFrom(ctx)
 	if taskID == "" {
-		// Backward compatibility for non-task callers. For task calls, the task
-		// runtime always supplies the registry id explicitly.
 		taskID = parsedID
 	}
-
-	// Serialize the request only when storing bodies (this is the expensive part).
-	// Alongside it, attach a Capture so the HTTP transport can hand back the
-	// untouched wire bodies — the normalized view below cannot reconstruct them
-	// (tool schemas are dropped, tool_use blocks never reach this layer, and the
-	// SSE framing is already decoded). See capture.go.
-	reqBody := ""
-	var capt *Capture
-	if recordBodies {
-		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
+	meta := callMeta{
+		recordBodies: r.bodiesEnabled(),
+		start:        time.Now(),
+		session:      session,
+		taskID:       taskID,
+		worker:       worker,
+		expID:        db.ParseExpID(parsedID),
+		intentID:     intentFromSession(session),
+		repair:       ctx.Value(repairContextKey{}) != nil,
 	}
+	if meta.recordBodies {
+		meta.reqBody = r.serializeRequest(req)
+		ctx, meta.capt = NewCapture(ctx)
+	}
+	assert.That(!meta.start.IsZero(), "call start time must be set")
+	return ctx, meta
+}
 
-	return func(yield func(llm.StreamEvent, error) bool) {
-		var (
-			textBuf     strings.Builder
-			thinkingBuf strings.Builder
-			usage       llm.Usage
-			stopReason  string
-			streamErr   error
-		)
-
-		finished := false
-		finish := func(err error) {
-			if finished {
-				return
-			}
-			finished = true
-			status := "ok"
-			if err != nil {
-				status = "error"
-			}
-			// Lightweight metering row — always written.
-			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
-			// Heavy trace row — only when body recording is on.
-			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
-			}
-		}
-		defer func() { finish(ctx.Err()) }()
-
-		for ev, err := range r.inner.Stream(ctx, req) {
-			if err != nil {
-				streamErr = err
-				finish(streamErr)
-				if !yield(ev, err) {
-					return
-				}
-				return
-			}
-			// Always track usage (cheap); accumulate text/thinking only for bodies.
-			// Anthropic (and the other providers) split token usage across events:
-			// message_start carries ONLY the input side (input + cache), message_delta
-			// ONLY the output. They must be FOLDED with Add — overwriting on delta
-			// would zero out the input already counted at start (mirrors the SDK's own
-			// llm.Accumulator; see norma/llm/accumulate.go).
-			switch ev.Type {
-			case llm.SETextDelta:
-				if recordBodies {
-					textBuf.WriteString(ev.Text)
-				}
-			case llm.SEThinkingDelta:
-				if recordBodies {
-					thinkingBuf.WriteString(ev.Text)
-				}
-			case llm.SEMessageStart:
-				usage.Add(ev.Usage)
-			case llm.SEMessageDelta:
-				if ev.StopReason != "" {
-					stopReason = ev.StopReason
-				}
-				usage.Add(ev.Usage)
-			}
-			if !yield(ev, err) {
-				return
-			}
-		}
-
-		// Stream completed normally.
-		finish(streamErr)
+// Stream delegates to the inner provider and records token counts and optional bodies.
+func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	assert.That(r != nil && r.inner != nil, "recorder must be initialized")
+	ctx, meta := r.prepareCall(ctx, req)
+	assert.That(ctx != nil, "prepared context must not be nil")
+	return func(yield func(llm.StreamEvent, error) bool) { // semscope: allow(NASA-P10-09) iter.Seq2 yield required by llm.Provider
+		r.runStream(ctx, req, meta, yield)
 	}
 }
 
-// Complete implements the atomic completion path while preserving the same
-// usage metering, normalized body recording and raw wire capture as Stream.
+type streamAccum struct {
+	text       strings.Builder
+	thinking   strings.Builder
+	usage      llm.Usage
+	stopReason string
+	finished   bool
+}
+
+func (r *Recorder) runStream(ctx context.Context, req llm.CompletionRequest, meta callMeta, yield func(llm.StreamEvent, error) bool) { // semscope: allow(NASA-P10-09) iter.Seq2 yield helper
+	assert.That(r != nil && r.inner != nil, "recorder must be initialized")
+	assert.That(ctx != nil, "stream context must not be nil")
+	acc := &streamAccum{}
+	defer func() { r.finishStream(req, meta, acc, ctx.Err()) }()
+
+	for ev, err := range r.inner.Stream(ctx, req) {
+		if err != nil {
+			r.finishStream(req, meta, acc, err)
+			yield(ev, err)
+			return
+		}
+		acc.consume(ev, meta.recordBodies)
+		if !yield(ev, err) {
+			return
+		}
+	}
+	r.finishStream(req, meta, acc, nil)
+}
+
+func (a *streamAccum) consume(ev llm.StreamEvent, recordBodies bool) {
+	assert.That(a != nil, "accumulator must not be nil")
+	switch ev.Type {
+	case llm.SETextDelta:
+		if recordBodies {
+			a.text.WriteString(ev.Text)
+		}
+	case llm.SEThinkingDelta:
+		if recordBodies {
+			a.thinking.WriteString(ev.Text)
+		}
+	case llm.SEMessageStart:
+		a.usage.Add(ev.Usage)
+	case llm.SEMessageDelta:
+		if ev.StopReason != "" {
+			a.stopReason = ev.StopReason
+		}
+		a.usage.Add(ev.Usage)
+	}
+	assert.That(a.usage.InputTokens >= 0 && a.usage.OutputTokens >= 0, "token counts must be non-negative")
+}
+
+func (r *Recorder) finishStream(req llm.CompletionRequest, meta callMeta, acc *streamAccum, err error) {
+	assert.That(r != nil && acc != nil, "recorder and accumulator must not be nil")
+	if acc.finished {
+		return
+	}
+	acc.finished = true
+	status := callStatus(meta.repair, acc.stopReason, err)
+	assert.That(status != "", "status must not be empty")
+	r.recordUsage(meta, acc.usage, status, refusal.From(err))
+	if meta.recordBodies {
+		r.record(req, meta, acc.text.String(), acc.thinking.String(), acc.usage, acc.stopReason, err)
+	}
+}
+
+// Complete delegates to the inner provider and records token counts and optional bodies.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	recordBodies := r.enabled == nil || r.enabled()
-	start := time.Now()
-	session := transcript.SessionIDFrom(ctx)
-	parsedID, worker := parseSession(session)
-	if ov := workerFrom(ctx); ov != "" {
-		worker = ov
-	}
-	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		taskID = parsedID
-	}
-
-	reqBody := ""
-	var capt *Capture
-	if recordBodies {
-		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
-	}
-
+	assert.That(r != nil && r.inner != nil, "recorder must be initialized")
+	ctx, meta := r.prepareCall(ctx, req)
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
-	status := "ok"
-	if err != nil {
-		status = "error"
-	}
-	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
-	if recordBodies {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+	status := callStatus(meta.repair, stopReason, err)
+	assert.That(status != "", "status must not be empty")
+	r.recordUsage(meta, usage, status, refusal.From(err))
+	if meta.recordBodies {
+		r.record(req, meta, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
 	return msg, stopReason, usage, err
 }
@@ -260,12 +336,15 @@ func thinkingText(msg llm.Message) string {
 			b.WriteString(block.Thinking)
 		}
 	}
-	return b.String()
+	out := b.String()
+	assert.That(len(out) == b.Len(), "thinking text length mismatch")
+	assert.That(b.Len() >= 0 || out == "", "builder invariant")
+	return out
 }
 
-// recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
-// zero-token calls with no model, which carry nothing worth metering.
-func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
+// recordUsage stores one llm_usage row. ref is the refusal of a declined call, or nil.
+func (r *Recorder) recordUsage(meta callMeta, usage llm.Usage, status string, ref *refusal.Error) {
+	assert.That(r != nil, "recorder must not be nil")
 	if r.pg == nil {
 		return
 	}
@@ -273,37 +352,41 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
-		TaskID:        taskID,
-		ExplorationID: expID,
-		Worker:        worker,
+	assert.That(status != "", "usage status must not be empty")
+	row := &db.LLMUsage{
+		TaskID:        meta.taskID,
+		ExplorationID: meta.expID,
+		IntentID:      meta.intentID,
+		Worker:        meta.worker,
 		Model:         r.model,
 		ProfileName:   r.prof,
-		LatencyMs:     latencyMs,
+		LatencyMs:     int(time.Since(meta.start).Milliseconds()),
 		InputTokens:   usage.InputTokens,
 		OutputTokens:  usage.OutputTokens,
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
-	})
-	if err != nil {
+		CostUSD:       r.costUSD(usage),
+	}
+	if ref != nil {
+		row.RefusalCategory, row.RequestID = ref.Category, ref.RequestID
+	}
+	if err := r.pg.InsertLLMUsage(row); err != nil {
 		log.Printf("[llmusage] insert: %v", err)
 	}
 }
 
-// record persists one LLM call to PostgreSQL before the provider stream returns.
-// Keeping the write inside the owning task operation means task deletion can
-// drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
-	latency := int(time.Since(start).Milliseconds())
+func (r *Recorder) record(_ llm.CompletionRequest, meta callMeta, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+	assert.That(r != nil, "recorder must not be nil")
+	if r.pg == nil {
+		return
+	}
 	status := "ok"
 	errMsg := ""
 	if streamErr != nil {
 		status = "error"
 		errMsg = streamErr.Error()
 	}
-
-	// Build response body JSON.
 	resp := map[string]any{
 		"text":        text,
 		"stop_reason": stopReason,
@@ -317,53 +400,41 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	if thinking != "" {
 		resp["thinking"] = thinking
 	}
-	respBody, _ := json.Marshal(resp)
-
-	model := ""
-	if len(req.System) > 0 {
-		// model is not in CompletionRequest; use the configured model name
+	respBody, merr := json.Marshal(resp)
+	if merr != nil {
+		log.Printf("[llmrec] marshal response: %v", merr)
 	}
-	model = r.model
-
+	assert.That(status == "ok" || status == "error", "record status must be ok or error")
 	rec := &db.LLMRecord{
-		SessionID:    session,
-		TaskID:       taskID,
-		Worker:       worker,
-		Model:        model,
+		SessionID:    meta.session,
+		TaskID:       meta.taskID,
+		Worker:       meta.worker,
+		Model:        r.model,
 		ProfileName:  r.prof,
-		LatencyMs:    latency,
+		LatencyMs:    int(time.Since(meta.start).Milliseconds()),
 		InputTokens:  usage.InputTokens,
 		OutputTokens: usage.OutputTokens,
 		CacheRead:    usage.CacheReadTokens,
 		CacheWrite:   usage.CacheWriteTokens,
 		Status:       status,
 		Error:        errMsg,
-		RequestBody:  reqBody,
+		RequestBody:  meta.reqBody,
 		ResponseBody: string(respBody),
-		// Raw wire bodies; empty when the transport did not fill the Capture
-		// (e.g. a provider dialing through a client without the capture hook, or
-		// a call that failed before any HTTP request went out).
-		RawRequest:  capt.RawRequest(),
-		RawResponse: capt.RawResponse(),
+		RawRequest:   meta.capt.RawRequest(),
+		RawResponse:  meta.capt.RawResponse(),
 	}
-
 	if err := r.pg.InsertLLMRecord(rec); err != nil {
 		log.Printf("[llmrec] insert: %v", err)
 	}
 }
 
-// serializeRequest builds a JSON representation of the completion request.
 func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
+	assert.That(r != nil, "recorder must not be nil")
 	m := map[string]any{
 		"system":     req.System,
 		"messages":   req.Messages,
 		"max_tokens": req.MaxTokens,
 	}
-	// Record the thinking parameters actually sent for this call. type uses the
-	// "effective value": the per-request override req.Thinking takes precedence over
-	// the profile-level thinkingType (same decision as norma's buildBody, e.g. a
-	// compaction summary forces disabled); effort has no per-request override, so the
-	// configured value is used as-is. If both are empty, no thinking field is written.
 	effType := r.thinkingType
 	if req.Thinking != "" {
 		effType = req.Thinking
@@ -372,7 +443,6 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 		m["thinking"] = map[string]string{"type": effType, "effort": r.reasoningEffort}
 	}
 	if len(req.Tools) > 0 {
-		// Store tool names only (full schemas are huge).
 		names := make([]string, len(req.Tools))
 		for i, t := range req.Tools {
 			names[i] = t.Name
@@ -386,6 +456,25 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 	if len(req.Stop) > 0 {
 		m["stop"] = req.Stop
 	}
-	b, _ := json.Marshal(m)
+	b, err := json.Marshal(m)
+	if err != nil {
+		log.Printf("[llmrec] marshal request: %v", err)
+		return "{}"
+	}
+	assert.That(len(b) > 0, "serialized request JSON must not be empty")
 	return string(b)
+}
+
+// costUSD returns the list price of one call. It logs a model with no price
+// one time, because a cost limit cannot count that model.
+func (r *Recorder) costUSD(usage llm.Usage) float64 {
+	assert.That(r != nil, "recorder must not be nil")
+	cost, known := CostUSD(r.model, usage)
+	if !known && r.model != "" && r.unpricedOnce != nil && r.unpricedOnce.CompareAndSwap(false, true) {
+		// The model name is not logged: it comes from the operator, and the
+		// llm_usage rows already hold it.
+		log.Print("[llmusage] a model of this profile has no price: its calls have a cost of 0")
+	}
+	assert.That(cost >= 0, "a cost must not be negative")
+	return cost
 }

@@ -21,33 +21,12 @@ func TestConversationListRunningState(t *testing.T) {
 		clear(s.chatBusy)
 		s.chatMu.Unlock()
 		for _, id := range ids {
-			_, _ = s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, id)
+			g2CleanupExec(t, s.m.pg, `DELETE FROM conversations WHERE id=$1`, id)
 		}
 	})
 	check := func(want map[int64]bool) {
 		t.Helper()
-		w := retestRequest(s.pgListConversations, http.MethodGet, 0, "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("status=%d body=%s", w.Code, w.Body)
-		}
-		var body struct {
-			Conversations []conversationListItem `json:"conversations"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		found := 0
-		for _, item := range body.Conversations {
-			if expected, ok := want[item.ID]; ok {
-				found++
-				if item.Running != expected || item.Title != "runtime status test" {
-					t.Fatalf("conversation %d: running=%v want=%v title=%q", item.ID, item.Running, expected, item.Title)
-				}
-			}
-		}
-		if found != len(want) {
-			t.Fatalf("found %d of %d conversations", found, len(want))
-		}
+		g2CheckConversationsRunning(t, s, want)
 	}
 	check(map[int64]bool{ids[0]: false, ids[1]: false, ids[2]: false})
 	s.chatMu.Lock()
@@ -60,4 +39,32 @@ func TestConversationListRunningState(t *testing.T) {
 	clear(s.chatBusy)
 	s.chatMu.Unlock()
 	check(map[int64]bool{ids[0]: false, ids[1]: false, ids[2]: false})
+}
+
+// g2CheckConversationsRunning lists the conversations and checks the running
+// state of each conversation in want.
+func g2CheckConversationsRunning(t *testing.T, s *Server, want map[int64]bool) {
+	t.Helper()
+	w := retestRequest(s.pgListConversations, http.MethodGet, 0, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body)
+	}
+	var body struct {
+		Conversations []conversationListItem `json:"conversations"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, item := range body.Conversations {
+		if expected, ok := want[item.ID]; ok {
+			found++
+			if item.Running != expected || item.Title != "runtime status test" {
+				t.Fatalf("conversation %d: running=%v want=%v title=%q", item.ID, item.Running, expected, item.Title)
+			}
+		}
+	}
+	if found != len(want) {
+		t.Fatalf("found %d of %d conversations", found, len(want))
+	}
 }

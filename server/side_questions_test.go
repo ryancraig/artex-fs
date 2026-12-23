@@ -9,16 +9,16 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
 type sideHTTPProvider struct {
@@ -29,13 +29,15 @@ type sideHTTPProvider struct {
 
 func (p *sideHTTPProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(y func(llm.StreamEvent, error) bool) {
-		p.started <- req
 		if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 19}}, nil) {
 			return
 		}
 		if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial answer"}, nil) {
 			return
 		}
+		// Give the signal after the text, so that a test can cancel here and find
+		// the partial answer.
+		p.started <- req
 		select {
 		case <-p.release:
 			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
@@ -58,76 +60,96 @@ func (p *sideHTTPProvider) Complete(ctx context.Context, req llm.CompletionReque
 }
 
 func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
-	for _, clear := range []bool{false, true} {
-		t.Run(fmt.Sprint(clear), func(t *testing.T) {
-			f := newSideHTTPFixture(t)
-			p, path := f.conversation(t)
-			snap := f.checkpoint(t, p)
-			for i := 0; i < 21; i++ {
-				e, _, err := f.m.pg.StartSideRequest(t.Context(), snap, fmt.Sprint(i), "past question")
-				if err != nil {
-					t.Fatal(err)
-				}
-				e.Answer = "old answer"
-				e.Sequence = 1
-				e.Status = "completed"
-				if _, err = f.m.pg.UpdateSideRequest(t.Context(), *e); err != nil {
-					t.Fatal(err)
-				}
-			}
-			started := make(chan struct{})
-			f.provider.summary = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, llm.Usage, error) {
-				if len(req.Tools) != 0 {
-					t.Error("summary has tools")
-				}
-				close(started)
-				<-ctx.Done()
-				return llm.UserText("late summary"), llm.Usage{InputTokens: 17}, nil
-			}
-			e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "follow-up", "client_request_id": "new"}, 202))
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("summary did not start")
-			}
-			row, err := f.m.pg.SideRequest(t.Context(), e.ID)
-			if err != nil || row.Context.Phase != "summarizing_history" {
-				t.Fatalf("phase not persisted: %+v %v", row, err)
-			}
-			// A blocked summary must not hold the global admission/clear mutex.
-			other, otherPath := f.conversation(t)
-			f.checkpoint(t, other)
-			f.call(t, "POST", otherPath, map[string]string{"question": "other session", "client_request_id": "independent"}, 202)
-			f.s.side.mu.Lock()
-			done := f.s.side.runs[e.ID].done
-			f.s.side.mu.Unlock()
-			if clear {
-				f.call(t, "DELETE", path, nil, 200)
-			} else {
-				f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
-			}
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("summary cancellation did not settle")
-			}
-			row, err = f.m.pg.SideRequest(t.Context(), e.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if clear {
-				if row != nil {
-					t.Fatal("cleared request reappeared")
-				}
-			} else if row.Status != "cancelled" || row.Usage.InputTokens != 17 {
-				t.Fatalf("cancel usage: %+v", row)
-			}
-			var memory string
-			if err = f.m.pg.QueryRow(`SELECT memory::text FROM side_question_sessions WHERE session_key=$1`, p.Key()).Scan(&memory); err != nil || memory != "{}" {
-				t.Fatalf("late summary saved: %s %v", memory, err)
-			}
+	for _, clearSession := range []bool{false, true} {
+		t.Run(fmt.Sprint(clearSession), func(t *testing.T) {
+			runSidePreparationStop(t, clearSession)
 		})
 	}
+}
+
+// seedPastSideRequests stores 21 completed side requests for the snapshot,
+// so that a new request must first summarize the history.
+func seedPastSideRequests(t *testing.T, f *sideHTTPFixture, snap sidequestion.Snapshot) {
+	t.Helper()
+	for i := 0; i < 21; i++ {
+		e, _, err := f.m.pg.StartSideRequest(t.Context(), snap, fmt.Sprint(i), "past question")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Answer = "old answer"
+		e.Sequence = 1
+		e.Status = "completed"
+		if _, err = f.m.pg.UpdateSideRequest(t.Context(), *e); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkSideStopOutcome checks the stored request after a clear or a cancel,
+// and checks that the late summary did not go into the session memory.
+func checkSideStopOutcome(t *testing.T, f *sideHTTPFixture, p sidequestion.Parent, id string, clearSession bool) {
+	t.Helper()
+	row, err := f.m.pg.SideRequest(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clearSession {
+		if row != nil {
+			t.Fatal("cleared request reappeared")
+		}
+	} else if row.Status != "cancelled" || row.Usage.InputTokens != 17 {
+		t.Fatalf("cancel usage: %+v", row)
+	}
+	var memory string
+	if err = f.m.pg.QueryRowContext(t.Context(), `SELECT memory::text FROM side_question_sessions WHERE session_key=$1`, p.Key()).Scan(&memory); err != nil || memory != "{}" {
+		t.Fatalf("late summary saved: %s %v", memory, err)
+	}
+}
+
+// runSidePreparationStop starts a side request that waits in the history
+// summary, then clears the session or cancels the request.
+func runSidePreparationStop(t *testing.T, clearSession bool) {
+	f := newSideHTTPFixture(t)
+	p, path := f.conversation(t)
+	snap := f.checkpoint(t, p)
+	seedPastSideRequests(t, f, snap)
+	started := make(chan struct{})
+	f.provider.summary = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, llm.Usage, error) {
+		if len(req.Tools) != 0 {
+			t.Error("summary has tools")
+		}
+		close(started)
+		<-ctx.Done()
+		return llm.UserText("late summary"), llm.Usage{InputTokens: 17}, nil
+	}
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "follow-up", "client_request_id": "new"}, 202))
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("summary did not start")
+	}
+	row, err := f.m.pg.SideRequest(t.Context(), e.ID)
+	if err != nil || row.Context.Phase != "summarizing_history" {
+		t.Fatalf("phase not persisted: %+v %v", row, err)
+	}
+	// A blocked summary must not hold the global admit/clear mutex.
+	other, otherPath := f.conversation(t)
+	f.checkpoint(t, other)
+	f.call(t, "POST", otherPath, map[string]string{"question": "other session", "client_request_id": "independent"}, 202)
+	f.s.side.mu.Lock()
+	done := f.s.side.runs[e.ID].done
+	f.s.side.mu.Unlock()
+	if clearSession {
+		f.call(t, "DELETE", path, nil, 200)
+	} else {
+		f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("summary cancellation did not settle")
+	}
+	checkSideStopOutcome(t, f, p, e.ID, clearSession)
 }
 
 type sideHTTPFixture struct {
@@ -154,7 +176,7 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	s.llmOn = true
 	s.llmDirect = bindSideProvider(p, cfg, 0, "fixture")
 	s.cfgMu.Unlock()
-	if active, err := m.pg.ActiveProfile(); err == nil && active != nil {
+	if active, activeErr := m.pg.ActiveProfile(); activeErr == nil && active != nil {
 		if activeCfg, ok := s.loadProfileConfig(active.ID); ok {
 			s.provByProfile[active.ID] = &provEntry{prov: p, cfg: activeCfg}
 		}
@@ -170,15 +192,15 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 			<-done
 		}
 		<-s.side.done
-		s.flushSideSnapshots()
-		m.Close()
+		s.flushSideSnapshots(t.Context())
+		closeManagerForTest(t, m)
 	})
 	return f
 }
 func (f *sideHTTPFixture) call(t *testing.T, method, path string, body any, want int) *httptest.ResponseRecorder {
 	t.Helper()
-	raw, _ := json.Marshal(body)
-	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	raw := mustMarshal(t, body)
+	req := newTestRequest(t, method, path, bytes.NewReader(raw))
 	req.Header.Set("Authorization", "Bearer "+f.token)
 	w := httptest.NewRecorder()
 	f.handler.ServeHTTP(w, req)
@@ -187,13 +209,13 @@ func (f *sideHTTPFixture) call(t *testing.T, method, path string, body any, want
 	}
 	return w
 }
-func (f *sideHTTPFixture) conversation(t *testing.T) (sidequestion.Parent, string) {
+func (f *sideHTTPFixture) conversation(t *testing.T) (p sidequestion.Parent, path string) {
 	t.Helper()
 	c, err := f.m.pg.CreateConversation("mainagent", "side HTTP", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = f.m.pg.DeleteConversation(c.ID) })
+	t.Cleanup(func() { checkCleanup(t, "delete conversation", f.m.pg.DeleteConversation(c.ID)) })
 	return sidequestion.Parent{ConversationID: c.ID}, fmt.Sprintf("/api/conversations/%d/side-questions", c.ID)
 }
 func (f *sideHTTPFixture) checkpoint(t *testing.T, p sidequestion.Parent) sidequestion.Snapshot {
@@ -211,10 +233,10 @@ func TestSideTaskContextFallbackForPausedTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
-	if err := f.m.pg.SetPaused(id, true); err != nil {
-		t.Fatal(err)
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
+	if setErr := f.m.pg.SetPaused(id, true); setErr != nil {
+		t.Fatal(setErr)
 	}
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "check for unauthorized reads"}, 1, "paused", "planner", nil)
 	if err != nil {
@@ -263,8 +285,8 @@ func TestSideTaskContextFallbackRequiresUsableContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
 	path := "/api/tasks/" + task.ID + "/chat/side-questions"
 	var history struct {
 		Snapshot any `json:"snapshot"`
@@ -288,13 +310,13 @@ func TestSideTaskSyntheticSnapshotRebuildsCurrentEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
-	if err := f.m.pg.SetPaused(id, true); err != nil {
-		t.Fatal(err)
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
+	if setErr := f.m.pg.SetPaused(id, true); setErr != nil {
+		t.Fatal(setErr)
 	}
 	path := "/api/tasks/" + task.ID + "/chat/side-questions"
-	// Opening the panel creates the old-style (0,0) row. It must not become
+	// The GET that opens the panel creates the old-style (0,0) row. It must not become
 	// the source of truth for the next request.
 	f.call(t, "GET", path, nil, 200)
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "new worker evidence"}, 1, "paused", "planner", nil)
@@ -335,8 +357,8 @@ func TestSideTaskSyntheticSnapshotUsesCurrentTaskModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = f.m.pg.DeleteProfile(aID)
-		_ = f.m.pg.DeleteProfile(bID)
+		checkCleanup(t, "delete profile", f.m.pg.DeleteProfile(aID))
+		checkCleanup(t, "delete profile", f.m.pg.DeleteProfile(bID))
 	})
 	for _, id := range []int64{aID, bID} {
 		cfg, ok := f.s.loadProfileConfig(id)
@@ -349,8 +371,8 @@ func TestSideTaskSyntheticSnapshotUsesCurrentTaskModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
 	if err := f.m.pg.SetPaused(id, true); err != nil {
 		t.Fatal(err)
 	}
@@ -372,8 +394,8 @@ func TestSideTaskSyntheticSnapshotIsOverriddenByCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
 	path := "/api/tasks/" + task.ID + "/chat/side-questions"
 	f.call(t, "GET", path, nil, 200)
 	p := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID}
@@ -381,19 +403,19 @@ func TestSideTaskSyntheticSnapshotIsOverriddenByCheckpoint(t *testing.T) {
 	if err != nil || synthetic == nil || synthetic.RunID != 0 || synthetic.Version != 0 {
 		t.Fatalf("expected synthetic snapshot, got %+v %v", synthetic, err)
 	}
-	real := f.checkpoint(t, p)
-	if real.RunID <= 0 {
+	checkpoint := f.checkpoint(t, p)
+	if checkpoint.RunID <= 0 {
 		t.Fatal("checkpoint did not receive a real run id")
 	}
 	f.s.side.mu.Lock()
-	f.s.side.latest[p.Key()] = real
+	f.s.side.latest[p.Key()] = checkpoint
 	f.s.side.mu.Unlock()
 	syntheticAgain, err := f.s.buildTaskContextSideSnapshot(t.Context(), p)
 	if err != nil || syntheticAgain == nil {
 		t.Fatalf("could not rebuild synthetic snapshot: %+v %v", syntheticAgain, err)
 	}
-	if err := f.m.pg.SaveSideSnapshot(t.Context(), *syntheticAgain); err != nil {
-		t.Fatal(err)
+	if saveErr := f.m.pg.SaveSideSnapshot(t.Context(), *syntheticAgain); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	f.s.side.mu.Lock()
 	_, stillInMemory := f.s.side.latest[p.Key()]
@@ -413,11 +435,11 @@ func TestSideTaskContextModelUnavailableIsDistinct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
 	// An isolated test database has no LLM profile; give the case a default one to blank.
 	var defaults int
-	if err := f.m.pg.QueryRow(`SELECT count(*) FROM llm_profiles WHERE is_default=true`).Scan(&defaults); err != nil {
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM llm_profiles WHERE is_default=true`).Scan(&defaults); err != nil {
 		t.Fatal(err)
 	}
 	if defaults == 0 {
@@ -425,23 +447,23 @@ func TestSideTaskContextModelUnavailableIsDistinct(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.m.pg.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, seeded); err != nil {
+		if _, err := f.m.pg.ExecContext(t.Context(), `UPDATE llm_profiles SET is_default=true WHERE id=$1`, seeded); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_, _ = f.m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, seeded)
-			_ = f.m.pg.DeleteProfile(seeded)
+			g1CleanupExec(t, f.m.pg, `UPDATE llm_profiles SET is_default=false WHERE id=$1`, seeded)
+			checkCleanup(t, "delete profile", f.m.pg.DeleteProfile(seeded))
 		})
 	}
 	var profileID int64
 	var originalAPIKey string
-	if err := f.m.pg.QueryRow(`SELECT id, COALESCE(api_key, '') FROM llm_profiles WHERE is_default=true ORDER BY id LIMIT 1`).Scan(&profileID, &originalAPIKey); err != nil {
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT id, COALESCE(api_key, '') FROM llm_profiles WHERE is_default=true ORDER BY id LIMIT 1`).Scan(&profileID, &originalAPIKey); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = f.m.pg.Exec(`UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, originalAPIKey, profileID)
+		g1CleanupExec(t, f.m.pg, `UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, originalAPIKey, profileID)
 	})
-	if _, err := f.m.pg.Exec(`UPDATE llm_profiles SET api_key='' WHERE id=$1`, profileID); err != nil {
+	if _, err := f.m.pg.ExecContext(t.Context(), `UPDATE llm_profiles SET api_key='' WHERE id=$1`, profileID); err != nil {
 		t.Fatal(err)
 	}
 	f.s.cfgMu.Lock()
@@ -518,28 +540,7 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	httpServer := httptest.NewServer(f.handler)
 	defer httpServer.Close()
 	for i := 0; i < 2; i++ {
-		req, _ := http.NewRequest("GET", httpServer.URL+"/api/side-questions/"+e.ID+"/events", nil)
-		req.Header.Set("Authorization", "Bearer "+f.token)
-		req.Header.Set("Last-Event-ID", "999")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scanner := bufio.NewScanner(resp.Body)
-		seen := false
-		for scanner.Scan() {
-			if strings.HasPrefix(scanner.Text(), "data: ") {
-				seen = strings.Contains(scanner.Text(), e.ID)
-				break
-			}
-		}
-		resp.Body.Close()
-		if err := scanner.Err(); err != nil {
-			t.Fatal(err)
-		}
-		if !seen {
-			t.Fatal("reconnect did not return cumulative request")
-		}
+		checkSideEventsSnapshot(t, f, httpServer.URL, e.ID)
 	}
 	f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
 	done := waitSide(t, f.m.pg, e.ID, "cancelled")
@@ -552,6 +553,49 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	if !mainBusy {
 		t.Fatal("side cancellation stopped main")
 	}
+	checkSideClearKeepsMain(t, f, p, path)
+	f.s.cfgMu.Lock()
+	f.s.llmCfg.Model = "changed"
+	f.s.cfgMu.Unlock()
+	f.call(t, "GET", path, nil, 200)
+	f.call(t, "POST", path, map[string]string{"question": "changed config", "client_request_id": "new"}, 409)
+}
+
+// checkSideEventsSnapshot opens the event stream of a side request with an old
+// Last-Event-ID, and checks that the first event holds the request.
+func checkSideEventsSnapshot(t *testing.T, f *sideHTTPFixture, baseURL, id string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/side-questions/"+id+"/events", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+f.token)
+	req.Header.Set("Last-Event-ID", "999")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	seen := false
+	for scanner.Scan() {
+		if strings.HasPrefix(scanner.Text(), "data: ") {
+			seen = strings.Contains(scanner.Text(), id)
+			break
+		}
+	}
+	checkCleanup(t, "close event stream", resp.Body.Close())
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !seen {
+		t.Fatal("reconnect did not return cumulative request")
+	}
+}
+
+// checkSideClearKeepsMain clears the side history and checks that the main
+// snapshot and the main activity stay as they are.
+func checkSideClearKeepsMain(t *testing.T, f *sideHTTPFixture, p sidequestion.Parent, path string) {
+	t.Helper()
 	f.call(t, "DELETE", path, nil, 200)
 	if history, err := f.m.pg.SideHistory(t.Context(), p.Key(), 0, 20); err != nil || len(history) != 0 {
 		t.Fatalf("clear %+v %v", history, err)
@@ -560,14 +604,9 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 		t.Fatal("clear lost main snapshot")
 	}
 	var count int
-	if err := f.m.pg.QueryRow(`SELECT count(*) FROM conversation_activities WHERE conversation_id=$1`, p.ConversationID).Scan(&count); err != nil || count != 0 {
+	if err := f.m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM conversation_activities WHERE conversation_id=$1`, p.ConversationID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("side contaminated main activity %d %v", count, err)
 	}
-	f.s.cfgMu.Lock()
-	f.s.llmCfg.Model = "changed"
-	f.s.cfgMu.Unlock()
-	f.call(t, "GET", path, nil, 200)
-	f.call(t, "POST", path, map[string]string{"question": "changed config", "client_request_id": "new"}, 409)
 }
 
 func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
@@ -594,8 +633,8 @@ func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "own worker"}, 1, "paused", "planner", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -628,7 +667,11 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for range deps.CallModel(mainCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("live checkpoint")}, MaxTokens: 128}) {
+		for _, callErr := range deps.CallModel(mainCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("live checkpoint")}, MaxTokens: 128}) {
+			// The test stops the main call, so a cancel error is normal here.
+			if callErr != nil {
+				t.Logf("main model call: %v", callErr)
+			}
 		}
 	}()
 	select {
@@ -674,7 +717,7 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	}
 	// All routes pass the same authentication middleware.
 	w := httptest.NewRecorder()
-	f.handler.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+	f.handler.ServeHTTP(w, newTestRequest(t, "GET", path, http.NoBody))
 	if w.Code != 401 {
 		t.Fatalf("unauthenticated side route: %d", w.Code)
 	}
@@ -687,7 +730,7 @@ func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = f.m.pg.DeleteProfile(id) })
+	t.Cleanup(func() { g1CleanupDeleteProfile(t, f.m.pg, id) })
 	cfg, ok := f.s.loadProfileConfig(id)
 	if !ok {
 		t.Fatal("profile unavailable")
@@ -697,7 +740,7 @@ func TestSideRejectsDeletedOrChangedCachedProfile(t *testing.T) {
 	if _, err = f.s.sideProvider(model); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.m.pg.Exec(`UPDATE llm_profiles SET model='changed' WHERE id=$1`, id); err != nil {
+	if _, err = f.m.pg.ExecContext(t.Context(), `UPDATE llm_profiles SET model='changed' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = f.s.sideProvider(model); err == nil {
@@ -717,8 +760,8 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
 	p := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID}
 	f.checkpoint(t, p)
 	path := "/api/tasks/" + task.ID + "/chat/side-questions"
@@ -728,16 +771,16 @@ func TestSideTaskDrainPersistsBeforeArchive(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("side never started")
 	}
-	// The real archive entry point closes this same admission barrier first.
-	if !f.s.beginTaskDelete(task.ID) {
+	// The real archive entry point closes this same admit barrier first.
+	if !f.s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("cannot close task admission")
 	}
 	defer f.s.abortTaskDelete(task.ID)
 	f.call(t, "POST", path, map[string]string{"question": "too late", "client_request_id": "late"}, 409)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := f.s.drainTaskSideQuestions(ctx, task.ID); err != nil {
-		t.Fatal(err)
+	if drainErr := f.s.drainTaskSideQuestions(ctx, task.ID); drainErr != nil {
+		t.Fatal(drainErr)
 	}
 	row, err := f.m.pg.SideRequest(t.Context(), e.ID)
 	if err != nil || row == nil || row.Status != "cancelled" || row.Answer != "partial answer" || row.Usage.InputTokens != 19 {
@@ -762,18 +805,18 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
-	if err := f.m.pg.SetPaused(id, true); err != nil {
-		t.Fatal(err)
+	id := mustParseID(t, task.ID)
+	t.Cleanup(func() { checkCleanup(t, "delete task", f.m.pg.DeleteTask(id)) })
+	if setErr := f.m.pg.SetPaused(id, true); setErr != nil {
+		t.Fatal(setErr)
 	}
 	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "restored worker"}, 1, "paused", "planner", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Exercise the production startup path, including the deadline coordinator
+	// Exercise the real startup path. This includes the deadline coordinator,
 	// which registers the shared runtime before the worker loops.
-	f.s.restoreTaskRuntimes()
+	f.s.restoreTaskRuntimes(context.Background())
 	t.Cleanup(func() {
 		for _, task := range f.m.List() {
 			f.s.engine.StopTask(task.ID)
@@ -793,7 +836,7 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.s.flushSideSnapshots()
+	f.s.flushSideSnapshots(t.Context())
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
 	if err != nil || snap == nil || snap.Request.Messages[0].Text() != "after restart context" {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)

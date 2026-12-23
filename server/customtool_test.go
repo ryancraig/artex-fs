@@ -16,9 +16,9 @@ import (
 func TestRenderTemplateCommand(t *testing.T) {
 	// command: string params shell-quoted; array → JSON (also quoted).
 	got := renderTemplate("nmap -p {ports} {target}", map[string]any{
-		"target": "10.0.0.1; rm -rf /", // injection attempt → must be single-quoted
+		"target": "10.0.0.1; rm -rf /", // command injection → must be single-quoted
 		"ports":  []any{80.0, 443.0},
-	}, shellQuote)
+	}, true)
 	if !strings.Contains(got, `'10.0.0.1; rm -rf /'`) {
 		t.Fatalf("target not shell-quoted: %q", got)
 	}
@@ -31,8 +31,8 @@ func TestRenderTemplateCommand(t *testing.T) {
 }
 
 func TestRenderTemplateHTTP(t *testing.T) {
-	// http: identity (no shell quoting) — raw substitution into url/body.
-	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
+	// http: no shell quotes. The template puts the raw values into url/body.
+	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, false)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
 	}
@@ -62,15 +62,21 @@ func TestScalarStr(t *testing.T) {
 func TestEnsureSchema(t *testing.T) {
 	// empty → thin {args:string}
 	m := ensureSchema(nil)
-	props, _ := m["properties"].(map[string]any)
-	if _, ok := props["args"]; !ok {
+	props, ok := m["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("empty schema has no properties map: %v", m)
+	}
+	if _, has := props["args"]; !has {
 		t.Fatalf("empty schema should default to args: %v", m)
 	}
 	// non-empty → passthrough
 	raw := json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"}}}`)
 	m2 := ensureSchema(raw)
-	p2, _ := m2["properties"].(map[string]any)
-	if _, ok := p2["target"]; !ok {
+	p2, ok := m2["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("non-empty schema has no properties map: %v", m2)
+	}
+	if _, has := p2["target"]; !has {
 		t.Fatalf("non-empty schema should pass through: %v", m2)
 	}
 }
@@ -81,9 +87,9 @@ func TestShellQuote(t *testing.T) {
 	}
 }
 
-// TestExecPython runs a real Python script end-to-end: it must read params from
-// stdin JSON and the mirrored env var, then print — verifying the whole script
-// param-passing path. Skips if no python3.
+// TestExecPython runs a real Python script end-to-end. The script must read params
+// from stdin JSON and the mirrored env var, then print. This checks the full path
+// that passes params to a script. The test skips if there is no python3.
 func TestExecPython(t *testing.T) {
 	interp, err := exec.LookPath("python3")
 	if err != nil {
@@ -108,22 +114,25 @@ print("port=" + str(a["port"]))
 	}
 }
 
-// TestRunHTTPTool functionally exercises the http executor against a local server:
-// method/url/header/body templates are rendered from params, the request is sent,
-// and the response status+body are returned. No recording proxy → s.m untouched.
+// TestRunHTTPTool runs the http executor against a local server. The executor
+// renders the method/url/header/body templates from params, sends the request,
+// and returns the response status+body. No recording proxy → s.m untouched.
 func TestRunHTTPTool(t *testing.T) {
 	var gotMethod, gotAuth, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotAuth = r.Header.Get("Authorization")
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
 		gotBody = string(b)
 		w.WriteHeader(201)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		writeTestBody(t, w, `{"ok":true}`)
 	}))
 	defer srv.Close()
 
-	execRaw, _ := json.Marshal(map[string]any{
+	execRaw := mustMarshal(t, map[string]any{
 		"method":  "POST",
 		"url":     srv.URL + "/submit?flag={flag}",
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
@@ -141,7 +150,9 @@ func TestRunHTTPTool(t *testing.T) {
 		Status int    `json:"status"`
 		Body   string `json:"body"`
 	}
-	_ = json.Unmarshal([]byte(res.Content[0].Text), &out)
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+		t.Fatalf("decode result %q: %v", res.Content[0].Text, err)
+	}
 
 	if gotMethod != "POST" {
 		t.Fatalf("method: %q", gotMethod)
@@ -167,16 +178,16 @@ func TestDetectPython(t *testing.T) {
 }
 
 // The http tool must truncate an oversized response through norma's Capture, the
-// same valve every other tool uses — a session with no OutputDir falls back to a
-// head+tail cut, so a body far past the default cap comes back shortened.
+// same valve that every other tool uses. A session with no OutputDir falls back to a
+// head+tail cut, so a body far past the default cap comes back shorter.
 func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	big := strings.Repeat("x", 40000) // past Capture's 30000 default
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(big))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, big)
 	}))
 	defer srv.Close()
 
-	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
+	execRaw := mustMarshal(t, map[string]any{"method": "GET", "url": srv.URL})
 	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
@@ -206,7 +217,7 @@ func TestExecPythonMemoryLimit(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 unavailable")
 	}
-	t.Setenv("ARTEX_TOOL_MEMORY_LIMIT_MB", "16")
+	t.Setenv("LANTERN_TOOL_MEMORY_LIMIT_MB", "16")
 	_, err = execPython(context.Background(), interp, "test", `import time
 b = bytearray(b'x') * (48 * 1024 * 1024)
 time.sleep(10)

@@ -9,15 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/llmrec"
 )
 
-// End-to-end through a real norma provider: the Capture rides the context into
-// norma, survives its internal request building, and comes back holding the
-// exact bytes buildBody() put on the wire. This is the load-bearing assumption
-// of the whole feature — norma must propagate the caller's context down to
-// http.NewRequestWithContext.
+// TestCapturePropagatesThroughNormaProvider checks end-to-end wire capture.
+// Norma passes the caller context to http.NewRequestWithContext so Capture records exact bytes.
 func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 	sse := strings.Join([]string{
 		`event: message_start`,
@@ -34,8 +32,7 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 		``,
 	}, "\n")
 
-	// Record exactly what the server receives, so the capture can be compared
-	// against it byte for byte rather than merely spot-checked for fields.
+	// Record server input so the test compares wire bytes directly.
 	var gotPath, serverSaw string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -45,7 +42,9 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 		}
 		serverSaw = string(b)
 		w.Header().Set("content-type", "text/event-stream")
-		_, _ = io.WriteString(w, sse)
+		if _, err := io.WriteString(w, sse); err != nil {
+			t.Errorf("server write sse: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -73,9 +72,9 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 	}
 
 	var text strings.Builder
-	for ev, err := range prov.Stream(ctx, req) {
-		if err != nil {
-			t.Fatalf("stream: %v", err)
+	for ev, streamErr := range prov.Stream(ctx, req) {
+		if streamErr != nil {
+			t.Fatalf("stream: %v", streamErr)
 		}
 		if ev.Type == llm.SETextDelta {
 			text.WriteString(ev.Text)
@@ -88,18 +87,23 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 		t.Fatalf("path=%q", gotPath)
 	}
 
-	// The raw request must be what norma actually sent, not the recorder's
-	// re-serialization — which is exactly why it carries fields the normalized
-	// view drops.
+	// Capture must keep the exact wire payload that norma sent.
 	raw := capt.RawRequest()
 	if raw == "" {
 		t.Fatal("no raw request captured — context did not reach the transport")
 	}
-	// The load-bearing claim: what we stored equals, byte for byte, what the
-	// server received — not merely "has the right fields".
 	if raw != serverSaw {
 		t.Fatalf("captured request != what the server received:\n got: %q\nsaw: %q", raw, serverSaw)
 	}
+	verifyCapturedNormaJSON(t, raw)
+	// Capture keeps all untouched SSE frames from the server response.
+	if capt.RawResponse() != sse {
+		t.Errorf("RawResponse mismatch:\n got: %q\nwant: %q", capt.RawResponse(), sse)
+	}
+}
+
+func verifyCapturedNormaJSON(t *testing.T, raw string) {
+	t.Helper()
 	var body map[string]any
 	if err := json.Unmarshal([]byte(raw), &body); err != nil {
 		t.Fatalf("raw request is not valid JSON: %v\n%s", err, raw)
@@ -110,22 +114,15 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 	if body["stream"] != true {
 		t.Errorf("stream=%v want true", body["stream"])
 	}
-	// The full tool schema is the headline gain: the normalized view keeps names only.
-	tools, _ := body["tools"].([]any)
+	tools := mustAsSlice(t, body["tools"])
 	if len(tools) != 1 {
 		t.Fatalf("tools=%v", body["tools"])
 	}
-	tool, _ := tools[0].(map[string]any)
+	tool := mustAsMap(t, tools[0])
 	if tool["description"] != "run a shell command" {
 		t.Errorf("tool description missing: %v", tool)
 	}
 	if tool["input_schema"] == nil {
 		t.Errorf("tool input_schema missing: %v", tool)
-	}
-
-	// And the response is the untouched SSE frames, including the events the
-	// recorder never turns into stored output.
-	if capt.RawResponse() != sse {
-		t.Errorf("RawResponse mismatch:\n got: %q\nwant: %q", capt.RawResponse(), sse)
 	}
 }

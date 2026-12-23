@@ -17,8 +17,7 @@ func TestCaptureFromNilAndMissing(t *testing.T) {
 	}
 }
 
-// A nil *Capture is the "recording off" path: the transport calls these on every
-// request, so they must all be no-ops rather than panics.
+// A nil *Capture represents capture-off mode: all methods act as safe no-ops.
 func TestNilCaptureIsInert(t *testing.T) {
 	var c *Capture
 	c.SetRequest("body")
@@ -40,7 +39,7 @@ func TestCaptureSingleAttemptKeepsBytesVerbatim(t *testing.T) {
 		t.Fatal("capture not retrievable from its own context")
 	}
 	c.SetRequest(`{"model":"x"}`)
-	// Retries re-send identical bytes; only the first is kept.
+	// Retries re-send identical bytes; Capture keeps only the first body.
 	c.SetRequest(`{"model":"ignored"}`)
 
 	const sse = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {}\n\n"
@@ -59,8 +58,7 @@ func TestCaptureSingleAttemptKeepsBytesVerbatim(t *testing.T) {
 	if c.RawRequest() != `{"model":"x"}` {
 		t.Fatalf("RawRequest()=%q", c.RawRequest())
 	}
-	// A lone attempt must stay byte-identical — no headers, no framing added, so
-	// it can be replayed as-is.
+	// A single try stays byte-identical without extra headers so tools can replay it directly.
 	if c.RawResponse() != sse {
 		t.Fatalf("RawResponse()=%q want verbatim SSE", c.RawResponse())
 	}

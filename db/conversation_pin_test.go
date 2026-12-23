@@ -11,7 +11,7 @@ func TestConversationPinOrderingAndPatch(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	suffix := time.Now().UnixNano()
 	first, err := d.CreateConversation("mainagent", fmt.Sprintf("pin-first-%d", suffix), nil)
@@ -20,12 +20,12 @@ func TestConversationPinOrderingAndPatch(t *testing.T) {
 	}
 	second, err := d.CreateConversation("mainagent", fmt.Sprintf("pin-second-%d", suffix), nil)
 	if err != nil {
-		_ = d.DeleteConversation(first.ID)
+		cleanupDeleteConversation(d, first.ID)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteConversation(first.ID)
-		_ = d.DeleteConversation(second.ID)
+		cleanupDeleteConversation(d, first.ID)
+		cleanupDeleteConversation(d, second.ID)
 	})
 
 	pinned := true

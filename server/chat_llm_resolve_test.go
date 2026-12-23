@@ -5,29 +5,35 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
-// TestChatUnavailableReasonDistinguishesStates pins the operator-facing message
-// to the actual configuration state: nothing configured vs. configured-but-not-
-// activated must read differently so the user knows what to do.
+// TestChatUnavailableReasonDistinguishesStates pins the message that the operator sees
+// to the actual configuration state. The message for no configuration must differ from
+// the message for a configuration that is not active, so the user knows what to do.
 func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// The cleanups below use the database, so the close must run after them.
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := New(context.Background(), m, td, td, td, BuildInfo{})
 
 	// Start from a clean profile table; other tests in the shared DB may have left rows.
-	existing, _ := m.pg.ListProfiles()
+	existing, err := m.pg.ListProfiles()
+	if err != nil {
+		t.Fatalf("ListProfiles: %v", err)
+	}
 	for _, p := range existing {
 		if p.IsDefault {
-			// The active profile cannot be deleted directly; clear the flag first.
-			_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
+			// The store cannot delete the active profile directly, so clear the flag first.
+			g3Exec(t, m.pg, `UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
 		}
-		_ = m.pg.DeleteProfile(p.ID)
+		if delErr := m.pg.DeleteProfile(p.ID); delErr != nil {
+			t.Fatalf("DeleteProfile %d: %v", p.ID, delErr)
+		}
 	}
 
 	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "no LLM configured yet") {
@@ -39,8 +45,8 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
-		_ = m.pg.DeleteProfile(id)
+		g3Exec(t, m.pg, `UPDATE llm_profiles SET is_default=false WHERE id=$1`, id)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(id))
 	})
 
 	// Profile exists but is not activated.
@@ -48,7 +54,7 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 		t.Fatalf("inactive reason=%q, want no active LLM", reason)
 	}
 
-	// Once activated, the reason no longer claims a missing/inactive config.
+	// After the profile becomes active, the reason no longer says that the config is absent or inactive.
 	if err := m.pg.SetActiveProfile(id); err != nil {
 		t.Fatal(err)
 	}
@@ -57,22 +63,23 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	}
 }
 
-// TestResolveChatAgentHonoursConversationProfile is the regression guard for the
-// reported bug: a conversation that picked a valid profile must resolve a chat
-// agent even when NO global profile is active, so the send precheck stops
-// rejecting it with "LLM not configured".
+// TestResolveChatAgentHonoursConversationProfile guards against the reported bug.
+// A conversation that picked a valid profile must resolve a chat agent even when
+// NO global profile is active. Then the send precheck does not reject it with
+// "LLM not configured".
 func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	// The cleanups below use the database, so the close must run after them.
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := New(context.Background(), m, td, td, td, BuildInfo{})
 
-	// Force the global fallback to nil so a non-nil result can ONLY come from the
-	// conversation's own profile — this is exactly the situation the user hit
-	// (no usable global config) and isolates the fix from the test host's env.
+	// Force the global fallback to nil, so a non-nil result can ONLY come from the
+	// conversation's own profile. The user had this problem (no usable global config).
+	// This step also isolates the fix from the env of the test host.
 	s.cfgMu.Lock()
 	s.chatAgent = nil
 	s.cfgMu.Unlock()
@@ -81,7 +88,7 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.pg.DeleteProfile(id) })
+	t.Cleanup(func() { checkCleanup(t, "delete profile", m.pg.DeleteProfile(id)) })
 
 	// A conversation that pinned this profile resolves a chat agent despite the
 	// nil global fallback; without the fix the send precheck rejected it outright.

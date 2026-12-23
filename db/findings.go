@@ -6,56 +6,61 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/fingerprint"
 )
 
-// DBFinding is a row in the standalone findings table. It persists across task
-// deletion unless the caller explicitly requests related finding cleanup.
-type DBFinding struct {
-	ExportCaseID    int64 // transient unified-export identity, never a finding handle
-	ExportMemberIDs []int64
-
+// Finding is a row in the standalone findings table.
+type Finding struct {
+	ExportCaseID int64
+	// LatestRetest is the last completed retest with a verdict. Only the
+	// report exports set it.
+	LatestRetest          *FindingRetest `json:"-"`
+	ExportMemberIDs       []int64
 	TrafficCount          int
 	EvidenceVersion       int64
 	ReportEvidenceVersion int64
-	TrafficBindings       []FindingTrafficBinding // populated only for export
-
-	ID                   int64
-	TaskID               *int64
-	NodeID               *int64
-	VulnClass            string
-	Name                 string // finding name (human-readable title); when empty the frontend falls back to VulnClass
-	Severity             string
-	Summary              string
-	Evidence             string
-	Worker               string
-	AssetIDs             []int64
-	Status               string
-	Remark               string // manual remark
-	Report               string // detailed report (Markdown); only filled by GetFinding, not included in list queries
-	ReportConversationID *int64 `json:"report_conversation_id,omitempty"`
-	CreatedAt            time.Time
-	TaskDescription      string // populated via LEFT JOIN on tasks
+	TrafficBindings       []FindingTrafficBinding
+	ID                    int64
+	TaskID                *int64
+	NodeID                *int64
+	VulnClass             string
+	Name                  string
+	Severity              string
+	Summary               string
+	Evidence              string
+	Worker                string
+	AssetIDs              []int64
+	Location              fingerprint.Location
+	Status                string
+	Remark                string
+	Report                string
+	ReportConversationID  *int64 `json:"report_conversation_id,omitempty"`
+	CreatedAt             time.Time
+	TaskDescription       string
 }
 
-// Finding triage states (findings.status).
+// Finding triage states for findings.status.
 const (
-	FindingPending       = "pending"        // pending
-	FindingInProgress    = "in_progress"    // in progress
-	FindingConfirmed     = "confirmed"      // confirmed (real vulnerability, not yet fixed)
-	FindingResolved      = "resolved"       // resolved
-	FindingFixed         = "fixed"          // fixed
-	FindingFalsePositive = "false_positive" // false positive
-	FindingIgnored       = "ignored"        // ignored
-	FindingDuplicate     = "duplicate"      // duplicate
-	FindingRiskAccepted  = "risk_accepted"  // risk accepted
+	FindingPending       = "pending"
+	FindingInProgress    = "in_progress"
+	FindingConfirmed     = "confirmed"
+	FindingResolved      = "resolved"
+	FindingFixed         = "fixed"
+	FindingFalsePositive = "false_positive"
+	FindingIgnored       = "ignored"
+	FindingDuplicate     = "duplicate"
+	FindingRiskAccepted  = "risk_accepted"
 )
 
-// ValidFindingStatus reports whether s is a known triage state.
+// ValidFindingStatus reports if s is an accepted triage state.
 func ValidFindingStatus(s string) bool {
 	switch s {
 	case FindingPending, FindingInProgress, FindingConfirmed, FindingResolved, FindingFixed,
@@ -65,15 +70,15 @@ func ValidFindingStatus(s string) bool {
 	return false
 }
 
-// Finding severity levels (findings.severity).
+// Finding severity levels for findings.severity.
 const (
-	SeverityCritical = "critical" // critical
-	SeverityHigh     = "high"     // high
-	SeverityMedium   = "medium"   // medium
-	SeverityLow      = "low"      // low
+	SeverityCritical = "critical"
+	SeverityHigh     = "high"
+	SeverityMedium   = "medium"
+	SeverityLow      = "low"
 )
 
-// ValidSeverity reports whether s is a known severity level.
+// ValidSeverity reports if s is an accepted severity level.
 func ValidSeverity(s string) bool {
 	switch s {
 	case SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow:
@@ -85,13 +90,17 @@ func ValidSeverity(s string) bool {
 // MaxFindingRemarkRunes is the maximum rune count allowed for a finding remark.
 const MaxFindingRemarkRunes = 2000
 
-// AddFinding inserts a finding into the standalone findings table. taskID and
-// nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
-// vulnclass). Returns the new finding id.
+// AddFinding inserts a row into the standalone findings table and returns its ID.
 func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
-	aidsJSON, _ := json.Marshal(assetIDs)
-	if assetIDs == nil {
-		aidsJSON = []byte("[]")
+	assert.That(d != nil, "DB must not be nil")
+	aidsJSON := []byte("[]")
+	if assetIDs != nil {
+		raw, err := json.Marshal(assetIDs)
+		if err != nil {
+			return 0, err
+		}
+		assert.That(len(raw) > 0, "marshaled JSON must not be empty")
+		aidsJSON = raw
 	}
 	var tid, nid *int64
 	if taskID > 0 {
@@ -101,7 +110,8 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 		nid = &nodeID
 	}
 	var id int64
-	err := d.QueryRow(
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	err := d.queryRowBG(
 		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
@@ -109,40 +119,36 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	return id, err
 }
 
-// findingSelectCols is the column list (with task_description join) every finding
-// list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 		f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.remark, ''), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
-	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), f.location`
 
-// scanFindings materializes rows selected via findingSelectCols.
-func scanFindings(rows interface {
-	Next() bool
-	Scan(...any) error
-	Err() error
-}) ([]*DBFinding, error) {
-	var out []*DBFinding
+func scanFindings(rows *sql.Rows) ([]*Finding, error) {
+	assert.That(rows != nil, "rows must not be nil")
+	var out []*Finding
 	for rows.Next() {
-		f := &DBFinding{}
+		f := &Finding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Location); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		unmarshalAssetJSONField("finding.asset_ids", []byte(aidsJSON), &f.AssetIDs)
 		out = append(out, f)
 	}
 	return out, rows.Err()
 }
 
-// ListFindings returns all findings (newest first), joined with task description.
-// Kept for the dashboard's summary; the paginated Findings page uses ListFindingsPage.
-func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
+// ListFindings returns the most recent findings joined with task description.
+func (d *DB) ListFindings(limit int) (out []*Finding, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := d.Query(`
+	assert.That(limit > 0, "query limit must be positive")
+	rows, err := d.queryBG(`
 		SELECT `+findingSelectCols+`
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
@@ -151,34 +157,32 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	return scanFindings(rows)
 }
 
-// FindingFilter narrows a paginated findings query. Empty-string fields mean "no
-// filter on that column". Sort is "severity" (severity desc, then time) or
-// anything else (time only). TimeDirection defaults to newest first.
+// FindingFilter narrows a paginated findings query.
 type FindingFilter struct {
-	Severity      string // high | medium | low
-	Status        string // pending | false_positive | ignored | resolved
+	Severity      string
+	Status        string
 	VulnClass     string
-	TaskID        string // task id (as a string; empty/invalid = do not filter by task)
-	Query         string // fuzzy search keyword over name/class/summary/evidence/report body
-	Sort          string // "severity" | "time"
-	TimeDirection string // "asc" | "desc"; applies to time, not the severity ranking
-	From          string // RFC3339 timestamp, inclusive
-	To            string // RFC3339 timestamp, inclusive
-	// AssetScope is a node key of the asset tree (a:<id> / c:<id> / r:<domain> / __none__);
-	// selecting a node means selecting its whole subtree. Empty = do not filter by asset.
-	AssetScope string
+	TaskID        string
+	Query         string
+	Sort          string
+	TimeDirection string
+	From          string
+	To            string
+	AssetScope    string
 
-	// The three below are resolved from AssetScope by applyAssetScope; callers do not set them.
-	assetIDs  []int64 // all asset ids in the subtree
-	assetNone bool    // only findings with "unlinked assets"
-	assetMiss bool    // the selected node does not exist under the current filter → result always empty
+	assetIDs  []int64
+	assetNone bool
+	assetMiss bool
 }
 
-// timeOrder only returns SQL keywords from a fixed allowlist.
 func (f FindingFilter) timeOrder() string {
 	if f.TimeDirection == "asc" {
 		return "ASC"
@@ -186,27 +190,40 @@ func (f FindingFilter) timeOrder() string {
 	return "DESC"
 }
 
-// FindingUnassignedTask is the task filter sentinel for findings whose task is
-// absent. That includes rows created without a task and rows retained after their
-// originating task was deleted (the findings FK is ON DELETE SET NULL).
+// FindingUnassignedTask is the task filter sentinel for findings without a live task.
 const FindingUnassignedTask = "__unassigned__"
 
-// where builds the WHERE clause (shared by the page and count queries) plus its
-// positional args. All values are parameterized; Query also escapes ILIKE
-// wildcards so user input is always matched literally.
-func (f FindingFilter) where() (string, []any) {
+func (f FindingFilter) where() (clause string, args []any) {
 	var conds []string
-	var args []any
-	add := func(col, val string) {
-		if val == "" {
-			return
-		}
-		args = append(args, val)
-		conds = append(conds, fmt.Sprintf("f.%s = $%d", col, len(args)))
+	conds, args = appendExactFilterConds(conds, args, f)
+	conds, args = appendTimeAndTaskConds(conds, args, f)
+	conds, args = appendAssetAndQueryConds(conds, args, f)
+	if len(conds) == 0 {
+		return "", args
 	}
-	add("severity", f.Severity)
-	add("status", f.Status)
-	add("vulnclass", f.VulnClass)
+	assert.That(len(conds) > 0, "conds must not be empty")
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func appendExactFilterConds(conds []string, args []any, f FindingFilter) (outConds []string, outArgs []any) {
+	for _, pair := range []struct {
+		col string
+		val string
+	}{
+		{"severity", f.Severity},
+		{"status", f.Status},
+		{"vulnclass", f.VulnClass},
+	} {
+		if pair.val == "" {
+			continue
+		}
+		args = append(args, pair.val)
+		conds = append(conds, fmt.Sprintf("f.%s = $%d", pair.col, len(args)))
+	}
+	return conds, args
+}
+
+func appendTimeAndTaskConds(conds []string, args []any, f FindingFilter) (outConds []string, outArgs []any) {
 	if from := strings.TrimSpace(f.From); from != "" {
 		if parsed, err := time.Parse(time.RFC3339, from); err == nil {
 			args = append(args, parsed)
@@ -219,21 +236,20 @@ func (f FindingFilter) where() (string, []any) {
 			conds = append(conds, fmt.Sprintf("f.created_at <= $%d", len(args)))
 		}
 	}
-	// task_id is a bigint column and is compared as an integer (it cannot use the text add above); empty/invalid values are ignored.
 	if f.TaskID == FindingUnassignedTask {
 		conds = append(conds, "(f.task_id IS NULL OR t.id IS NULL)")
 	} else if tid, err := strconv.ParseInt(f.TaskID, 10, 64); err == nil && tid > 0 {
 		args = append(args, tid)
 		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
 	}
-	// Asset filter: asset_ids is a jsonb array, and @> ANY(...) can use idx_findings_asset_ids.
+	return conds, args
+}
+
+func appendAssetAndQueryConds(conds []string, args []any, f FindingFilter) (outConds []string, outArgs []any) {
 	switch {
 	case f.assetMiss:
 		conds = append(conds, "FALSE")
 	case f.assetNone:
-		// "Unlinked assets" = asset_ids is empty, or none of the ids in it exist in the assets table
-		// (the assets were deleted). Both kinds go into the asset tree's unlinked bucket and must be accepted here too, otherwise the count
-		// on the bucket would exceed the rows found after clicking it.
 		conds = append(conds, `(
 			jsonb_array_length(COALESCE(f.asset_ids, '[]'::jsonb)) = 0
 			OR NOT EXISTS (
@@ -258,40 +274,33 @@ func (f FindingFilter) where() (string, []any) {
 			COALESCE(f.report, '') ILIKE %s ESCAPE '\'
 		)`, placeholder, placeholder, placeholder, placeholder, placeholder, placeholder))
 	}
-	if len(conds) == 0 {
-		return "", args
-	}
-	return " WHERE " + strings.Join(conds, " AND "), args
+	return conds, args
 }
 
-// ListFindingsPage returns one page of findings matching the filter, plus the
-// total count of matching rows (for the frontend pager). page is 1-based.
-func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding, int, error) {
+// ListFindingsPage returns one 1-based page of findings and the total count.
+func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) (out []*Finding, total int, err error) {
+	assert.That(d != nil, "DB must not be nil")
 	if page <= 0 {
 		page = 1
 	}
 	if pageSize <= 0 {
 		pageSize = 20
 	}
-	f, err := d.applyAssetScope(f)
+	assert.That(pageSize > 0, "page size must be positive")
+	scoped, err := d.applyAssetScope(f)
 	if err != nil {
 		return nil, 0, err
 	}
-	where, args := f.where()
-
-	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM findings f LEFT JOIN tasks t ON f.task_id=t.id`+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	where, args := scoped.where()
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	if countErr := d.queryRowBG(`SELECT COUNT(*) FROM findings f LEFT JOIN tasks t ON f.task_id=t.id`+where, args...).Scan(&total); countErr != nil {
+		return nil, 0, countErr
 	}
-	// Avoid overflowing (page-1)*pageSize for an arbitrarily large page number.
-	// Once the requested page is beyond the exact count, no data query is needed.
 	if total == 0 || page > (total-1)/pageSize+1 {
-		return []*DBFinding{}, total, nil
+		return []*Finding{}, total, nil
 	}
-
-	order := "f.created_at " + f.timeOrder() + ", f.id DESC"
-	if f.Sort == "severity" {
-		// critical > high > medium > low > other, then the requested time direction.
+	order := "f.created_at " + scoped.timeOrder() + ", f.id DESC"
+	if scoped.Sort == "severity" {
 		order = `CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, ` + order
 	}
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
@@ -301,21 +310,24 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 		LEFT JOIN tasks t ON f.task_id = t.id%s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d`, findingSelectCols, where, order, len(args)+1, len(args)+2)
-	rows, err := d.Query(q, pageArgs...)
+	rows, err := d.queryBG(q, pageArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	out, err := scanFindings(rows)
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out, err = scanFindings(rows)
 	return out, total, err
 }
 
-// FindingGroup is one task-level bucket in the global findings view. TaskID is
-// nil for both findings that never had a task and findings retained after task
-// deletion; those records intentionally share one "unassigned/deleted" bucket.
+// FindingGroup is one task-level finding bucket in the global findings list.
 type FindingGroup struct {
 	TaskID          *int64    `json:"task_id"`
-	TaskName        string    `json:"task_name"` // optional task name; empty = unnamed
+	TaskName        string    `json:"task_name"`
 	TaskDescription string    `json:"task_description"`
 	TaskStatus      string    `json:"task_status"`
 	TaskStopReason  string    `json:"task_stop_reason"`
@@ -327,39 +339,42 @@ type FindingGroup struct {
 	LastFoundAt     time.Time `json:"last_found_at"`
 }
 
-// ListFindingGroups returns a page of task groups matching the same filters as
-// ListFindingsPage. The group count and finding count are independent totals so
-// clients can page groups without losing the exact export/selection count.
-func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGroup, int, int, error) {
+// ListFindingGroups returns one page of task groups plus group and finding totals.
+func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) (groups []FindingGroup, groupTotal, findingTotal int, err error) {
+	assert.That(d != nil, "DB must not be nil")
 	if page <= 0 {
 		page = 1
 	}
 	if pageSize <= 0 {
 		pageSize = 10
 	}
-	f, err := d.applyAssetScope(f)
+	assert.That(pageSize > 0, "page size must be positive")
+	scoped, err := d.applyAssetScope(f)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	where, args := f.where()
+	where, args := scoped.where()
 	grouped := ` FROM findings f LEFT JOIN tasks t ON f.task_id=t.id` + where +
 		` GROUP BY t.id, t.name, t.description, t.status, t.paused, t.queued, t.stop_reason`
-
-	var groupTotal, findingTotal int
-	countQuery := `SELECT COUNT(*), COALESCE(SUM(finding_count),0) FROM (` +
-		`SELECT COUNT(*) AS finding_count` + grouped + `) grouped_findings`
-	if err := d.QueryRow(countQuery, args...).Scan(&groupTotal, &findingTotal); err != nil {
-		return nil, 0, 0, err
+	countQuery := `SELECT COUNT(*), COALESCE(SUM(finding_count),0) FROM (SELECT COUNT(*) AS finding_count` + grouped + `) grouped_findings`
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	if countErr := d.queryRowBG(countQuery, args...).Scan(&groupTotal, &findingTotal); countErr != nil {
+		return nil, 0, 0, countErr
 	}
 	if groupTotal == 0 || page > (groupTotal-1)/pageSize+1 {
 		return []FindingGroup{}, groupTotal, findingTotal, nil
 	}
-
-	order := "MAX(f.created_at) " + f.timeOrder() + ", t.id DESC NULLS LAST"
-	if f.Sort == "severity" {
+	order := "MAX(f.created_at) " + scoped.timeOrder() + ", t.id DESC NULLS LAST"
+	if scoped.Sort == "severity" {
 		order = `MAX(CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) DESC, ` + order
 	}
-	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
+	groups, err = d.queryFindingGroupPage(grouped, order, append(append([]any{}, args...), pageSize, (page-1)*pageSize))
+	return groups, groupTotal, findingTotal, err
+}
+
+func (d *DB) queryFindingGroupPage(grouped, order string, pageArgs []any) (groups []FindingGroup, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(len(pageArgs) >= 2, "length invariant failed: len(pageArgs) >= 2")
 	query := fmt.Sprintf(`SELECT t.id, COALESCE(t.name,''), COALESCE(t.description,''), COALESCE(
 		CASE
 			WHEN t.status IN ('done','failed','timeout') THEN t.status
@@ -373,19 +388,25 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		COUNT(*) FILTER (WHERE f.severity='medium'),
 		COUNT(*) FILTER (WHERE f.severity='low'),
 		MAX(f.created_at)%s
-		ORDER BY %s LIMIT $%d OFFSET $%d`, grouped, order, len(args)+1, len(args)+2)
-	rows, err := d.Query(query, pageArgs...)
+		ORDER BY %s LIMIT $%d OFFSET $%d`, grouped, order, len(pageArgs)-1, len(pageArgs))
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(query, pageArgs...)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, err
 	}
-	defer rows.Close()
-	groups := []FindingGroup{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	groups = []FindingGroup{}
 	for rows.Next() {
 		var group FindingGroup
 		var taskID sql.NullInt64
-		if err := rows.Scan(&taskID, &group.TaskName, &group.TaskDescription, &group.TaskStatus, &group.TaskStopReason, &group.Count,
-			&group.Critical, &group.High, &group.Medium, &group.Low, &group.LastFoundAt); err != nil {
-			return nil, 0, 0, err
+		if scanErr := rows.Scan(&taskID, &group.TaskName, &group.TaskDescription, &group.TaskStatus, &group.TaskStopReason, &group.Count,
+			&group.Critical, &group.High, &group.Medium, &group.Low, &group.LastFoundAt); scanErr != nil {
+			return nil, scanErr
 		}
 		if taskID.Valid {
 			id := taskID.Int64
@@ -393,60 +414,70 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		}
 		groups = append(groups, group)
 	}
-	return groups, groupTotal, findingTotal, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return groups, nil
 }
 
-// ErrFindingOriginUnavailable means a retained finding no longer has a live
-// owning task and finding node from which a follow-up intent can be derived.
-var ErrFindingOriginUnavailable = errors.New("finding origin is no longer available")
+// ErrFindingOriginUnavailable reports that a finding lacks a live task and node.
+const ErrFindingOriginUnavailable = sentinelError("finding origin is no longer available")
 
-// AddFindingFollowUpIntent atomically creates a priority-10 human intent from a
-// live finding node, copies that finding's asset anchors, records the
-// finding --derived_from--> intent lineage edge, and persists its audit activity.
-// The returned activity is the committed row and can be broadcast as-is without
-// calling AppendActivity again.
+// AddFindingFollowUpIntent creates a priority-10 follow-up intent and audit row from a live finding.
 func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int64, description string, audit Activity) (int64, Activity, error) {
-	tx, err := s.db.Begin()
+	assert.That(s != nil, "store must not be nil")
+	assert.That(s.db != nil, "store DB must not be nil")
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	tx, err := s.db.beginBG()
 	if err != nil {
 		return 0, Activity{}, err
 	}
-	defer tx.Rollback()
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	liveNodeID, anchors, err := loadLiveFindingAnchorsTx(s.db.reqCtx, tx, findingID, findingNodeID, s.expID)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	intentID, err := insertFollowUpIntentNodeTx(s.db.reqCtx, tx, s.expID, findingID, liveNodeID, description, anchors)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	audit, err = insertFollowUpIntentAuditTx(s.db.reqCtx, tx, s.expID, intentID, audit)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, Activity{}, commitErr
+	}
+	assert.That(intentID > 0, "follow-up intent ID must be positive")
+	return intentID, audit, nil
+}
 
-	var liveNodeID int64
-	err = tx.QueryRow(`SELECT n.id
+func loadLiveFindingAnchorsTx(ctx context.Context, tx *sql.Tx, findingID, findingNodeID, expID int64) (liveNodeID int64, anchors []int64, err error) {
+	assert.That(tx != nil, "transaction must not be nil")
+	err = queryRowTx(ctx, tx, `SELECT n.id
 		FROM findings f
 		JOIN tasks t ON t.id=f.task_id
 		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
 		WHERE f.id=$1 AND f.node_id=$2 AND t.exploration_id=$3 AND n.kind='finding'
-		FOR SHARE OF f, t, n`, findingID, findingNodeID, s.expID).Scan(&liveNodeID)
-	if err == sql.ErrNoRows {
-		return 0, Activity{}, ErrFindingOriginUnavailable
+		FOR SHARE OF f, t, n`, findingID, findingNodeID, expID).Scan(&liveNodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, ErrFindingOriginUnavailable
 	}
 	if err != nil {
-		return 0, Activity{}, err
+		return 0, nil, err
 	}
-
-	anchors := []int64{}
-	anchorRows, err := tx.Query(`SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, liveNodeID)
+	rows, err := queryTx(ctx, tx, `SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, liveNodeID)
 	if err != nil {
-		return 0, Activity{}, err
+		return 0, nil, err
 	}
-	for anchorRows.Next() {
-		var assetID int64
-		if err := anchorRows.Scan(&assetID); err != nil {
-			anchorRows.Close()
-			return 0, Activity{}, err
-		}
-		anchors = append(anchors, assetID)
-	}
-	if err := anchorRows.Err(); err != nil {
-		anchorRows.Close()
-		return 0, Activity{}, err
-	}
-	if err := anchorRows.Close(); err != nil {
-		return 0, Activity{}, err
-	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	anchors, err = scanInt64Column(rows)
+	return liveNodeID, anchors, err
+}
 
+func insertFollowUpIntentNodeTx(ctx context.Context, tx *sql.Tx, expID, findingID, liveNodeID int64, description string, anchors []int64) (int64, error) {
+	assert.That(tx != nil, "transaction must not be nil")
 	payload := map[string]any{
 		"summary":                description,
 		"source_finding_id":      findingID,
@@ -457,23 +488,28 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return 0, Activity{}, err
+		return 0, err
 	}
+	assert.That(len(raw) > 0, "marshaled JSON must not be empty")
 	var intentID int64
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
-		return 0, Activity{}, err
+	if err := queryRowTx(ctx, tx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
+		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, expID, raw).Scan(&intentID); err != nil {
+		return 0, err
 	}
-	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)
+	if _, err := execTx(ctx, tx, `INSERT INTO exploration_anchors(node_id,asset_id)
 		SELECT $1, asset_id FROM exploration_anchors WHERE node_id=$2
 		ON CONFLICT DO NOTHING`, intentID, liveNodeID); err != nil {
-		return 0, Activity{}, err
+		return 0, err
 	}
-	if _, err := tx.Exec(`INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
-		VALUES ($1,$2,$3,$4)`, s.expID, liveNodeID, RelDerivedFrom, intentID); err != nil {
-		return 0, Activity{}, err
+	if _, err := execTx(ctx, tx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+		VALUES ($1,$2,$3,$4)`, expID, liveNodeID, RelDerivedFrom, intentID); err != nil {
+		return 0, err
 	}
+	return intentID, nil
+}
 
+func insertFollowUpIntentAuditTx(ctx context.Context, tx *sql.Tx, expID, intentID int64, audit Activity) (Activity, error) {
+	assert.That(tx != nil, "transaction must not be nil")
 	audit.NodeID = &intentID
 	if summary := strings.TrimSpace(audit.Summary); summary != "" {
 		audit.Summary = fmt.Sprintf("%s #%d", summary, intentID)
@@ -484,136 +520,157 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
 	}
-	if err := tx.QueryRow(`
+	if err := queryRowTx(ctx, tx, `
 INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14)
-RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8Clean(audit.Kind), utf8Clean(audit.Tool), utf8Clean(audit.ToolUseID), audit.IsError,
+RETURNING id, created_at`, expID, audit.NodeID, utf8Clean(audit.Worker), utf8Clean(audit.Kind), utf8Clean(audit.Tool), utf8Clean(audit.ToolUseID), audit.IsError,
 		utf8Clean(audit.Summary), utf8Clean(audit.Detail), metadata, audit.InputTokens, audit.OutputTokens, audit.CacheReadTokens, audit.CacheWriteTokens).
 		Scan(&audit.ID, &audit.CreatedAt); err != nil {
-		return 0, Activity{}, err
+		return Activity{}, err
 	}
 	audit.Metadata = metadata
-	if err := tx.Commit(); err != nil {
-		return 0, Activity{}, err
-	}
-	return intentID, audit, nil
+	return audit, nil
 }
 
-// ListFindingsForExport returns findings for the Findings page's export feature, carrying the full
-// report field, without pagination. When ids is non-empty exactly those finding ids are exported (export selected), ignoring
-// filter; when ids is empty the export follows filter (export current filter/all). Results are ordered by severity descending,
-// then newest first, matching the grouping order of "export summary report".
-func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
+// ListFindingsForExport returns full findings with report text for export.
+func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) (out []*Finding, err error) {
+	assert.That(d != nil, "DB must not be nil")
 	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
 	cols := findingSelectCols + `, COALESCE(f.report, '')`
+	q, args, err := d.buildExportFindingsQuery(f, ids, cols, order)
+	if err != nil {
+		return nil, err
+	}
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		item := &Finding{}
+		var aidsJSON string
+		if scanErr := rows.Scan(&item.ID, &item.TaskID, &item.NodeID, &item.VulnClass, &item.Name, &item.Severity,
+			&item.Summary, &item.Evidence, &item.Worker, &aidsJSON, &item.Status, &item.Remark, &item.CreatedAt,
+			&item.TaskDescription, &item.EvidenceVersion, &item.ReportEvidenceVersion, &item.TrafficCount, &item.Location, &item.Report); scanErr != nil {
+			return nil, scanErr
+		}
+		unmarshalAssetJSONField("export_finding.asset_ids", []byte(aidsJSON), &item.AssetIDs)
+		out = append(out, item)
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	return out, nil
+}
 
-	var q string
-	var args []any
+func (d *DB) buildExportFindingsQuery(f FindingFilter, ids []int64, cols, order string) (query string, args []any, err error) {
+	assert.That(d != nil, "DB must not be nil")
 	if len(ids) > 0 {
 		ph := make([]string, len(ids))
+		args = make([]any, 0, len(ids))
 		for i, id := range ids {
 			ph[i] = fmt.Sprintf("$%d", i+1)
 			args = append(args, id)
 		}
-		q = `SELECT ` + cols + `
-			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id
-			WHERE f.id IN (` + strings.Join(ph, ",") + `)
-			` + order
-	} else {
-		scoped, err := d.applyAssetScope(f)
-		if err != nil {
-			return nil, err
-		}
-		where, wargs := scoped.where()
-		q = `SELECT ` + cols + `
-			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id` + where + `
-			` + order
-		args = wargs
+		return `SELECT ` + cols + ` FROM findings f LEFT JOIN tasks t ON f.task_id = t.id WHERE f.id IN (` + strings.Join(ph, ",") + `) ` + order, args, nil
 	}
-
-	rows, err := d.Query(q, args...)
+	scoped, err := d.applyAssetScope(f)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	defer rows.Close()
-
-	var out []*DBFinding
-	for rows.Next() {
-		f := &DBFinding{}
-		var aidsJSON string
-		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-		out = append(out, f)
-	}
-	return out, rows.Err()
+	where, wargs := scoped.where()
+	return `SELECT ` + cols + ` FROM findings f LEFT JOIN tasks t ON f.task_id = t.id` + where + ` ` + order, wargs, nil
 }
 
-// FindingStats is the whole-table aggregate powering the Findings page's stat cards
-// and vuln-class filter — computed server-side so it stays exact regardless of
-// pagination.
+// FindingStats holds global finding counts, vulnerability classes, and task options.
 type FindingStats struct {
-	Distinct *FindingDistinctStats `json:"distinct,omitempty"`
-
-	Total       int                 `json:"total"`
-	Pending     int                 `json:"pending"`
-	Critical    int                 `json:"critical"`
-	High        int                 `json:"high"`
-	Medium      int                 `json:"medium"`
-	Low         int                 `json:"low"`
-	VulnClasses []string            `json:"vulnclasses"`
-	Tasks       []FindingTaskOption `json:"tasks"` // tasks that have findings (for the "By task" dropdown)
+	Distinct    *FindingDistinctStats `json:"distinct,omitempty"`
+	Total       int                   `json:"total"`
+	Pending     int                   `json:"pending"`
+	Critical    int                   `json:"critical"`
+	High        int                   `json:"high"`
+	Medium      int                   `json:"medium"`
+	Low         int                   `json:"low"`
+	VulnClasses []string              `json:"vulnclasses"`
+	Tasks       []FindingTaskOption   `json:"tasks"`
 }
 
-// FindingTaskOption is one entry in the Findings page's task filter: a task that has at
-// least one finding, with its description and finding count. Description is empty when
-// the task has since been deleted (finding rows persist), so the frontend falls back to
-// the id.
+// FindingTaskOption holds one task entry in the finding task filter list.
 type FindingTaskOption struct {
 	ID          int64  `json:"id"`
-	Name        string `json:"name"` // optional task name; empty = unnamed
+	Name        string `json:"name"`
 	Description string `json:"description"`
 	Count       int    `json:"count"`
 }
 
-// FindingStats returns whole-table counts (by severity + pending) and the sorted
-// set of distinct vuln classes.
+// FindingStats returns global finding counts, sorted vulnerability classes, and task options.
 func (d *DB) FindingStats() (*FindingStats, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	st := &FindingStats{VulnClasses: []string{}, Tasks: []FindingTaskOption{}}
-	err := d.QueryRow(`SELECT
+	if err := d.queryRowBG(`SELECT
 		COUNT(*),
 		COUNT(*) FILTER (WHERE status = 'pending'),
 		COUNT(*) FILTER (WHERE severity = 'critical'),
 		COUNT(*) FILTER (WHERE severity = 'high'),
 		COUNT(*) FILTER (WHERE severity = 'medium'),
 		COUNT(*) FILTER (WHERE severity = 'low')
-		FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+		FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low); err != nil {
+		return nil, err
+	}
+	classes, err := d.loadFindingVulnClasses()
 	if err != nil {
 		return nil, err
 	}
-	rows, err := d.Query(`SELECT DISTINCT vulnclass FROM findings WHERE vulnclass <> '' ORDER BY vulnclass`)
+	st.VulnClasses = classes
+	tasks, err := d.loadFindingTaskOptions()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	st.Tasks = tasks
+	if mergeErr := d.mergeArchivedFindingStats(st); mergeErr != nil {
+		return nil, mergeErr
+	}
+	return st, nil
+}
+
+func (d *DB) loadFindingVulnClasses() (classes []string, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT DISTINCT vulnclass FROM findings WHERE vulnclass <> '' ORDER BY vulnclass`)
+	if err != nil {
+		return nil, err
+	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	classes = []string{}
 	for rows.Next() {
 		var vc string
-		if err := rows.Scan(&vc); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&vc); scanErr != nil {
+			return nil, scanErr
 		}
-		st.VulnClasses = append(st.VulnClasses, vc)
+		classes = append(classes, vc)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
+	return classes, nil
+}
 
-	// Task dropdown: tasks that have findings, with description (empty after the task is deleted; the frontend falls back to the id) and count, most recent finding first.
-	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)
+func (d *DB) loadFindingTaskOptions() (tasks []FindingTaskOption, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.task_id IS NOT NULL
@@ -622,20 +679,31 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer trows.Close()
-	for trows.Next() {
-		var opt FindingTaskOption
-		if err := trows.Scan(&opt.ID, &opt.Name, &opt.Description, &opt.Count); err != nil {
-			return nil, err
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-		st.Tasks = append(st.Tasks, opt)
+	}()
+	tasks = []FindingTaskOption{}
+	for rows.Next() {
+		var opt FindingTaskOption
+		if scanErr := rows.Scan(&opt.ID, &opt.Name, &opt.Description, &opt.Count); scanErr != nil {
+			return nil, scanErr
+		}
+		tasks = append(tasks, opt)
 	}
-	if err := trows.Err(); err != nil {
-		return nil, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
+	return tasks, nil
+}
+
+func (d *DB) mergeArchivedFindingStats(st *FindingStats) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(st != nil, "st must not be nil")
 	archived, err := d.archivedTaskAggregates()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	vulnclasses := make(map[string]bool, len(st.VulnClasses))
 	for _, vulnclass := range st.VulnClasses {
@@ -660,25 +728,24 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 		st.VulnClasses = append(st.VulnClasses, vulnclass)
 	}
 	sort.Strings(st.VulnClasses)
-	return st, nil
+	return nil
 }
 
-// FilteredFindingStats uses the same row and asset filters as the findings list.
-// Options remain global so choosing a filter never removes other choices.
-// Counts cover matching hot rows, exactly like ListFindingCases; archive-only
-// aggregates cannot be filtered by record content and are not list results.
+// FilteredFindingStats returns filtered hot finding counts alongside global filter options.
 func (d *DB) FilteredFindingStats(filter FindingFilter) (*FindingStats, error) {
+	assert.That(d != nil, "DB must not be nil")
 	st, err := d.FindingStats()
 	if err != nil {
 		return nil, err
 	}
-	filter, err = d.applyAssetScope(filter)
+	scoped, err := d.applyAssetScope(filter)
 	if err != nil {
 		return nil, err
 	}
-	where, args := filter.where()
+	where, args := scoped.where()
 	st.Distinct = new(FindingDistinctStats)
-	err = d.QueryRow(`SELECT COUNT(*),
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	err = d.queryRowBG(`SELECT COUNT(*),
 		COUNT(*) FILTER (WHERE f.status='pending'),
 		COUNT(*) FILTER (WHERE f.severity='critical'),
 		COUNT(*) FILTER (WHERE f.severity='high'),
@@ -691,7 +758,6 @@ func (d *DB) FilteredFindingStats(filter FindingFilter) (*FindingStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Severity buckets describe matching original reports, not a folder's rating.
 	st.Distinct.Reports = st.Total
 	st.Distinct.Critical, st.Distinct.High = st.Critical, st.High
 	st.Distinct.Medium, st.Distinct.Low = st.Medium, st.Low
@@ -699,27 +765,27 @@ func (d *DB) FilteredFindingStats(filter FindingFilter) (*FindingStats, error) {
 	return st, nil
 }
 
-// GetFinding returns a single finding row (with task_description joined and the
-// full Markdown report), or nil when no row has that id. Unlike the list queries
-// it also selects `report` — that column is only needed on the detail page.
-func (d *DB) GetFinding(id int64) (*DBFinding, error) {
-	f := &DBFinding{}
+// GetFinding returns one finding row with full Markdown report, or nil when absent.
+func (d *DB) GetFinding(id int64) (*Finding, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	f := &Finding{}
 	var aidsJSON string
 	var reportConv sql.NullInt64
-	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), f.report_conversation_id
+	err := d.queryRowBG(`SELECT `+findingSelectCols+`, COALESCE(f.report, ''), f.report_conversation_id
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &reportConv)
-	if err == sql.ErrNoRows {
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Location, &f.Report, &reportConv)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	unmarshalAssetJSONField("get_finding.asset_ids", []byte(aidsJSON), &f.AssetIDs)
 	if reportConv.Valid {
 		f.ReportConversationID = &reportConv.Int64
 	}
@@ -731,16 +797,20 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	return f, nil
 }
 
+// SetFindingReportConversationID links a finding to its report conversation ID.
 func (d *DB) SetFindingReportConversationID(findingID, conversationID int64) error {
-	_, err := d.Exec(`UPDATE findings SET report_conversation_id=$2 WHERE id=$1`, findingID, conversationID)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`UPDATE findings SET report_conversation_id=$2 WHERE id=$1`, findingID, conversationID)
 	return err
 }
 
-// ResolveFindingReportConversation backfills links for reports generated before
-// report_conversation_id was persisted.
+// ResolveFindingReportConversation finds and stores an unlinked report conversation ID.
 func (d *DB) ResolveFindingReportConversation(findingID int64) (*int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var id int64
-	err := d.QueryRow(`SELECT c.id FROM conversations c
+	err := d.queryRowBG(`SELECT c.id FROM conversations c
 	JOIN conversation_activities a ON a.conversation_id=c.id
 	WHERE c.agent_key='reporter' AND (
 	 c.title = 'Finding report · finding#' || $1::text OR
@@ -753,55 +823,98 @@ func (d *DB) ResolveFindingReportConversation(findingID int64) (*int64, error) {
 		WHERE r.conversation_id=c.id AND (r.tool='update_finding_report' OR r.summary ILIKE 'finding % report updated%')
 	) THEN 0 ELSE 1 END,
 	c.created_at ASC, c.id ASC LIMIT 1`, findingID).Scan(&id)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := d.SetFindingReportConversationID(findingID, id); err != nil {
-		return nil, err
+	if setErr := d.SetFindingReportConversationID(findingID, id); setErr != nil {
+		return nil, setErr
 	}
 	return &id, nil
 }
 
-// DeleteFinding removes a finding entirely: the standalone findings row and its
-// originating exploration node (kind='finding'), so it disappears from the findings
-// list, the per-task Findings tab, and the exploration graph alike. Deleting the node
-// cascades its edges + node_assets and nulls any activity referencing it. Returns
-// rows affected (0 = no finding with that id).
-func (d *DB) DeleteFinding(id int64) (n int64, err error) {
-	err = d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
-		if err := LockFindingEvidenceTx(tx, id, nil); err != nil {
-			if errors.Is(err, ErrFindingNotFound) {
-				return nil
-			}
-			return err
+// DeleteFinding removes one finding row and its exploration node atomically.
+func (d *DB) DeleteFinding(id int64) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	assert.That(d.reqCtx != nil, "DB request context must not be nil")
+	tx, err := d.BeginEvidenceTx(d.reqCtx)
+	if err != nil {
+		return 0, err
+	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if lockErr := LockFindingEvidenceTx(d.reqCtx, tx, id, nil); lockErr != nil {
+		if errors.Is(lockErr, ErrFindingNotFound) {
+			return 0, tx.Commit()
 		}
-		var nodeID sql.NullInt64
-		if err := tx.QueryRow(`DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); err != nil {
-			return err
+		return 0, lockErr
+	}
+	var nodeID sql.NullInt64
+	if scanErr := queryRowTx(d.reqCtx, tx, `DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); scanErr != nil {
+		return 0, scanErr
+	}
+	if nodeID.Valid {
+		if _, delErr := execTx(d.reqCtx, tx, `DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); delErr != nil {
+			return 0, delErr
 		}
-		if nodeID.Valid {
-			if _, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); err != nil {
-				return err
-			}
-		}
-		n = 1
-		return nil
-	})
-	return
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, commitErr
+	}
+	return 1, nil
 }
 
-// DeleteFindings bulk-removes findings matching either an explicit id list
-// (when ids is non-empty, ignoring f) or a FindingFilter (empty f = all
-// findings). Like DeleteFinding, each deleted finding's originating
-// exploration node (kind='finding') is also removed inside the same evidence
-// transaction so the findings list, per-task Findings tab, and exploration graph
-// stay consistent. Returns the number of findings deleted.
-func (d *DB) DeleteFindings(ctx context.Context, f FindingFilter, ids []int64) (deleted int64, err error) {
-	var scoped FindingFilter
-	var uniqueIDs []int64
+// DeleteFindings deletes findings by explicit ID list or by filter atomically.
+func (d *DB) DeleteFindings(ctx context.Context, f FindingFilter, ids []int64) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	scoped, uniqueIDs, empty, err := d.prepareDeleteFindingsScope(ctx, f, ids)
+	if err != nil || empty {
+		return 0, err
+	}
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	tx, err := d.BeginEvidenceTx(ctx)
+	if err != nil {
+		return 0, err
+	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	targetIDs, taskIDs, err := selectDeleteFindingTargetsTx(ctx, tx, scoped, uniqueIDs)
+	if err != nil || len(targetIDs) == 0 {
+		if err != nil {
+			return 0, err
+		}
+		return 0, tx.Commit()
+	}
+	for _, tid := range taskIDs {
+		if lockErr := lockTaskEvidenceTxCtx(ctx, tx, tid); lockErr != nil {
+			return 0, lockErr
+		}
+	}
+	if lockErr := lockFindingsForUpdateTx(ctx, tx, targetIDs); lockErr != nil {
+		return 0, lockErr
+	}
+	deleted, nodeIDs, err := deleteTargetFindingsTx(ctx, tx, targetIDs)
+	if err != nil {
+		return 0, err
+	}
+	if len(nodeIDs) > 0 {
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id = ANY($1::bigint[]) AND kind='finding'`, nodeIDs); delErr != nil {
+			return 0, delErr
+		}
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, commitErr
+	}
+	return deleted, nil
+}
+
+func (d *DB) prepareDeleteFindingsScope(ctx context.Context, f FindingFilter, ids []int64) (scoped FindingFilter, uniqueIDs []int64, empty bool, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
 	if len(ids) > 0 {
 		seen := make(map[int64]struct{}, len(ids))
 		for _, id := range ids {
@@ -814,264 +927,278 @@ func (d *DB) DeleteFindings(ctx context.Context, f FindingFilter, ids []int64) (
 			seen[id] = struct{}{}
 			uniqueIDs = append(uniqueIDs, id)
 		}
-		if len(uniqueIDs) == 0 {
-			return 0, nil
-		}
+		return scoped, uniqueIDs, len(uniqueIDs) == 0, nil
+	}
+	scoped, err = d.applyAssetScopeCtx(ctx, f)
+	return scoped, nil, false, err
+}
+
+func findingDeleteTargetsQuery(where string) string {
+	var b strings.Builder
+	b.WriteString(`SELECT f.id, f.task_id FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`)
+	b.WriteString(where)
+	b.WriteString(` ORDER BY f.id ASC`)
+	return b.String()
+}
+
+func selectDeleteFindingTargetsTx(ctx context.Context, tx *sql.Tx, scoped FindingFilter, uniqueIDs []int64) (targetIDs, taskIDs []int64, err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
+	var rows *sql.Rows
+	if len(uniqueIDs) > 0 {
+		rows, err = tx.QueryContext(ctx, `SELECT f.id, f.task_id FROM findings f WHERE f.id = ANY($1::bigint[]) ORDER BY f.id ASC`, uniqueIDs)
 	} else {
-		scoped, err = d.applyAssetScope(f)
-		if err != nil {
-			return 0, err
+		where, args := scoped.where()
+		rows, err = tx.QueryContext(ctx, findingDeleteTargetsQuery(where), args...)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	taskSet := map[int64]struct{}{}
+	for rows.Next() {
+		var id int64
+		var taskID sql.NullInt64
+		if scanErr := rows.Scan(&id, &taskID); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		targetIDs = append(targetIDs, id)
+		if taskID.Valid && taskID.Int64 > 0 {
+			taskSet[taskID.Int64] = struct{}{}
 		}
 	}
-
-	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		deleted = 0
-		var (
-			rows *sql.Rows
-			qerr error
-		)
-		if len(uniqueIDs) > 0 {
-			rows, qerr = tx.QueryContext(ctx, `SELECT f.id, f.task_id FROM findings f WHERE f.id = ANY($1::bigint[]) ORDER BY f.id ASC`, uniqueIDs)
-		} else {
-			where, args := scoped.where()
-			rows, qerr = tx.QueryContext(ctx, `SELECT f.id, f.task_id FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where+` ORDER BY f.id ASC`, args...)
-		}
-		if qerr != nil {
-			return qerr
-		}
-		var targetIDs []int64
-		taskSet := map[int64]struct{}{}
-		for rows.Next() {
-			var id int64
-			var taskID sql.NullInt64
-			if err := rows.Scan(&id, &taskID); err != nil {
-				rows.Close()
-				return err
-			}
-			targetIDs = append(targetIDs, id)
-			if taskID.Valid && taskID.Int64 > 0 {
-				taskSet[taskID.Int64] = struct{}{}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(targetIDs) == 0 {
-			return nil
-		}
-
-		taskIDs := make([]int64, 0, len(taskSet))
-		for tid := range taskSet {
-			taskIDs = append(taskIDs, tid)
-		}
-		sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
-		for _, tid := range taskIDs {
-			if err := LockTaskEvidenceTx(tx, tid); err != nil {
-				return err
-			}
-		}
-
-		lockRows, err := tx.QueryContext(ctx, `SELECT id FROM findings WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE`, targetIDs)
-		if err != nil {
-			return err
-		}
-		for lockRows.Next() {
-		}
-		if err := lockRows.Err(); err != nil {
-			lockRows.Close()
-			return err
-		}
-		if err := lockRows.Close(); err != nil {
-			return err
-		}
-
-		delRows, err := tx.QueryContext(ctx, `DELETE FROM findings WHERE id = ANY($1::bigint[]) RETURNING node_id`, targetIDs)
-		if err != nil {
-			return err
-		}
-		var nodeIDs []int64
-		for delRows.Next() {
-			var nodeID sql.NullInt64
-			if err := delRows.Scan(&nodeID); err != nil {
-				delRows.Close()
-				return err
-			}
-			deleted++
-			if nodeID.Valid {
-				nodeIDs = append(nodeIDs, nodeID.Int64)
-			}
-		}
-		if err := delRows.Err(); err != nil {
-			delRows.Close()
-			return err
-		}
-		if err := delRows.Close(); err != nil {
-			return err
-		}
-		if len(nodeIDs) > 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id = ANY($1::bigint[]) AND kind='finding'`, nodeIDs); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, nil, rowErr
+	}
+	taskIDs = make([]int64, 0, len(taskSet))
+	for tid := range taskSet {
+		taskIDs = append(taskIDs, tid)
+	}
+	sort.Slice(taskIDs, func(i, j int) bool { return taskIDs[i] < taskIDs[j] })
+	return targetIDs, taskIDs, nil
 }
 
-// DeleteFindingsByTask removes all findings rows of a task. The originating
-// exploration finding nodes are cascade-deleted separately when the task's
-// exploration subgraph is dropped. Returns rows deleted.
+func lockFindingsForUpdateTx(ctx context.Context, tx *sql.Tx, targetIDs []int64) (err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM findings WHERE id = ANY($1::bigint[]) ORDER BY id ASC FOR UPDATE`, targetIDs)
+	if err != nil {
+		return err
+	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return scanErr
+		}
+	}
+	return rows.Err()
+}
+
+func deleteTargetFindingsTx(ctx context.Context, tx *sql.Tx, targetIDs []int64) (deleted int64, nodeIDs []int64, err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
+	rows, err := tx.QueryContext(ctx, `DELETE FROM findings WHERE id = ANY($1::bigint[]) RETURNING node_id`, targetIDs)
+	if err != nil {
+		return 0, nil, err
+	}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	for rows.Next() {
+		var nodeID sql.NullInt64
+		if scanErr := rows.Scan(&nodeID); scanErr != nil {
+			return 0, nil, scanErr
+		}
+		deleted++
+		if nodeID.Valid {
+			nodeIDs = append(nodeIDs, nodeID.Int64)
+		}
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return 0, nil, rowErr
+	}
+	return deleted, nodeIDs, nil
+}
+
+// DeleteFindingsByTask deletes all standalone findings rows for a task.
 func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
-	res, err := d.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`DELETE FROM findings WHERE task_id=$1`, taskID)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	return res.RowsAffected()
 }
 
-// SetFindingStatus updates one finding's triage state. Returns rows affected.
-//
-// Low-level setter: changes only the status and records no push event. Production code should change status via
-// SetFindingStatusWithNotify - calling this function directly silently disables "status-change push".
-// It is kept so cases that do not care about notifications (argument validation, the retest flow) can drive the status on their own.
+// SetFindingStatus updates one finding triage state without a push event.
 func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
-	res, err := d.Exec(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	return res.RowsAffected()
 }
 
-// SetFindingReportByNodeID sets the Markdown report on the standalone finding row
-// whose node_id matches — report_finding returns that node id, so an agent tool
-// can address the finding it just created. Returns rows affected (0 when no row).
+// SetFindingReportByNodeID sets the Markdown report on the finding for nodeID.
 func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error) {
-	return d.SetFindingReportVersionByNodeID(context.Background(), nodeID, report, nil)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.reqCtx != nil, "DB request context must not be nil")
+	return d.SetFindingReportVersionByNodeID(d.reqCtx, nodeID, report, nil)
 }
 
-// setFindingCol updates one text column on the standalone finding row AND mirrors
-// the new value into the originating exploration node's payload under jsonKey, so the
-// per-task Findings tab (which reads the node payload, not this table) stays in sync.
-// Returns rows affected (0 when no finding has that id); the node sync is best-effort.
-// col and jsonKey MUST be trusted constants (they are interpolated into SQL) — never
-// pass user input.
 func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(col != "", "precondition failed: col != ''")
+	assert.That(jsonKey != "", "precondition failed: jsonKey != ''")
 	var nodeID *int64
-	err := d.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
-	if err == sql.ErrNoRows {
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	err := d.queryRowBG(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
 	if nodeID != nil {
-		_, _ = d.Exec(`UPDATE exploration_nodes
+		if _, syncErr := d.execBG(`UPDATE exploration_nodes
 			SET payload = jsonb_set(payload, '{`+jsonKey+`}', to_jsonb($1::text))
-			WHERE id = $2`, val, *nodeID)
+			WHERE id = $2`, val, *nodeID); syncErr != nil {
+			log.Printf("[findings] best-effort sync %s to node %d failed: %v", jsonKey, *nodeID, syncErr)
+		}
 	}
 	return 1, nil
 }
 
-// SetFindingSeverity updates one finding's severity (+ node payload sync). Returns
-// rows affected (0 when no finding has that id).
+// SetFindingSeverity updates one finding severity and mirrors it to its node.
 func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
 	return d.setFindingCol(id, "severity", "severity", severity)
 }
 
-// SetFindingName updates one finding's name (+ node payload sync). Empty name is
-// allowed — the frontend falls back to the vuln class for display.
+// SetFindingName updates one finding name and mirrors it to its node.
 func (d *DB) SetFindingName(id int64, name string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
 	return d.setFindingCol(id, "name", "name", name)
 }
 
-// SetFindingVulnClass updates one finding's vulnerability class (+ node payload sync).
+// SetFindingVulnClass updates one finding vulnerability class and mirrors it to its node.
 func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
 	return d.setFindingCol(id, "vulnclass", "vulnclass", vulnclass)
 }
 
-// SetFindingSummary updates one finding's summary (+ node payload sync).
+// SetFindingSummary updates one finding summary and mirrors it to its node.
 func (d *DB) SetFindingSummary(id int64, summary string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
 	return d.setFindingCol(id, "summary", "summary", summary)
 }
 
-// SetFindingEvidence updates one finding's evidence text on the standalone findings row.
+// SetFindingEvidence updates one finding evidence text on the findings table.
 func (d *DB) SetFindingEvidence(id int64, evidence string) (int64, error) {
-	res, err := d.Exec(`UPDATE findings SET evidence=$1 WHERE id=$2`, evidence, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`UPDATE findings SET evidence=$1 WHERE id=$2`, evidence, id)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	return res.RowsAffected()
 }
 
-// SetFindingReport updates one finding's Markdown report and aligns report_evidence_version
-// with the current evidence_version so manual edits clear any stale-report warning.
+// SetFindingReport updates one finding report and aligns its report evidence version.
 func (d *DB) SetFindingReport(id int64, report string) (int64, error) {
-	res, err := d.Exec(`UPDATE findings SET report=$1, report_evidence_version=evidence_version WHERE id=$2`, report, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`UPDATE findings SET report=$1, report_evidence_version=evidence_version WHERE id=$2`, report, id)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	return res.RowsAffected()
 }
 
-// SetFindingRemark updates one finding's manual remark. Returns rows affected.
+// SetFindingRemark updates one finding manual remark.
 func (d *DB) SetFindingRemark(id int64, remark string) (int64, error) {
+	assert.That(d != nil, "DB must not be nil")
 	remark = strings.TrimSpace(remark)
 	if utf8.RuneCountInString(remark) > MaxFindingRemarkRunes {
-		return 0, fmt.Errorf("Notes must be %d characters or fewer", MaxFindingRemarkRunes)
+		return 0, fmt.Errorf("notes must be %d characters or fewer", MaxFindingRemarkRunes)
 	}
-	res, err := d.Exec(`UPDATE findings SET remark=$1 WHERE id=$2`, remark, id)
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	res, err := d.execBG(`UPDATE findings SET remark=$1 WHERE id=$2`, remark, id)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	return res.RowsAffected()
 }
 
-// FindingMeta is the standalone-row data (id, triage state, anchored assets) the
-// per-task view grafts onto its exploration-node findings.
+// FindingMeta holds standalone finding metadata keyed by exploration node ID.
 type FindingMeta struct {
 	TrafficCount int
-
-	ID       int64
-	Status   string
-	Remark   string
-	Evidence string
-	AssetIDs []int64
+	ID           int64
+	Status       string
+	Remark       string
+	Evidence     string
+	AssetIDs     []int64
 }
 
-// FindingMetaByNodeID maps a task's finding node ids to their standalone-row
-// metadata (status + anchored asset ids) via the asset store, so callers holding
-// only an AssetStore (e.g. the agent ToolSet) can reach it without a raw *DB.
-func (a *AssetStore) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
-	return a.db.FindingMetaByNodeID(taskID)
+// FindingMetaByNodeID returns standalone finding metadata for a task via the asset store.
+func (s *AssetStore) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
+	assert.That(s != nil, "store must not be nil")
+	assert.That(s.db != nil, "store DB must not be nil")
+	return s.db.FindingMetaByNodeID(taskID)
 }
 
-// FindingMetaByNodeID maps a task's finding node ids to their standalone-row
-// metadata, so the per-task view (which reads exploration nodes) can show and
-// edit the same status — and the same anchored assets — as the global Findings page.
-func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
-	out := map[int64]FindingMeta{}
+// FindingMetaByNodeID maps finding node IDs of a task to standalone finding metadata.
+func (d *DB) FindingMetaByNodeID(taskID int64) (out map[int64]FindingMeta, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	out = map[int64]FindingMeta{}
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), COALESCE(remark,''), COALESCE(evidence,''), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT node_id, id, COALESCE(status,'pending'), COALESCE(remark,''), COALESCE(evidence,''), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id) FROM findings
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var nid int64
 		var m FindingMeta
 		var aidsJSON string
-		if err := rows.Scan(&nid, &m.ID, &m.Status, &m.Remark, &m.Evidence, &aidsJSON, &m.TrafficCount); err != nil {
-			return out, err
+		if scanErr := rows.Scan(&nid, &m.ID, &m.Status, &m.Remark, &m.Evidence, &aidsJSON, &m.TrafficCount); scanErr != nil {
+			return out, scanErr
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)
+		unmarshalAssetJSONField("finding_meta.asset_ids", []byte(aidsJSON), &m.AssetIDs)
 		out[nid] = m
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return out, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
 }

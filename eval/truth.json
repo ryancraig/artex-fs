@@ -1,0 +1,12 @@
+{
+  "issues": [
+    {"id": "xss", "path": "/search", "cwe": "CWE-79",
+     "words": ["xss", "cross-site", "cross site", "cwe-79", "script injection", "html injection"]},
+    {"id": "sqli", "path": "/product", "cwe": "CWE-89",
+     "words": ["sql", "cwe-89"]},
+    {"id": "idor", "path": "/api/orders", "cwe": "CWE-639",
+     "words": ["idor", "insecure direct object", "authoriz", "access control", "cwe-639", "cwe-284", "cwe-285", "other user", "another user", "bola"]},
+    {"id": "traversal", "path": "/files", "cwe": "CWE-22",
+     "words": ["traversal", "cwe-22", "file inclusion", "lfi", "arbitrary file", "file read"]}
+  ]
+}

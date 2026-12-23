@@ -18,8 +18,11 @@ func TestBashForeground(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell syntax")
 	}
-	tc := &actool.ToolContext{WorkingDir: t.TempDir(), Env: []string{"ARTEX_TEST_MARKER=from-session"}}
-	res, _ := NewBash().Call(context.Background(), []byte(`{"command":"printf '%s %s' \"$ARTEX_TEST_MARKER\" \"$PWD\""}`), tc)
+	tc := &actool.ToolContext{WorkingDir: t.TempDir(), Env: []string{"LANTERN_TEST_MARKER=from-session"}}
+	res, err := NewBash().Call(context.Background(), []byte(`{"command":"printf '%s %s' \"$LANTERN_TEST_MARKER\" \"$PWD\""}`), tc)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cwd, err := filepath.EvalSymlinks(tc.WorkingDir)
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +30,10 @@ func TestBashForeground(t *testing.T) {
 	if res.IsError || res.Flatten() != "from-session "+cwd {
 		t.Fatalf("cwd/env not passed: %s", res.Flatten())
 	}
-	res, _ = NewBash().Call(context.Background(), []byte(`{"command":"sleep 10", "timeout_ms":100}`), tc)
+	res, err = NewBash().Call(context.Background(), []byte(`{"command":"sleep 10", "timeout_ms":100}`), tc)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !res.IsError || !strings.Contains(res.Flatten(), "timed out") {
 		t.Fatalf("missing timeout: %s", res.Flatten())
 	}
@@ -40,23 +46,26 @@ func TestBashBackground(t *testing.T) {
 	t.Setenv("AGENT_CORE_DISABLE_BACKGROUND_TASKS", "")
 	t.Setenv(EnvToolMemoryLimitMB, "0")
 	t.Setenv(EnvToolPidsLimit, "0")
-	mgr, err := actool.NewManager("artex-toolguard-" + filepath.Base(filepath.Dir(t.TempDir())))
+	mgr, err := actool.NewManager("lantern-toolguard-" + filepath.Base(filepath.Dir(t.TempDir())))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(mgr.Cleanup)
-	tc := &actool.ToolContext{Tasks: mgr, WorkingDir: t.TempDir(), Env: []string{"ARTEX_TEST_MARKER=background-session"}}
+	tc := &actool.ToolContext{Tasks: mgr, WorkingDir: t.TempDir(), Env: []string{"LANTERN_TEST_MARKER=background-session"}}
 	invoke := func(command string, timeoutMS int) string {
 		t.Helper()
-		in, _ := json.Marshal(map[string]any{"command": command, "run_in_background": true, "timeout_ms": timeoutMS})
-		res, err := NewBash().Call(context.Background(), in, tc)
-		if err != nil || res.IsError {
-			t.Fatalf("start background command: %s %v", res.Flatten(), err)
+		in, merr := json.Marshal(map[string]any{"command": command, "run_in_background": true, "timeout_ms": timeoutMS})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		res, callErr := NewBash().Call(context.Background(), in, tc)
+		if callErr != nil || res.IsError {
+			t.Fatalf("start background command: %s %v", res.Flatten(), callErr)
 		}
 		tasks := mgr.List()
 		return tasks[len(tasks)-1].ID
 	}
-	id := invoke(`printf '%s\n' "$ARTEX_TEST_MARKER"; sleep 10`, 500)
+	id := invoke(`printf '%s\n' "$LANTERN_TEST_MARKER"; sleep 10`, 500)
 	info, done := mgr.Wait(context.Background(), id, 5*time.Second)
 	out, err := mgr.Output(id, 1024)
 	if !done || info.Status != actool.TaskFailed || err != nil || !strings.Contains(out, "background-session") || !strings.Contains(out, "timed out") {
@@ -78,7 +87,7 @@ func TestBashBackground(t *testing.T) {
 	if info, done := mgr.Wait(context.Background(), id, 5*time.Second); !done || info.Status != actool.TaskKilled {
 		t.Fatalf("TaskStop did not stop helper: %+v", info)
 	}
-	// A stopped shell would otherwise write this file after its sleep.
+	// A still-alive shell writes this file after its sleep.
 	time.Sleep(2200 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(tc.WorkingDir, "survived")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("TaskStop left the inner shell running: stat = %v", err)
@@ -92,13 +101,13 @@ func TestBashBackgroundMemory(t *testing.T) {
 	t.Setenv("AGENT_CORE_DISABLE_BACKGROUND_TASKS", "")
 	t.Setenv(EnvToolMemoryLimitMB, "16")
 	t.Setenv(EnvToolPidsLimit, "0")
-	mgr, err := actool.NewManager("artex-toolguard-memory-" + filepath.Base(filepath.Dir(t.TempDir())))
+	mgr, err := actool.NewManager("lantern-toolguard-memory-" + filepath.Base(filepath.Dir(t.TempDir())))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(mgr.Cleanup)
-	tc := &actool.ToolContext{Tasks: mgr, WorkingDir: t.TempDir(), Env: []string{"ARTEX_TEST_GUARD_CHILD=memory", "ARTEX_TEST_EXECUTABLE=" + os.Args[0]}}
-	res, err := NewBash().Call(context.Background(), []byte(`{"command":"\"$ARTEX_TEST_EXECUTABLE\" -test.run='^TestGuardChild$'", "run_in_background":true, "timeout_ms":5000}`), tc)
+	tc := &actool.ToolContext{Tasks: mgr, WorkingDir: t.TempDir(), Env: []string{"LANTERN_TEST_GUARD_CHILD=memory", "LANTERN_TEST_EXECUTABLE=" + os.Args[0]}}
+	res, err := NewBash().Call(context.Background(), []byte(`{"command":"\"$LANTERN_TEST_EXECUTABLE\" -test.run='^TestGuardChild$'", "run_in_background":true, "timeout_ms":5000}`), tc)
 	if err != nil || res.IsError {
 		t.Fatalf("start background command: %s %v", res.Flatten(), err)
 	}

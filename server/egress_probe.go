@@ -1,11 +1,11 @@
 package server
 
-// egress_probe.go: connectivity probing for the global egress proxy.
+// egress_probe.go: connection probes for the global egress proxy.
 //
-// Saving settings.global_proxy only validates the format and sends no traffic at all, so a dead
-// proxy saves just fine. This file sends real probe requests: ① the exit IP when connecting
-// directly, ② the exit IP through this proxy. egressTarget decides where ② is sent; that is the
-// only decision this file has to make.
+// A save of settings.global_proxy checks only the format and sends no traffic, so
+// a dead proxy saves without an error. This file sends real probe requests: ① the
+// exit IP of a direct connection, ② the exit IP through this proxy. egressTarget
+// selects the address of ②. That is the only choice that this file makes.
 
 import (
 	"context"
@@ -19,47 +19,59 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/Autumn-27/artex/internal/httpidentity"
-	"github.com/Autumn-27/artex/traffic"
+	"log"
+
+	"github.com/infrashift/lantern/internal/httpidentity"
+	"github.com/infrashift/lantern/traffic"
 )
 
 const settingEgressProbeURL = "egress_probe_url"
 
-// defaultEgressProbes are tried in order, stopping at the first success; used when no custom address is set.
-var defaultEgressProbes = []string{
-	"https://api.ipify.org?format=json", // returns {"ip":"203.0.113.7"}
-	"https://ifconfig.me/ip",            // returns plain text 203.0.113.7
+// defaultEgressProbes gives the probe addresses for a manager without a custom
+// address. The probe tries them in order and stops at the first success.
+func defaultEgressProbes() []string {
+	return []string{
+		"https://api.ipify.org?format=json", // returns {"ip":"203.0.113.7"}
+		"https://ifconfig.me/ip",            // returns plain text 203.0.113.7
+	}
 }
 
+// EgressProbeURL gives the saved custom probe address, or "" if there is none.
 func (m *Manager) EgressProbeURL() string {
 	if m == nil || m.pg == nil {
 		return ""
 	}
-	raw, _, _ := m.pg.GetSetting(settingEgressProbeURL)
+	raw, _, err := m.pg.GetSetting(settingEgressProbeURL)
+	if err != nil {
+		log.Printf("[egress] read the probe url setting: %v", err)
+	}
 	return strings.TrimSpace(raw)
 }
 
-// egressProbes reads settings for every probe so saves take effect without a restart.
+// egressProbes reads the settings for each probe, so a save has an effect
+// without a restart.
 func (m *Manager) egressProbes() []string {
 	if raw := m.EgressProbeURL(); raw != "" {
 		return []string{raw}
 	}
-	return defaultEgressProbes
+	return defaultEgressProbes()
 }
 
-// validateProbeURL only allows absolute http(s) URLs that point at neither the local machine
-// nor a link-local address.
+// validateProbeURL accepts only absolute http(s) URLs that do not point at the
+// local machine or at a link-local address.
 //
-// The endpoint requires login but still has to be guarded: an agent can be lured by a target
-// page into calling it, and inside a container "the local machine" is ARTEX itself (the
-// management port, cloud metadata at 169.254.169.254). **Private addresses are allowed on
-// purpose**: the main use of a custom probe service is an internal echo server, so blocking
-// 192.168/10/172.16 would defeat the feature.
+// The endpoint needs a login, but it needs a guard too. A target page can trick
+// an agent into a call to it. In a container, "the local machine" is Lantern
+// itself: the admin port and the cloud metadata at 169.254.169.254. **The
+// function accepts private addresses on purpose.** The main use of a custom
+// probe service is an internal echo server, so a block of 192.168/10/172.16
+// stops the feature.
 func validateProbeURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
@@ -78,7 +90,8 @@ func validateProbeURL(raw string) (string, error) {
 	return raw, nil
 }
 
-// probeCheckRedirect validates every hop, blocking bypasses such as a public address that 302s to 127.0.0.1.
+// probeCheckRedirect checks each hop. It stops a bypass, such as a public
+// address that sends a 302 to 127.0.0.1.
 func probeCheckRedirect(next *http.Request, via []*http.Request) error {
 	if len(via) >= 3 {
 		return errors.New("too many redirects")
@@ -89,8 +102,8 @@ func probeCheckRedirect(next *http.Request, via []*http.Request) error {
 	return probeCheckURL(next.URL)
 }
 
-// probeCheckURL rejects only loopback, link-local, unspecified, and multicast
-// destinations. RFC1918 addresses remain valid for intranet echo services.
+// probeCheckURL refuses only loopback, link-local, unspecified, and multicast
+// destinations. RFC1918 addresses stay valid for intranet echo services.
 func probeCheckURL(u *url.URL) error {
 	host := strings.TrimSuffix(strings.TrimSpace(u.Hostname()), ".")
 	if zone := strings.IndexByte(host, '%'); zone >= 0 {
@@ -121,8 +134,8 @@ func probeIsBlockedDialIP(ip net.IP) bool {
 		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
 
-// probeBlockSensitiveDial is always enabled for direct probes. Unlike the
-// repeater, probe_url has no local-target escape hatch.
+// probeBlockSensitiveDial is always on for direct probes. The repeater has an
+// option for local targets, but probe_url does not.
 func probeBlockSensitiveDial(_, address string, _ syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -139,13 +152,16 @@ func probeBlockSensitiveDial(_, address string, _ syscall.RawConn) error {
 }
 
 // userinfoRe matches user:pass@ in a URL.
-var userinfoRe = regexp.MustCompile(`://[^/@\s]+@`)
+var userinfoRe = regexp.MustCompile(`://[^/@\s]+@`) // semscope: allow(NASA-P10-06) compiled regexp constant
 
-// maskSecrets strips the username and password from URLs. They would otherwise end up in
-// Configured / Path / probes[].error, all three of which are rendered in the UI or logged.
+// maskSecrets removes the user name and the password from URLs. Else they go
+// into Configured, Path, and probes[].error. The UI shows all three, and the
+// log can show them too.
 func maskSecrets(s string) string { return userinfoRe.ReplaceAllString(s, "://***@") }
 
-// egressAttempt keeps the failure reason per address, so "cannot reach the proxy" can be told apart from "proxy reachable but no way out".
+// egressAttempt keeps the failure reason of each address. So the UI can show
+// the difference between "cannot reach the proxy" and "the proxy answers but
+// has no way out".
 type egressAttempt struct {
 	URL       string `json:"url"`
 	OK        bool   `json:"ok"`
@@ -162,14 +178,14 @@ type egressProbeResult struct {
 	ViaLabel  string          `json:"via_label,omitempty"`
 	LatencyMS int64           `json:"latency_ms"`
 	Error     string          `json:"error,omitempty"`
-	Probes    []egressAttempt `json:"probes"` // per-address details, for troubleshooting
+	Probes    []egressAttempt `json:"probes"` // details of each address, to help find a fault
 }
 
 // egressCheck is one row of the report, for one connection path.
 type egressCheck struct {
 	Key        string            `json:"key"`   // direct | global
-	Label      string            `json:"label"` // human-readable description, shown by the frontend as is
-	Path       string            `json:"path"`  // proxy address actually used (empty = direct)
+	Label      string            `json:"label"` // text for people; the frontend shows it without a change
+	Path       string            `json:"path"`  // proxy address that the probe used (empty = direct)
 	Skipped    bool              `json:"skipped,omitempty"`
 	SkipReason string            `json:"skip_reason,omitempty"`
 	SkipCode   string            `json:"skip_code,omitempty"`
@@ -178,20 +194,22 @@ type egressCheck struct {
 
 // egressReport is the response body of POST /api/settings/proxy/test.
 type egressReport struct {
-	OK             bool             `json:"ok"`          // decided by "② through the global proxy"; falls back to "① direct" when no proxy is configured
-	Capture        bool             `json:"capture"`     // whether traffic capture is currently on
-	Configured     string           `json:"configured"`  // global_proxy as submitted by the form
-	AgentProxy     string           `json:"agent_proxy"` // the actual value returned by ProxyAddr()
+	OK             bool             `json:"ok"`          // result of "② through the global proxy"; "① direct" without a proxy
+	Capture        bool             `json:"capture"`     // true when traffic capture is on
+	Configured     string           `json:"configured"`  // global_proxy from the form
+	AgentProxy     string           `json:"agent_proxy"` // the value that ProxyAddr() gives
 	Checks         []egressCheck    `json:"checks"`
 	Warnings       []string         `json:"warnings,omitempty"`
 	WarningDetails []productMessage `json:"warning_details,omitempty"`
 }
 
-// probeEgress touches neither the database nor the Server, so tests can call it directly and fully offline.
+// probeEgress does not use the database or the Server, so tests can call it
+// directly and without a network.
 func probeEgress(ctx context.Context, proxyRaw, caPEMPath string, probes []string, timeout time.Duration) egressProbeResult {
 	start := time.Now()
 
-	// Reuse the traffic package's validation so "what counts as a valid proxy" is defined in exactly one place.
+	// The traffic package checks the proxy, so only one place defines a valid
+	// proxy.
 	var proxyURL *url.URL
 	if strings.TrimSpace(proxyRaw) != "" {
 		u, err := traffic.ValidateProxyURL(proxyRaw)
@@ -200,7 +218,8 @@ func probeEgress(ctx context.Context, proxyRaw, caPEMPath string, probes []strin
 				OK:        false,
 				Error:     maskSecrets(err.Error()),
 				LatencyMS: time.Since(start).Milliseconds(),
-				// An empty slice, not nil: nil serializes to JSON null and breaks the frontend, which treats it as an array.
+				// An empty slice, not nil: nil becomes JSON null, and the
+				// frontend expects an array.
 				Probes: []egressAttempt{},
 			}
 		}
@@ -211,40 +230,25 @@ func probeEgress(ctx context.Context, proxyRaw, caPEMPath string, probes []strin
 
 	client := &http.Client{
 		Transport: tr,
-		// 2 seconds longer than ctx, so ctx expires first and the error reads "context deadline exceeded".
+		// 2 seconds more than ctx, so ctx stops first and the error is
+		// "context deadline exceeded".
 		Timeout:       timeout + 2*time.Second,
 		CheckRedirect: probeCheckRedirect,
 	}
 
 	attempts := make([]egressAttempt, 0, len(probes))
 	for _, target := range probes {
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		t0 := time.Now()
-		ip, err := probeOne(reqCtx, client, target)
-		cancel()
-
-		a := egressAttempt{URL: maskSecrets(target), LatencyMS: time.Since(t0).Milliseconds()}
-		if err != nil {
-			a.Error = maskSecrets(err.Error())
-			// Only add the note on certificate errors; otherwise an unreachable proxy would also carry an unrelated CA remark.
-			// It has to go into probes[].error: that is what the UI renders, not result.error.
-			if caErr != nil && strings.Contains(a.Error, "certificate") {
-				a.Error = "the traffic-capture CA is unavailable (" + caErr.Error() + "): the certificate error may come from that. " + a.Error
-			}
-		} else {
-			a.OK, a.IP = true, ip
-		}
+		a := probeAttempt(ctx, client, target, timeout, caErr)
 		attempts = append(attempts, a)
-
 		if a.OK {
-			// via describes the proxy protocol, not the network type of the exit.
+			// via gives the proxy protocol, not the network type of the exit.
 			via, viaLabel := "direct", "Direct"
 			if proxyURL != nil {
 				via, viaLabel = proxyURL.Scheme, schemeLabel(proxyURL.Scheme)
 			}
 			return egressProbeResult{
 				OK:        true,
-				ExitIP:    ip,
+				ExitIP:    a.IP,
 				Via:       via,
 				ViaLabel:  viaLabel,
 				LatencyMS: time.Since(start).Milliseconds(),
@@ -261,6 +265,29 @@ func probeEgress(ctx context.Context, proxyRaw, caPEMPath string, probes []strin
 	}
 }
 
+// probeAttempt sends one probe to target and gives its result.
+func probeAttempt(ctx context.Context, client *http.Client, target string, timeout time.Duration, caErr error) egressAttempt {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	t0 := time.Now()
+	ip, err := probeOne(reqCtx, client, target)
+	cancel()
+
+	a := egressAttempt{URL: maskSecrets(target), LatencyMS: time.Since(t0).Milliseconds()}
+	if err != nil {
+		a.Error = maskSecrets(err.Error())
+		// Add the note only on certificate errors. Else an unreachable proxy
+		// also gets a CA note that has no relation to the fault. The note must
+		// go into probes[].error, because the UI shows that and not
+		// result.error.
+		if caErr != nil && strings.Contains(a.Error, "certificate") {
+			a.Error = "the traffic-capture CA is unavailable (" + caErr.Error() + "): the certificate error may come from that. " + a.Error
+		}
+		return a
+	}
+	a.OK, a.IP = true, ip
+	return a
+}
+
 // schemeLabel turns a scheme name into a readable label ("http" → "HTTP proxy").
 func schemeLabel(scheme string) string {
 	switch strings.ToLower(scheme) {
@@ -275,9 +302,9 @@ func schemeLabel(scheme string) string {
 	}
 }
 
-// buildProbeTransport cannot use http.DefaultTransport: its Proxy reads HTTP_PROXY from the
-// container, so the "direct" test would actually go through a proxy. Leaving Proxy nil here is
-// what makes it truly direct.
+// buildProbeTransport cannot use http.DefaultTransport. Its Proxy reads
+// HTTP_PROXY from the container, so the "direct" test then goes through a
+// proxy. A nil Proxy here makes the test direct.
 func buildProbeTransport(proxyURL *url.URL, caPEMPath string) (*http.Transport, error) {
 	tr := &http.Transport{
 		DisableKeepAlives:   true,
@@ -286,13 +313,17 @@ func buildProbeTransport(proxyURL *url.URL, caPEMPath string) (*http.Transport, 
 	if proxyURL != nil {
 		tr.Proxy = http.ProxyURL(proxyURL)
 	} else {
-		// For direct probes, check again at dial time: this blocks names that only resolve to 127.0.0.1 afterwards (DNS rebinding).
-		// Not installed when going through a proxy: the dial target is then the proxy address, and a local proxy on 127.0.0.1 is allowed.
+		// For direct probes, check again when the dialer connects. This stops
+		// names that later resolve to 127.0.0.1 (a DNS rebind attack). A probe
+		// through a proxy does not get this check. Its dial target is the proxy
+		// address, and the user can use a local proxy on 127.0.0.1.
 		tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: probeBlockSensitiveDial}).DialContext
 	}
-	// Do not panic when the CA is unavailable; return the reason so it is added to the failure message. Otherwise only an x509 error shows and the real cause stays hidden.
+	// Do not panic when the CA is unavailable. Return the reason, so that the
+	// caller adds it to the failure message. Else only an x509 error shows, and
+	// the real cause stays hidden.
 	if path := strings.TrimSpace(caPEMPath); path != "" {
-		pemBytes, err := os.ReadFile(path)
+		pemBytes, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
 			return tr, fmt.Errorf("cannot read %s", path)
 		}
@@ -305,9 +336,10 @@ func buildProbeTransport(proxyURL *url.URL, caPEMPath string) (*http.Transport, 
 	return tr, nil
 }
 
-// probeOne supports JSON ({"ip":"..."}) and plain text; anything it cannot recognize is an error, never a guessed IP.
+// probeOne reads JSON ({"ip":"..."}) and plain text. Other answers are an
+// error and never a guessed IP.
 func probeOne(ctx context.Context, client *http.Client, target string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {
 		return "", err
 	}
@@ -315,12 +347,15 @@ func probeOne(ctx context.Context, client *http.Client, target string) (string, 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// Return as is: dial refused / deadline exceeded / x509 each point to a different fault.
+		// Return the error without a change: a refused dial, a deadline, and
+		// an x509 error each point to a different fault.
 		return "", err
 	}
-	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		log.Printf("[egress] close probe response body: %v", closeErr)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -338,20 +373,21 @@ func probeOne(ctx context.Context, client *http.Client, target string) (string, 
 		return strings.TrimSpace(v.IP), nil
 	}
 
-	// net.ParseIP also rejects HTML (anti-bot pages, proxy error pages).
+	// net.ParseIP also refuses HTML (anti-bot pages, proxy error pages).
 	if s := strings.TrimSpace(string(body)); net.ParseIP(s) != nil {
 		return s, nil
 	}
 	return "", fmt.Errorf("could not parse an IP from the response (received %d bytes; possibly an anti-bot page or a proxy error page)", len(body))
 }
 
-// egressTarget decides where ② sends its request:
+// egressTarget selects the address of the ② request:
 //
 //	capture off → form value; capture on + saved → MITM; capture on + unsaved → form value (skips MITM)
 //
-// The third case cannot go through MITM: the MITM upstream is only updated by SetGlobalProxy and
-// never sees the new value in the request body, so it would only test the old proxy. viaMITM lets
-// the caller relax the timeout.
+// The third case cannot go through MITM. Only SetGlobalProxy changes the MITM
+// upstream, so the MITM does not see the new value in the request body. A test
+// through the MITM then tests only the old proxy. With viaMITM, the caller
+// can give a longer timeout.
 func egressTarget(cfg string, capture, pending bool, agentProxy, agentCA string) (addr, ca string, viaMITM bool) {
 	if cfg == "" {
 		return "", "", false
@@ -362,43 +398,48 @@ func egressTarget(cfg string, capture, pending bool, agentProxy, agentCA string)
 	return cfg, "", false
 }
 
-// testEgressProxy mirrors testWebSearch: the address comes from the request body (so unsaved
-// values can be tested), empty means test the direct connection, and it always returns 200 with
-// the outcome in ok.
+// egressTestRequest is the body of POST /api/settings/proxy/test.
+type egressTestRequest struct {
+	GlobalProxy string  `json:"global_proxy"`
+	ProbeURL    *string `json:"probe_url"` // omitted = saved address; empty string = default; not empty = override for this test
+	Resume      bool    `json:"resume"`    // a manual probe on the settings page can release paused_by_proxy tasks
+}
+
+// egressPaths holds the values that select the path of the agent traffic.
+type egressPaths struct {
+	capture    bool   // the traffic capture switch
+	agentProxy string // the proxy address that the agent uses
+	agentCA    string // the path of the MITM CA when capture is on; empty when off
+	savedProxy string // the saved global_proxy
+}
+
+// testEgressProxy works like testWebSearch. The address comes from the
+// request body, so a test can use values that are not saved. An empty
+// address tests the direct connection. The answer is always 200, and ok
+// holds the result.
 func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		GlobalProxy string  `json:"global_proxy"`
-		ProbeURL    *string `json:"probe_url"` // omitted = saved address; empty string = default; non-empty = temporary override
-		Resume      bool    `json:"resume"`    // manual settings probe may release paused_by_proxy tasks
+	var req egressTestRequest
+	// The body holds one address. The cap stops a large payload. An empty
+	// body tests the direct connection.
+	if err := decodeOptionalBody(w, r, 64<<10, "#TestEgressProxyRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
+		return
 	}
-	// The body holds a single address; cap it so nobody can stuff in a large payload.
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	// An empty body is the same as testing the direct connection.
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeErr(w, 400, err.Error())
+	probes, ok := s.egressTestProbes(w, req.ProbeURL)
+	if !ok {
 		return
 	}
 
-	probes := s.m.egressProbes()
-	if req.ProbeURL != nil {
-		probes = defaultEgressProbes
-		if u := strings.TrimSpace(*req.ProbeURL); u != "" {
-			checked, err := validateProbeURL(u)
-			if err != nil {
-				writeErr(w, 400, err.Error())
-				return
-			}
-			probes = []string{checked}
-		}
+	// These calls give the path that the agent uses.
+	paths := egressPaths{
+		capture:    s.m.TrafficEnabled(),
+		agentProxy: s.m.ProxyAddr(),
+		agentCA:    s.m.ProxyCACert(),
+		savedProxy: s.m.GlobalProxy(),
 	}
 
-	// These calls decide which path the agent will actually take.
-	capture := s.m.TrafficEnabled() // traffic capture switch
-	agentProxy := s.m.ProxyAddr()   // proxy address the agent actually uses
-	agentCA := s.m.ProxyCACert()    // path of the MITM CA when capture is on; empty when off
-	savedProxy := s.m.GlobalProxy() // the saved global_proxy
-
-	// Overall cap of 40s: the per-request Timeout bounds one attempt, not the total, and the frontend fetch has no timeout.
+	// The cap of the full test is 40s. The Timeout of a request limits one try
+	// and not the total, and the fetch of the frontend has no timeout.
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 	var proxyGuards map[string]proxyReconnectGuard
@@ -406,74 +447,109 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 		proxyGuards = s.snapshotProxyReconnectGuardsWithExhausted(false, true)
 	}
 
-	configuredProxy := strings.TrimSpace(req.GlobalProxy)
-	if strings.Contains(configuredProxy, "***") || strings.Contains(configuredProxy, "******") {
-		configuredProxy = s.m.GlobalProxy()
-	}
-	// When the form value differs from the saved one, ② still tests the form value while the agent uses the saved one, so a warning is required.
-	// Normalize before comparing: a trailing slash does not count as "unsaved".
-	pending := normalizeProxy(configuredProxy) != normalizeProxy(savedProxy)
+	configuredProxy := s.formProxy(req.GlobalProxy)
+	// When the form value is not the saved value, ② tests the form value.
+	// But the agent uses the saved value, so the report needs a warning. Both
+	// values get a clean form first, so a slash at the end does not count as
+	// "not saved".
+	pending := normalizeProxy(configuredProxy) != normalizeProxy(paths.savedProxy)
 	rep := egressReport{
-		Capture:    capture,
+		Capture:    paths.capture,
 		Configured: maskSecrets(configuredProxy),
-		AgentProxy: maskSecrets(agentProxy),
+		AgentProxy: maskSecrets(paths.agentProxy),
 	}
 
+	// Go runs the arguments from left to right, so the direct probe runs first.
 	rep.Checks = append(rep.Checks, egressCheck{
 		Key:    "direct",
 		Label:  "① Direct outbound IP",
 		Result: s.runProxyProbe(ctx, "", "", probes, 10*time.Second),
-	})
-
-	if configuredProxy != "" {
-		probeAddr, probeCA, viaMITM := egressTarget(configuredProxy, capture, pending, agentProxy, agentCA)
-		timeout := 10 * time.Second
-		if viaMITM {
-			timeout = 15 * time.Second // one extra hop of TLS decryption and re-signing
-		}
-		rep.Checks = append(rep.Checks, egressCheck{
-			Key:   "global",
-			Label: "② Global proxy outbound IP",
-			// Path is the address actually probed (8788 when going through MITM); look at this when troubleshooting.
-			Path:   maskSecrets(probeAddr),
-			Result: s.runProxyProbe(ctx, probeAddr, probeCA, probes, timeout),
-		})
-	} else {
-		skipReason := "The field is empty; no proxy is configured"
-		skipCode := "no_proxy"
-		if savedProxy != "" {
-			// Saying "no proxy is configured" would contradict W1 ("Agents still use xxx").
-			skipReason = "The field is empty; the saved proxy is still active"
-			skipCode = "saved_proxy_active"
-		}
-		rep.Checks = append(rep.Checks, egressCheck{
-			Key:        "global",
-			Label:      "② Global proxy outbound IP",
-			Skipped:    true,
-			SkipReason: skipReason,
-			SkipCode:   skipCode,
-			Result:     egressProbeResult{Probes: []egressAttempt{}},
-		})
-	}
+	}, s.globalEgressCheck(ctx, configuredProxy, pending, paths, probes))
 
 	rep.OK = judgeEgress(rep)
-	rep.Warnings = egressWarnings(rep, pending, savedProxy)
-	rep.WarningDetails = egressWarningDetails(rep, pending, savedProxy)
+	rep.Warnings = egressWarnings(rep, pending, paths.savedProxy)
+	rep.WarningDetails = egressWarningDetails(rep, pending, paths.savedProxy)
 	if req.Resume && rep.OK && !pending {
-		// The navbar uses the same probe endpoint for display-only polling but
-		// omits resume. Only an explicit settings-page test can release the
-		// guarded paused_by_proxy tasks.
-		s.proxyReconnectSuccessWithGuards(proxyGuards, nil)
+		// The navbar polls the same probe endpoint only to show the state, and
+		// it omits resume. Only an explicit test on the settings page can
+		// release the guarded paused_by_proxy tasks.
+		s.proxyReconnectSuccessWithGuards(ctx, proxyGuards, nil)
 	}
 	writeJSON(w, 200, rep)
 }
 
-// normalizeProxy only canonicalizes the spelling and does not validate; empty strings and parse failures are returned unchanged.
+// formProxy gives the proxy of the form. A masked value from the UI means the
+// saved proxy.
+func (s *Server) formProxy(raw string) string {
+	configuredProxy := strings.TrimSpace(raw)
+	if strings.Contains(configuredProxy, "***") || strings.Contains(configuredProxy, "******") {
+		return s.m.GlobalProxy()
+	}
+	return configuredProxy
+}
+
+// egressTestProbes gives the probe addresses of a test. It writes 400 and
+// returns false when the probe_url of the request is not valid.
+func (s *Server) egressTestProbes(w http.ResponseWriter, probeURL *string) ([]string, bool) {
+	if probeURL == nil {
+		return s.m.egressProbes(), true
+	}
+	u := strings.TrimSpace(*probeURL)
+	if u == "" {
+		return defaultEgressProbes(), true
+	}
+	checked, err := validateProbeURL(u)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return nil, false
+	}
+	return []string{checked}, true
+}
+
+// globalEgressCheck gives the ② row of the report. Without a proxy in the
+// form, the function marks the row as skipped.
+func (s *Server) globalEgressCheck(ctx context.Context, configuredProxy string, pending bool, paths egressPaths, probes []string) egressCheck {
+	if configuredProxy != "" {
+		probeAddr, probeCA, viaMITM := egressTarget(configuredProxy, paths.capture, pending, paths.agentProxy, paths.agentCA)
+		timeout := 10 * time.Second
+		if viaMITM {
+			timeout = 15 * time.Second // one more hop that decrypts and signs TLS again
+		}
+		return egressCheck{
+			Key:   "global",
+			Label: "② Global proxy outbound IP",
+			// Path is the address of the probe (8788 through MITM). Look at
+			// it to find a fault.
+			Path:   maskSecrets(probeAddr),
+			Result: s.runProxyProbe(ctx, probeAddr, probeCA, probes, timeout),
+		}
+	}
+	skipReason := "The field is empty; no proxy is configured"
+	skipCode := "no_proxy"
+	if paths.savedProxy != "" {
+		// The skip reason must not contradict W1 ("Agents still use xxx").
+		skipReason = "The field is empty; the saved proxy is still active"
+		skipCode = "saved_proxy_active"
+	}
+	return egressCheck{
+		Key:        "global",
+		Label:      "② Global proxy outbound IP",
+		Skipped:    true,
+		SkipReason: skipReason,
+		SkipCode:   skipCode,
+		Result:     egressProbeResult{Probes: []egressAttempt{}},
+	}
+}
+
+// normalizeProxy gives a clean form of the text only. It does not check the
+// value. It gives empty strings and values that do not parse without a
+// change.
 func normalizeProxy(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
-// judgeEgress goes by ②; only when ② is skipped does it look at ①. It must not treat "any row succeeded" as success.
+// judgeEgress uses the result of ②. It looks at ① only when the report
+// skips ②. A success of one row is not a success of the test.
 func judgeEgress(rep egressReport) bool {
 	for _, c := range rep.Checks {
 		if c.Key == "global" && !c.Skipped {
@@ -488,7 +564,8 @@ func judgeEgress(rep egressReport) bool {
 	return false
 }
 
-// egressWarnings produces the reminders that are easy to miss when only looking at the numbers.
+// egressWarnings gives the notes that a person can miss when they read
+// only the numbers.
 func egressWarnings(rep egressReport, pending bool, savedProxy string) []string {
 	var out []string
 	for _, notice := range egressWarningDetails(rep, pending, savedProxy) {
@@ -497,6 +574,8 @@ func egressWarnings(rep egressReport, pending bool, savedProxy string) []string 
 	return out
 }
 
+// egressWarningDetails gives the warnings of a report, each with a code and
+// parameters for the frontend.
 func egressWarningDetails(rep egressReport, pending bool, savedProxy string) []productMessage {
 	var out []productMessage
 	add := func(code string, params map[string]any, message string) {
@@ -504,7 +583,8 @@ func egressWarningDetails(rep egressReport, pending bool, savedProxy string) []p
 	}
 	safeSavedProxy := maskSecrets(savedProxy)
 
-	// W1: the agent uses the saved configuration; without saying so, "the test passed" would be read as "it is configured".
+	// W1: the agent uses the saved config. Without this note, a person can
+	// think that "the test passed" means "the config is active".
 	if pending {
 		switch {
 		case rep.Configured == "":
@@ -518,8 +598,43 @@ func egressWarningDetails(rep egressReport, pending bool, savedProxy string) []p
 		}
 	}
 
-	var directIP, proxyIP string
-	proxyOK := false
+	directIP, proxyIP, proxyOK := egressCheckIPs(rep)
+
+	// W2 looks at the saved value, and only when ② passed. If ② failed, the
+	// text "a successful test here does not mean" has no basis.
+	if !rep.Capture && proxyOK && strings.HasPrefix(strings.ToLower(savedProxy), "socks5") {
+		add("socks_without_capture", nil, "Traffic capture is disabled with SOCKS5. This test uses a Go client that always respects the proxy, "+
+			"but the agent's tools may not: curl works, while python urllib fails outright. "+
+			"A successful test here does not mean every tool works; enable traffic capture for a reliable setup (the MITM proxy then dials itself).")
+	}
+
+	// W3: both rows have the same IP. The proxy can be inactive, or the peer
+	// only forwards the traffic.
+	if directIP != "" && proxyIP != "" && directIP == proxyIP {
+		add("same_ip", map[string]any{"ip": directIP}, fmt.Sprintf("Direct and proxy connections have the same outbound IP (%s). The proxy may be inactive or forwarding transparently, "+
+			"or the jump host may sit behind the same NAT as this machine (so the exit is the same anyway). "+
+			"To tell them apart, set an internal echo service as the custom IP probe service and check whether the source IP it sees is the jump host.", directIP))
+	}
+
+	// W4 also looks at the saved value. Else it contradicts W1.
+	if rep.Capture && savedProxy == "" {
+		add("capture_direct", nil, "Traffic capture is enabled, but no global proxy is configured. Capture only records traffic; outbound connections are still direct.")
+	}
+
+	// W5: in a container, 127.0.0.1 is the container itself and cannot reach a
+	// proxy on the host.
+	if isLoopbackProxy(rep.Configured) {
+		add("loopback_proxy", nil, "The proxy uses a loopback address (127.0.0.1 / localhost). "+
+			"If Lantern runs in a container, 127.0.0.1 refers to the container itself and cannot reach a proxy on the host; "+
+			"use a reachable host IP instead (such as http://192.168.x.x:port).")
+	}
+
+	return out
+}
+
+// egressCheckIPs gives the exit IP of the direct row. It also gives the exit
+// IP and the result of the global row, if the report did not skip it.
+func egressCheckIPs(rep egressReport) (directIP, proxyIP string, proxyOK bool) {
 	for _, c := range rep.Checks {
 		switch c.Key {
 		case "direct":
@@ -531,34 +646,7 @@ func egressWarningDetails(rep egressReport, pending bool, savedProxy string) []p
 			}
 		}
 	}
-
-	// W2 looks at the saved value and only fires when ② passed: if it did not, "passing here does not mean" has no basis.
-	if !rep.Capture && proxyOK && strings.HasPrefix(strings.ToLower(savedProxy), "socks5") {
-		add("socks_without_capture", nil, "Traffic capture is disabled with SOCKS5. This test uses a Go client that always respects the proxy, "+
-			"but the agent's tools may not: curl works, while python urllib fails outright. "+
-			"A successful test here does not mean every tool works; enable traffic capture for a reliable setup (the MITM proxy then dials itself).")
-	}
-
-	// W3: both rows match → the proxy may not be in effect, or the peer just forwards transparently.
-	if directIP != "" && proxyIP != "" && directIP == proxyIP {
-		add("same_ip", map[string]any{"ip": directIP}, fmt.Sprintf("Direct and proxy connections have the same outbound IP (%s). The proxy may be inactive or forwarding transparently, "+
-			"or the jump host may sit behind the same NAT as this machine (so the exit is the same anyway). "+
-			"To tell them apart, set an internal echo service as the custom IP probe service and check whether the source IP it sees is the jump host.", directIP))
-	}
-
-	// W4 also looks at the saved value; otherwise it would contradict W1.
-	if rep.Capture && savedProxy == "" {
-		add("capture_direct", nil, "Traffic capture is enabled, but no global proxy is configured. Capture only records traffic; outbound connections are still direct.")
-	}
-
-	// W5: inside a container 127.0.0.1 is the container itself and cannot reach a proxy on the host.
-	if isLoopbackProxy(rep.Configured) {
-		add("loopback_proxy", nil, "The proxy uses a loopback address (127.0.0.1 / localhost). "+
-			"If ARTEX runs in a container, 127.0.0.1 refers to the container itself and cannot reach a proxy on the host; "+
-			"use a reachable host IP instead (such as http://192.168.x.x:port).")
-	}
-
-	return out
+	return directIP, proxyIP, proxyOK
 }
 
 func isLoopbackProxy(raw string) bool {

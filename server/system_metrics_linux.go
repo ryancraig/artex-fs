@@ -10,23 +10,16 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
+const maxCgroupDepth = 64
+
 func systemMetricsSnapshot(s *Server) systemMetricsResponse {
+	assert.That(s != nil, "server must not be nil")
 	use, limit, cpuOK := cgroupCPU()
-	cpuPct := 0.0
-	if cpuOK {
-		now := time.Now()
-		s.metricsMu.Lock()
-		if !s.lastCPUAt.IsZero() && use >= s.lastCPUUse && limit > 0 {
-			elapsed := now.Sub(s.lastCPUAt).Seconds()
-			if elapsed > 0 {
-				cpuPct = float64(use-s.lastCPUUse) / 1e6 / elapsed / limit * 100
-			}
-		}
-		s.lastCPUUse, s.lastCPUAt = use, now
-		s.metricsMu.Unlock()
-	}
+	cpuPct := s.computeCPUPercent(use, limit, cpuOK)
 	memoryDirs := cgroupControllerDirs("memory")
 	memoryLimit := cgroupLimit(memoryDirs, "memory.max", "memory.limit_in_bytes")
 	pidsLimit := cgroupLimit(cgroupControllerDirs("pids"), "pids.max", "pids.max")
@@ -43,40 +36,98 @@ func systemMetricsSnapshot(s *Server) systemMetricsResponse {
 	limits.ContainerMemoryLimitBytes = memoryLimit
 	limits.ContainerMemoryBounded = memoryLimit > 0
 	limits.ContainerPidsLimit = pidsLimit
-	return systemMetricsResponse{Scope: "container", Supported: true, Timestamp: time.Now().UTC(), Container: cpuOK || memOK,
-		CPU: metricValue{Percent: clampPercent(cpuPct)}, Memory: metricValue{UsedBytes: memUsed, TotalBytes: memTotal, Percent: percent(memUsed, memTotal)}, Disk: root, DataDisk: data,
-		Limits: limits}
+	assert.That(cpuPct >= 0, "cpu percent must be non-negative")
+	return systemMetricsResponse{
+		Scope: "container", Supported: true, Timestamp: time.Now().UTC(), Container: cpuOK || memOK,
+		CPU:      metricValue{Percent: clampPercent(cpuPct)},
+		Memory:   metricValue{UsedBytes: memUsed, TotalBytes: memTotal, Percent: percent(memUsed, memTotal)},
+		Disk:     root,
+		DataDisk: data,
+		Limits:   limits,
+	}
 }
 
-func cgroupCPU() (uint64, float64, bool) {
-	for _, dir := range []string{"/sys/fs/cgroup", "/sys/fs/cgroup/cpu"} {
-		b, err := os.ReadFile(filepath.Join(dir, "cpu.stat"))
-		if err != nil {
-			continue
-		}
-		var use uint64
-		for _, line := range strings.Split(string(b), "\n") {
-			f := strings.Fields(line)
-			if len(f) == 2 && f[0] == "usage_usec" {
-				use, _ = strconv.ParseUint(f[1], 10, 64)
-			}
-		}
-		limit := float64(runtime.NumCPU())
-		if q, err := os.ReadFile(filepath.Join(dir, "cpu.max")); err == nil {
-			f := strings.Fields(string(q))
-			if len(f) == 2 && f[0] != "max" {
-				quota, _ := strconv.ParseFloat(f[0], 64)
-				period, _ := strconv.ParseFloat(f[1], 64)
-				if period > 0 {
-					limit = quota / period
-				}
-			}
-		}
-		if use > 0 {
-			return use, limit, true
+func (s *Server) computeCPUPercent(use uint64, limit float64, cpuOK bool) float64 {
+	assert.That(s != nil, "server must not be nil")
+	if !cpuOK {
+		return 0
+	}
+	now := time.Now()
+	cpuPct := 0.0
+	s.metricsMu.Lock()
+	if !s.lastCPUAt.IsZero() && use >= s.lastCPUUse && limit > 0 {
+		elapsed := now.Sub(s.lastCPUAt).Seconds()
+		if elapsed > 0 {
+			cpuPct = float64(use-s.lastCPUUse) / 1e6 / elapsed / limit * 100
 		}
 	}
+	s.lastCPUUse, s.lastCPUAt = use, now
+	s.metricsMu.Unlock()
+	assert.That(cpuPct >= 0, "computed cpu percent must be non-negative")
+	return cpuPct
+}
+
+func readFileInDir(dir, name string) ([]byte, error) {
+	assert.That(dir != "" && name != "", "dir and file name must not be empty")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := root.ReadFile(name)
+	if closeErr := root.Close(); closeErr != nil && readErr == nil {
+		return nil, closeErr
+	}
+	return data, readErr
+}
+
+func cgroupCPU() (use uint64, limit float64, ok bool) {
+	for _, dir := range []string{"/sys/fs/cgroup", "/sys/fs/cgroup/cpu"} {
+		use, ok = parseCgroupCPUUsage(dir)
+		if !ok {
+			continue
+		}
+		limit = parseCgroupCPULimit(dir)
+		assert.That(limit > 0, "cpu limit must be positive")
+		return use, limit, true
+	}
 	return 0, 0, false
+}
+
+func parseCgroupCPUUsage(dir string) (uint64, bool) {
+	assert.That(dir != "", "cgroup directory must not be empty")
+	b, err := readFileInDir(dir, "cpu.stat")
+	if err != nil {
+		return 0, false
+	}
+	var use uint64
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "usage_usec" {
+			if parsed, parseErr := strconv.ParseUint(f[1], 10, 64); parseErr == nil {
+				use = parsed
+			}
+		}
+	}
+	return use, use > 0
+}
+
+func parseCgroupCPULimit(dir string) float64 {
+	limit := float64(runtime.NumCPU())
+	q, err := readFileInDir(dir, "cpu.max")
+	if err != nil {
+		return limit
+	}
+	f := strings.Fields(string(q))
+	if len(f) != 2 || f[0] == "max" {
+		return limit
+	}
+	quota, qErr := strconv.ParseFloat(f[0], 64)
+	period, pErr := strconv.ParseFloat(f[1], 64)
+	if qErr == nil && pErr == nil && period > 0 && quota > 0 {
+		limit = quota / period
+	}
+	assert.That(limit > 0, "cpu limit must remain positive")
+	return limit
 }
 
 type controllerDirs struct {
@@ -86,8 +137,12 @@ type controllerDirs struct {
 }
 
 func cgroupControllerDirs(controller string) controllerDirs {
+	assert.That(controller != "", "controller name must not be empty")
 	const mount = "/sys/fs/cgroup"
-	data, _ := os.ReadFile("/proc/self/cgroup")
+	data, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return controllerDirs{}
+	}
 	for _, line := range strings.Split(string(data), "\n") {
 		f := strings.SplitN(line, ":", 3)
 		if len(f) != 3 || !strings.HasPrefix(f[2], "/") {
@@ -112,12 +167,13 @@ func cgroupMemoryUsage(d controllerDirs) (uint64, bool) {
 	if d.v2 {
 		name = "memory.current"
 	}
-	n, err := readUint(filepath.Join(d.leaf, name))
+	n, err := readUintInDir(d.leaf, name)
 	return n, err == nil
 }
 
-// The effective bound is the smallest finite limit from leaf to mount root.
+// cgroupLimit returns the smallest finite limit from leaf to mount root.
 func cgroupLimit(d controllerDirs, v2Name, v1Name string) uint64 {
+	assert.That(v2Name != "" && v1Name != "", "cgroup file names must not be empty")
 	if d.leaf == "" {
 		return 0
 	}
@@ -126,16 +182,20 @@ func cgroupLimit(d controllerDirs, v2Name, v1Name string) uint64 {
 		name = v2Name
 	}
 	var limit uint64
-	for dir := d.leaf; ; dir = filepath.Dir(dir) {
-		n, err := readUint(filepath.Join(dir, name))
-		// v1 represents unlimited memory with a large page-aligned sentinel.
+	dir := d.leaf
+	for depth := 0; depth < maxCgroupDepth; depth++ {
+		n, err := readUintInDir(dir, name)
+		// v1 uses a large page-aligned sentinel to mark unlimited memory.
 		if err == nil && n > 0 && (d.v2 || name != "memory.limit_in_bytes" || n < 1<<62) && (limit == 0 || n < limit) {
 			limit = n
 		}
-		if dir == d.root || dir == filepath.Dir(dir) {
+		parent := filepath.Dir(dir)
+		if dir == d.root || dir == parent {
 			return limit
 		}
+		dir = parent
 	}
+	return limit
 }
 
 func hostMemoryTotal() uint64 {
@@ -146,34 +206,42 @@ func hostMemoryTotal() uint64 {
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) >= 2 && f[0] == "MemTotal:" {
-			n, _ := strconv.ParseUint(f[1], 10, 64)
+			n, parseErr := strconv.ParseUint(f[1], 10, 64)
+			if parseErr != nil {
+				return 0
+			}
 			return n * 1024
 		}
 	}
 	return 0
 }
-func readUint(path string) (uint64, error) {
-	b, err := os.ReadFile(path)
+
+func readUintInDir(dir, name string) (uint64, error) {
+	b, err := readFileInDir(dir, name)
 	if err != nil {
 		return 0, err
 	}
 	return strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
 }
+
 func diskMetric(path string) metricValue {
 	var st syscall.Statfs_t
-	if path == "" || syscall.Statfs(path, &st) != nil {
+	if path == "" || syscall.Statfs(path, &st) != nil || st.Bsize <= 0 {
 		return metricValue{}
 	}
-	total, free := st.Blocks*uint64(st.Bsize), st.Bavail*uint64(st.Bsize)
+	bsize := uint64(st.Bsize)
+	total, free := st.Blocks*bsize, st.Bavail*bsize
 	used := total - free
 	return metricValue{UsedBytes: used, TotalBytes: total, Percent: percent(used, total)}
 }
+
 func percent(used, total uint64) float64 {
 	if total == 0 {
 		return 0
 	}
 	return clampPercent(float64(used) / float64(total) * 100)
 }
+
 func clampPercent(v float64) float64 {
 	if v < 0 {
 		return 0

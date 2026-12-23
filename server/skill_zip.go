@@ -12,21 +12,18 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/text/encoding/simplifiedchinese"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Go's archive/zip ships only two decompressors, Store(0) and Deflate(8), and returns
-// "zip: unsupported compression algorithm" for anything else. Archivers often emit other
-// methods at non-default settings (7-Zip's bzip2, WinZip's zstd), so the two that pure Go
-// can decode are added here; the ones we truly cannot decode (Deflate64 / LZMA / XZ /
-// PPMd / encrypted archives) get a readable message before extraction instead of the raw
-// low-level error being thrown at the user.
+// Zip method IDs supported or reported by skill archive checks.
 const (
 	zipMethodStore     = 0
 	zipMethodDeflate   = 8
 	zipMethodDeflate64 = 9
 	zipMethodBzip2     = 12
 	zipMethodLZMA      = 14
-	zipMethodZstdPKW   = 20 // the id PKWARE originally assigned to zstd
+	zipMethodZstdPKW   = 20
 	zipMethodZstd      = 93
 	zipMethodXZ        = 95
 	zipMethodJPEG      = 96
@@ -35,30 +32,37 @@ const (
 	zipMethodAES       = 99
 )
 
-var zipMethodNames = map[uint16]string{
-	zipMethodStore:     "Store",
-	zipMethodDeflate:   "Deflate",
-	zipMethodDeflate64: "Deflate64",
-	zipMethodBzip2:     "bzip2",
-	zipMethodLZMA:      "LZMA",
-	zipMethodZstdPKW:   "Zstandard",
-	zipMethodZstd:      "Zstandard",
-	zipMethodXZ:        "XZ",
-	zipMethodJPEG:      "JPEG",
-	zipMethodWavPack:   "WavPack",
-	zipMethodPPMd:      "PPMd",
-	zipMethodAES:       "AES encryption",
-}
-
 func zipMethodName(m uint16) string {
-	if n, ok := zipMethodNames[m]; ok {
-		return n
+	switch m {
+	case zipMethodStore:
+		return "Store"
+	case zipMethodDeflate:
+		return "Deflate"
+	case zipMethodDeflate64:
+		return "Deflate64"
+	case zipMethodBzip2:
+		return "bzip2"
+	case zipMethodLZMA:
+		return "LZMA"
+	case zipMethodZstdPKW, zipMethodZstd:
+		return "Zstandard"
+	case zipMethodXZ:
+		return "XZ"
+	case zipMethodJPEG:
+		return "JPEG"
+	case zipMethodWavPack:
+		return "WavPack"
+	case zipMethodPPMd:
+		return "PPMd"
+	case zipMethodAES:
+		return "AES encryption"
+	default:
+		return "unknown"
 	}
-	return "unknown"
 }
 
-// newSkillZipReader parses an uploaded archive and registers the extra decompressors
-// we can support beyond the stdlib's Store/Deflate.
+// newSkillZipReader parses an uploaded archive and registers bzip2 and zstd
+// decompressors along with Store and Deflate.
 func newSkillZipReader(buf []byte) (*zip.Reader, error) {
 	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
 	if err != nil {
@@ -70,19 +74,19 @@ func newSkillZipReader(buf []byte) (*zip.Reader, error) {
 	zdec := zstd.ZipDecompressor(zstd.WithDecoderConcurrency(1))
 	zr.RegisterDecompressor(zipMethodZstd, zdec)
 	zr.RegisterDecompressor(zipMethodZstdPKW, zdec)
+	assert.That(zr != nil, "zip reader must not be nil")
 	return zr, nil
 }
 
-// skillZipEntry pairs a zip entry with its decoded (UTF-8) name — f.Name may hold
-// raw GBK bytes, see zipEntryName.
+// skillZipEntry pairs a zip entry with its decoded UTF-8 file name.
 type skillZipEntry struct {
 	f    *zip.File
 	name string
 }
 
-// skillZipEntries lists the archive's real files (no directory entries, no archiver
-// junk) with their names decoded to UTF-8.
+// skillZipEntries lists real files from the archive with UTF-8 names.
 func skillZipEntries(zr *zip.Reader) []skillZipEntry {
+	assert.That(zr != nil, "zip reader must not be nil")
 	out := make([]skillZipEntry, 0, len(zr.File))
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -91,31 +95,31 @@ func skillZipEntries(zr *zip.Reader) []skillZipEntry {
 		name := zipEntryName(f)
 		if strings.HasPrefix(name, "__MACOSX/") || strings.Contains(name, "/__MACOSX/") ||
 			path.Base(name) == ".DS_Store" {
-			continue // macOS archiver leftovers
+			continue
 		}
 		out = append(out, skillZipEntry{f: f, name: name})
 	}
+	assert.That(len(out) <= len(zr.File), "filtered entries must not exceed archive entries")
 	return out
 }
 
-// zipEntryName returns the entry path as UTF-8. On Windows, 7-Zip / WinRAR / File Explorer
-// write Chinese file names into the zip as GBK when the UTF-8 flag bit is not set; Go keeps
-// those bytes as-is, so the name is neither valid UTF-8 nor able to pass path validation.
-// Fall back to decoding as GBK here.
+// zipEntryName returns the entry path as UTF-8, and decodes GBK names when needed.
 func zipEntryName(f *zip.File) string {
+	assert.That(f != nil, "zip file entry must not be nil")
 	if utf8.ValidString(f.Name) {
 		return f.Name
 	}
 	if dec, err := simplifiedchinese.GBK.NewDecoder().String(f.Name); err == nil && utf8.ValidString(dec) {
 		return dec
 	}
+	assert.That(f.Name != "", "fallback zip entry name must not be empty")
 	return f.Name
 }
 
-// checkSkillZipMethods rejects archives we cannot extract, naming the offending
-// entry and method instead of letting f.Open() fail with an opaque English error.
+// checkSkillZipMethods rejects encrypted or unsupported zip entries.
 func checkSkillZipMethods(entries []skillZipEntry) error {
 	for _, e := range entries {
+		assert.That(e.f != nil, "zip entry must not be nil")
 		if e.f.Flags&0x1 != 0 || e.f.Method == zipMethodAES {
 			return fmt.Errorf("archive is encrypted (%s); please upload an unencrypted zip", e.name)
 		}

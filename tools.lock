@@ -1,0 +1,32 @@
+# Pinned tool versions. Change a value in a reviewed commit.
+
+# zmake: scripts/install-zmake.sh installs the release archive and refuses
+# another checksum.
+ZMAKE_VERSION=v0.2.0
+ZMAKE_SHA256_LINUX_AMD64=26cb25084774a22aa27b40ea09d4dbbd621cb6c76740efda1a469ae8921764af
+ZMAKE_SHA256_LINUX_ARM64=2e02524894eb67e26ae99734d3393aa094f5e412c160dd4fd878294d73c16aeb
+ZMAKE_SHA256_MACOS_ARM64=c462eafb73a40b08b750002fb04d7cce455ed838f0d02fb54fb18ad9f9665f55
+
+# The gate tools of make check. scripts/install-tools.sh installs them for
+# linux-amd64 and refuses another checksum. The release checksums come from the
+# checksum file of each release, taken on 2026-12-21.
+
+# Go: the gates run with this toolchain. golangci-lint v2.15.0 is built with go1.27.
+GO_VERSION=go1.27.3
+
+GOLANGCI_LINT_VERSION=v2.15.0
+GOLANGCI_LINT_SHA256_LINUX_AMD64=9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea
+
+# semscope (NASA Power of 10) and lexiscope (ASD-STE100): release binaries.
+SEMSCOPE_VERSION=v0.2.1
+SEMSCOPE_SHA256_LINUX_AMD64=7fc2c878685ba3bce188b7d4a20197d2dc30c31977812002c1fb849efecd4c18
+LEXISCOPE_VERSION=v0.4.0
+LEXISCOPE_SHA256_LINUX_AMD64=e4ceb114162e76dc9b7ef81e62a54a28a7f69ac902336e5f9b0e5947af2f2b5f
+
+SHELLCHECK_VERSION=v0.11.0
+SHELLCHECK_SHA256_LINUX_AMD64=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+
+# okfw: the OKF wiki tool of make wiki. go install builds this commit, and the
+# Go checksum database checks the module.
+OKFW_MODULE=github.com/infrashift/okf-wiki/cli/cmd/okfw
+OKFW_COMMIT=26574bfdb2a6a63db554fac5778fd5b6ed343b40

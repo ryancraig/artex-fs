@@ -39,7 +39,7 @@ function call(method, params) {
   try {
     await call('initialize', {
       protocolVersion: '2024-11-05', capabilities: {},
-      clientInfo: { name: 'artex-runtime-smoke', version: '1' },
+      clientInfo: { name: 'lantern-runtime-smoke', version: '1' },
     });
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const { tools } = await call('tools/list', {});

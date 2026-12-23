@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -13,7 +14,7 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tr.Close() })
+	mustCloseTraffic(t, tr)
 
 	binaryResp := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01}
 	har := `{
@@ -65,7 +66,7 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 	  }
 	}`
 
-	res, err := tr.ImportHAR([]byte(har))
+	res, err := tr.ImportHAR(context.Background(), []byte(har))
 	if err != nil {
 		t.Fatalf("ImportHAR: %v", err)
 	}
@@ -73,8 +74,8 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 		t.Fatalf("unexpected import result: %+v", res)
 	}
 
-	// Re-importing the exact same HAR skips duplicates cleanly.
-	res2, err := tr.ImportHAR([]byte(har))
+	// Repeat import of the same HAR skips duplicate entries.
+	res2, err := tr.ImportHAR(context.Background(), []byte(har))
 	if err != nil {
 		t.Fatalf("re-import: %v", err)
 	}
@@ -82,8 +83,8 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 		t.Fatalf("expected 2 skipped duplicates, got %+v", res2)
 	}
 
-	// Verify URL userinfo was stripped and body is searchable.
-	rows, total, err := tr.Page(PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1}, 0, 10)
+	// Verify the importer strips URL userinfo and indexes the body.
+	rows, total, err := tr.Page(context.Background(), PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1}, 0, 10)
 	if err != nil || total != 2 || len(rows) != 2 {
 		t.Fatalf("Page got rows=%d total=%d err=%v", len(rows), total, err)
 	}
@@ -93,8 +94,8 @@ func TestHARImportExportRoundTripAndSafety(t *testing.T) {
 		}
 	}
 
-	// Export HAR and verify valid JSON + binary base64 preservation.
-	exp, err := tr.ExportHAR(PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1})
+	// Export HAR and verify valid JSON and base64 binary data.
+	exp, err := tr.ExportHAR(context.Background(), PageQuery{Host: "app.example.com", RespMin: -1, RespMax: -1})
 	if err != nil {
 		t.Fatalf("ExportHAR: %v", err)
 	}

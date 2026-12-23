@@ -4,10 +4,12 @@ import (
 	"context"
 	"log"
 	"sync"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// taskWorkerPool owns the desired plan and all live loops, including retirees.
-// A slot name is never reused until its previous loop has fully settled its work.
+// taskWorkerPool owns the wanted plan and all live loops.
+// A slot name is not used again until its previous loop has finished its work.
 type taskWorkerPool struct {
 	mu      sync.Mutex
 	runtime *taskRuntime
@@ -20,21 +22,29 @@ type workerSlotRuntime struct {
 	pool    *taskWorkerPool
 	slot    WorkerSlot
 	idleCtx context.Context
-	retire  context.CancelFunc // stops claiming/sleeping, never cancels Execute
+	retire  context.CancelFunc // stops idle waits and does not cancel Execute
 }
 
 func (e *Engine) desiredWorkerSlots(t *Task) []WorkerSlot {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
 	slots, err := workerSlotsForTask(t, e.m.WorkerPools(), e.m.Workers())
 	if err != nil {
 		log.Printf("[engine] task %s worker pool invalid, using legacy workers: %v", t.ID, err)
-		slots, _ = ExpandWorkerSlots(nil, workerCountForTask(t, e.m.Workers()))
+		fallback, expandErr := ExpandWorkerSlots(nil, workerCountForTask(t, e.m.Workers()))
+		if expandErr != nil {
+			log.Printf("[engine] task %s fallback worker slots failed: %v", t.ID, expandErr)
+			return nil
+		}
+		slots = fallback
 	}
+	assert.That(len(slots) == 0 || slots[0].Name != "", "each worker slot must have a name")
 	return slots
 }
 
-// ReconcileWorkers applies the latest persisted settings without restarting a task.
-// Claims and retirement share the pool lock, so no retired slot takes new work.
+// ReconcileWorkers applies the latest saved settings to a live task.
+// Claims and retire calls share the pool lock, so no retired slot takes new work.
 func (e *Engine) ReconcileWorkers(t *Task) {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
 	if e.IsDeleting(t.ID) {
@@ -42,9 +52,12 @@ func (e *Engine) ReconcileWorkers(t *Task) {
 	}
 	value, ok := e.workerPools.Load(t.ID)
 	if !ok {
-		return // queued/not started: Run will read the latest configuration
+		return
 	}
-	pool := value.(*taskWorkerPool)
+	pool, ok := value.(*taskWorkerPool)
+	if !ok || pool == nil {
+		return
+	}
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 	if pool.runtime.ctx.Err() != nil {
@@ -65,56 +78,85 @@ func (e *Engine) ReconcileWorkers(t *Task) {
 			e.startWorkerSlotLocked(pool, slot)
 		}
 	}
+	assert.That(pool.desired != nil, "pool desired map must be non-nil")
 }
 
-// ReconcileDefaultWorkers is called after a global workers/pool save. Explicit
-// task overrides keep both their concurrency and legacy task-router profiles.
+// ReconcileDefaultWorkers runs after a global workers or pool save.
+// Explicit task overrides keep their own count and task-router profiles.
 func (e *Engine) ReconcileDefaultWorkers() {
+	assert.That(e != nil, "engine must not be nil")
 	e.workerPools.Range(func(_, value any) bool {
-		t := value.(*taskWorkerPool).task
-		if t.lifecycleSnapshot().WorkerCount == 0 {
-			e.ReconcileWorkers(t)
+		pool, ok := value.(*taskWorkerPool)
+		if !ok || pool == nil || pool.task == nil {
+			return true
+		}
+		if pool.task.lifecycleSnapshot().WorkerCount == 0 {
+			e.ReconcileWorkers(pool.task)
 		}
 		return true
 	})
+	assert.That(e != nil, "reconcile default workers completed")
 }
 
-// WorkerCounts distinguishes live pool loops (including draining workers) from
-// the effective configured target. Neither count is the number of busy intents.
+// WorkerCounts reports live pool loops and the configured target count.
 func (e *Engine) WorkerCounts(t *Task) (actual, target int) {
+	assert.That(e != nil && t != nil, "engine and task must not be nil")
 	if value, ok := e.workerPools.Load(t.ID); ok {
-		pool := value.(*taskWorkerPool)
-		pool.mu.Lock()
-		defer pool.mu.Unlock()
-		return len(pool.loops), len(pool.desired)
+		if pool, typeOK := value.(*taskWorkerPool); typeOK && pool != nil {
+			pool.mu.Lock()
+			defer pool.mu.Unlock()
+			actual, target = len(pool.loops), len(pool.desired)
+			assert.That(actual >= 0 && target >= 0, "worker counts must be non-negative")
+			return actual, target
+		}
 	}
-	return 0, len(e.desiredWorkerSlots(t))
+	target = len(e.desiredWorkerSlots(t))
+	assert.That(target >= 0, "target worker count must be non-negative")
+	return 0, target
 }
 
-// Caller holds deleteMu.RLock and pool.mu. The delete barrier protects wg.Add
-// from StopTask.Wait, including replacements started as a retiree exits.
-func (e *Engine) startWorkerSlotLocked(pool *taskWorkerPool, slot WorkerSlot) {
+func (e *Engine) registerWorkerSlotLocked(pool *taskWorkerPool, slot WorkerSlot) *workerSlotRuntime {
+	assert.That(e != nil && pool != nil, "engine and pool must not be nil")
 	idleCtx, retire := context.WithCancel(pool.runtime.ctx)
 	loop := &workerSlotRuntime{pool: pool, slot: slot, idleCtx: idleCtx, retire: retire}
 	pool.loops[slot.Name] = loop
-	// Publish a fresh immutable routing snapshot. Retired slot routes remain
-	// available for human continuation of paused intents until the name is reused.
 	plan := make(map[string]int64)
 	if old, ok := e.slotPlans.Load(pool.task.ID); ok {
-		for name, profile := range old.(map[string]int64) {
-			plan[name] = profile
+		if oldPlan, typeOK := old.(map[string]int64); typeOK {
+			for name, profile := range oldPlan {
+				plan[name] = profile
+			}
 		}
 	}
 	plan[slot.Name] = slot.ProfileID
 	e.slotPlans.Store(pool.task.ID, plan)
+	assert.That(pool.loops[slot.Name] == loop, "registered loop must match slot entry")
+	return loop
+}
+
+// startWorkerSlotLocked registers a worker slot and starts its lifecycle goroutine.
+// Caller holds deleteMu.RLock and pool.mu.
+func (e *Engine) startWorkerSlotLocked(pool *taskWorkerPool, slot WorkerSlot) {
+	assert.That(e != nil && pool != nil, "engine and pool must not be nil")
+	loop := e.registerWorkerSlotLocked(pool, slot)
 	pool.runtime.wg.Add(1)
+	assert.That(loop != nil, "worker slot runtime must not be nil")
 	runTaskRoutine(pool.runtime, func(ctx context.Context) {
-		defer e.finishWorkerSlot(loop)
-		e.workerLoop(ctx, pool.task, slot, loop)
+		e.runWorkerSlotLifecycle(ctx, loop)
 	})
 }
 
-func (e *Engine) finishWorkerSlot(loop *workerSlotRuntime) {
+func (e *Engine) runWorkerSlotLifecycle(ctx context.Context, loop *workerSlotRuntime) {
+	assert.That(e != nil && loop != nil, "engine and worker loop must not be nil")
+	for loop != nil {
+		e.workerLoop(ctx, loop.pool.task, loop.slot, loop)
+		loop = e.finishOrReplaceWorkerSlot(loop)
+	}
+	assert.That(loop == nil, "worker slot lifecycle exited with active loop")
+}
+
+func (e *Engine) finishOrReplaceWorkerSlot(loop *workerSlotRuntime) *workerSlotRuntime {
+	assert.That(e != nil && loop != nil, "engine and worker loop must not be nil")
 	loop.retire()
 	e.deleteMu.RLock()
 	defer e.deleteMu.RUnlock()
@@ -125,7 +167,11 @@ func (e *Engine) finishWorkerSlot(loop *workerSlotRuntime) {
 	e.slotState.Delete(pool.task.ID + "/" + loop.slot.Name)
 	if !e.IsDeleting(pool.task.ID) && pool.runtime.ctx.Err() == nil {
 		if slot, needed := pool.desired[loop.slot.Name]; needed {
-			e.startWorkerSlotLocked(pool, slot)
+			next := e.registerWorkerSlotLocked(pool, slot)
+			assert.That(next != nil, "replacement worker slot must not be nil")
+			return next
 		}
 	}
+	assert.That(pool.loops[loop.slot.Name] == nil, "retired slot must be removed from loops")
+	return nil
 }

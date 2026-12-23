@@ -2,81 +2,71 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"text/template"
 	"time"
+
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/internal/untrusted"
 )
-
-// PromptOverride, if set, returns the stored system-prompt template for an agent
-// key and whether one exists. The server wires it to the PG agent_prompts table.
-// When nil or no override exists, agents use their built-in default prompt — so
-// behavior is identical until a user edits a prompt in the UI.
-var PromptOverride func(agentKey string) (string, bool)
-
-// OpsecEnabled is wired by the server to the persisted global setting. Keeping
-// the block here makes it a code-owned runtime tail: database-edited prompts
-// cannot accidentally remove the operational safety guidance.
-var OpsecEnabled func() bool
 
 const opsecPromptBlock = `[OPSEC rules (hard constraints, second only to the authorized scope and the task's operation constraints)]
 
 - Reuse existing traffic, browser sessions and verified evidence first; when something can be done through traffic_search/traffic_get or the browser, do not repeat a direct request.
 - Every interaction with the target must go through the platform-configured recording proxy or the browser tools, so that requests are traceable.
-- Do not access the target directly with the default request headers of tools such as bare curl, urllib or requests. Prefer reusing the request characteristics found in the target's existing traffic, such as User-Agent, Accept, Referer and Cookie; the default UA of the platform HTTP tools and collection templates is supplied by the system's randomization policy, redirects and retries of the same request must stay consistent, and an explicitly configured UA takes precedence.
+- Prefer the platform HTTP tools and collection templates to bare curl, urllib or requests, so that each request has the configured User-Agent. The default User-Agent identifies Lantern to the owner of the target. Do not change, rotate or forge it, unless the operator configured a different value or a task constraint requires one.
 - Do not bypass certificate verification with -k, --ignore-https-errors, verify=False or similar; when the platform proxy CA is configured, verify normally.
-- No bulk concurrency, fast loops, unrestrained retries, port sweeps, directory brute-forcing or large-scale scanning; on rate limiting, a CAPTCHA, a WAF or an abnormal response, stop the current direction immediately, and do not continue it by switching the UA.
+- No bulk concurrency, fast loops, unrestrained retries, port sweeps, directory brute-forcing or large-scale scanning; on rate limiting, a CAPTCHA, a WAF or an abnormal response, stop the current direction immediately. Do not continue it with a different User-Agent or address.
 - OPSEC does not widen the authorized scope; when a target, host, port, path or account is not within the authorized scope, it must not be accessed.
 - Whether requests and responses are recorded is the responsibility of the platform proxy and the browser; do not additionally copy full request headers, cookies or response bodies.`
 
-// Prompt-variable structs — fields mirror each agent's catalog (docs §5a) so a
-// user template referencing a catalog variable renders; referencing anything else
-// fails template execution and falls back to the built-in default.
+// PlannerVars holds template variables for the planner system prompt.
 type PlannerVars struct{ Goal, Scope, AssetSummary, DataDir, Now string }
+
+// WorkerVars holds template variables for the worker system prompt.
 type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
+
+// MainVars holds template variables for the main agent system prompt.
 type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
+
+// GoalsVars holds template variables for the goal decomposer system prompt.
 type GoalsVars struct{ EngagementDescription, DataDir, Now string }
 
-// nowStr is the server-local wall-clock string exposed as the universal {{.Now}}
-// prompt variable. renderSystem runs on every agent turn/round, so this is fresh
-// each run — a prompt can subtract it from a fixed start stamp to reason about
-// elapsed time (e.g. a timed benchmark's "last N hours" window).
-func nowStr() string { return time.Now().Format("2006-01-02 15:04:05 MST") }
+// nowStr returns the UTC hour-rounded timestamp for the {{.Now}} prompt variable.
+// Hour granularity keeps the prompt prefix stable across turns for cache hits.
+func nowStr() string {
+	out := time.Now().UTC().Format("2006-01-02 15:00 UTC")
+	assert.That(out != "", "formatted UTC timestamp must not be empty")
+	assert.That(len(out) == len("2006-01-02 15:00 UTC"), "UTC timestamp length mismatch")
+	return out
+}
 
-// renderSystem returns the rendered system-prompt BODY (section [A]) for agentKey.
-// Precedence: the DB-stored template (if any) over the built-in default template
-// (def). BOTH are Go templates now — the built-in default is seeded into the DB
-// verbatim, so the two paths render identically until a user edits the prompt.
-// Rendering always runs (def used to be pre-substituted plain text; it is now a
-// {{.Var}} template like the DB one). On any render error we fall back to the
-// default template, then to the raw default string — an agent never starts with a
-// half-rendered prompt. Callers append the code-owned tail (trafficTool / intermediate-artifact
-// output rules) AFTER this, so those can't be edited away via the DB body.
-func renderSystem(agentKey, def string, vars any) string {
+// renderSystem renders the system prompt body for agentKey.
+// Stored prompt overrides replace def, and render failures fall back to def.
+func renderSystem(ctx context.Context, agentKey, def string, vars any) string {
+	assert.That(def != "", "default prompt template must not be empty")
+	hooks := RuntimeHooksFrom(ctx)
 	tmpl := def
-	if PromptOverride != nil {
-		if t, ok := PromptOverride(agentKey); ok && t != "" {
-			tmpl = t
-		}
+	if t, ok := hooks.PromptOverride(agentKey); ok && t != "" {
+		tmpl = t
+	}
+	tail := "\n\n" + untrusted.SystemPromptBoundary()
+	if hooks.OpsecEnabled() {
+		tail += "\n\n" + opsecPromptBlock
 	}
 	if out, err := renderTmpl(tmpl, vars); err == nil {
-		if OpsecEnabled != nil && OpsecEnabled() {
-			return out + "\n\n" + opsecPromptBlock
-		}
-		return out
+		assert.That(tail != "", "prompt safety tail must not be empty")
+		return out + tail
 	}
-	// DB template broke (e.g. references an out-of-catalog var) → code default.
+	// Stored template failed to render; fall back to the built-in default template.
 	if out, err := renderTmpl(def, vars); err == nil {
-		if OpsecEnabled != nil && OpsecEnabled() {
-			return out + "\n\n" + opsecPromptBlock
-		}
-		return out
+		return out + tail
 	}
-	if OpsecEnabled != nil && OpsecEnabled() {
-		return def + "\n\n" + opsecPromptBlock
-	}
-	return def
+	return def + tail
 }
 
 func renderTmpl(tmpl string, vars any) (string, error) {
+	assert.That(tmpl != "", "template text must not be empty")
 	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
 	if err != nil {
 		return "", err
@@ -85,5 +75,7 @@ func renderTmpl(tmpl string, vars any) (string, error) {
 	if err := t.Execute(&b, vars); err != nil {
 		return "", err
 	}
-	return b.String(), nil
+	out := b.String()
+	assert.That(b.Len() == len(out), "rendered template byte count mismatch")
+	return out, nil
 }

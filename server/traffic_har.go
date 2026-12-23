@@ -1,20 +1,23 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/traffic"
 )
 
-// importTrafficHAR handles POST /api/traffic/import/har: ingests a HAR 1.2 JSON
-// capture (up to 32 MiB, 2,000 entries) into the recording traffic store so
-// agents can query imported Burp/browser sessions immediately.
+// importTrafficHAR handles POST /api/traffic/import/har and loads a HAR 1.2 JSON
+// capture into the traffic store.
 func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, http.StatusServiceUnavailable, "traffic store unavailable")
@@ -31,51 +34,71 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "failed to read HAR body: "+err.Error())
 		return
 	}
-	res, err := tr.ImportHAR(raw)
+	res, err := tr.ImportHAR(context.WithoutCancel(r.Context()), raw)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	assert.That(res.Imported >= 0, "HAR import count must be non-negative")
 	writeJSON(w, http.StatusOK, res)
 }
 
-// exportTrafficHAR handles GET /api/traffic/export/har: exports filtered
-// traffic exchanges as a HAR 1.2 document using the same filter query
-// parameters as GET /api/traffic.
+func (s *Server) resolveHARScopeHosts(rawTaskID string) (hosts []string, scoped bool, status int, msg string) {
+	assert.That(s != nil && s.m != nil, "server manager must not be nil")
+	if rawTaskID == "" {
+		return nil, false, 0, ""
+	}
+	if s.m.Assets() == nil {
+		return nil, true, http.StatusServiceUnavailable, "asset store unavailable"
+	}
+	taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
+	if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
+		return nil, true, http.StatusNotFound, "task not found"
+	}
+	hosts, err = s.m.Assets().HostsByTaskWithSources(taskID)
+	if err != nil {
+		return nil, true, http.StatusInternalServerError, err.Error()
+	}
+	assert.That(taskID > 0, "resolved task id must be positive")
+	return hosts, true, 0, ""
+}
+
+func writeHARBytes(w http.ResponseWriter, exported, totalMatched int, truncated bool, truncatedReason string, data []byte) {
+	assert.That(w != nil, "response writer must not be nil")
+	stamp := time.Now().UTC().Format("20060102-150405")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="lantern-traffic-`+stamp+`.har"`)
+	w.Header().Set("X-Lantern-HAR-Exported", strconv.Itoa(exported))
+	w.Header().Set("X-Lantern-HAR-Total-Matched", strconv.Itoa(totalMatched))
+	if truncated {
+		w.Header().Set("X-Lantern-HAR-Truncated", "true")
+		w.Header().Set("X-Lantern-HAR-Truncated-Reason", truncatedReason)
+	}
+	w.WriteHeader(http.StatusOK)
+	assert.That(len(data) > 0, "HAR payload must not be empty")
+	if _, err := w.Write(data); err != nil {
+		log.Printf("[traffic] write HAR response: %v", err)
+	}
+}
+
+// exportTrafficHAR handles GET /api/traffic/export/har and exports filtered
+// traffic exchanges as a HAR 1.2 document.
 func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, http.StatusServiceUnavailable, "traffic store unavailable")
 		return
 	}
 	q := r.URL.Query()
-	var taskHosts []string
-	taskScoped := false
-	if rawTaskID := strings.TrimSpace(q.Get("task_id")); rawTaskID != "" {
-		taskScoped = true
-		if s.m.Assets() == nil {
-			writeErr(w, http.StatusServiceUnavailable, "asset store unavailable")
-			return
-		}
-		taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
-		if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
-			writeErr(w, http.StatusNotFound, "task not found")
-			return
-		}
-		taskHosts, err = s.m.Assets().HostsByTaskWithSources(taskID)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+	taskHosts, taskScoped, status, msg := s.resolveHARScopeHosts(strings.TrimSpace(q.Get("task_id")))
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
 	}
 	if taskScoped && len(taskHosts) == 0 {
-		stamp := time.Now().UTC().Format("20060102-150405")
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="artex-traffic-`+stamp+`.har"`)
-		w.Header().Set("X-ARTEX-HAR-Exported", "0")
-		w.Header().Set("X-ARTEX-HAR-Total-Matched", "0")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"log":{"version":"1.2","creator":{"name":"FailSafe ARTEX","version":"v0.3.32"},"entries":[]}}`))
+		emptyHAR := []byte(`{"log":{"version":"1.2","creator":{"name":"Lantern","version":"v0.3.32"},"entries":[]}}`)
+		writeHARBytes(w, 0, 0, false, "", emptyHAR)
 		return
 	}
 	pageQuery := traffic.PageQuery{
@@ -89,20 +112,11 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
 		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
 	}
-	exp, err := tr.ExportHAR(pageQuery)
+	exp, err := tr.ExportHAR(r.Context(), pageQuery)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	stamp := time.Now().UTC().Format("20060102-150405")
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="artex-traffic-`+stamp+`.har"`)
-	w.Header().Set("X-ARTEX-HAR-Exported", strconv.Itoa(exp.Exported))
-	w.Header().Set("X-ARTEX-HAR-Total-Matched", strconv.Itoa(exp.TotalMatched))
-	if exp.Truncated {
-		w.Header().Set("X-ARTEX-HAR-Truncated", "true")
-		w.Header().Set("X-ARTEX-HAR-Truncated-Reason", exp.TruncatedReason)
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(exp.Data)
+	assert.That(exp.Exported >= 0, "HAR export count must be non-negative")
+	writeHARBytes(w, exp.Exported, exp.TotalMatched, exp.Truncated, exp.TruncatedReason, exp.Data)
 }

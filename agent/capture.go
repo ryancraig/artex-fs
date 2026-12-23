@@ -2,161 +2,247 @@ package agent
 
 import (
 	"context"
+	"log"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/intercept"
+	"github.com/infrashift/lantern/internal/assert"
+	"github.com/infrashift/lantern/sidequestion"
 )
 
-// captureRun drives one agent turn-to-completion over Session.Prompt and emits a
-// coalesced ActivityRecord per execution step (tool_use / tool_result / text /
-// thinking / result). It is shared by every LLM agent in the system (worker,
-// planner, …) so their execution is visible instead of a black box — the old
-// agentcore.Run discarded every event. The emitted records carry only
-// Kind/Tool/ToolUseID/IsError/Summary/Detail; the caller's emit fills in
-// IntentID/Worker. Returns the final assistant text + terminal error.
-//
-// KindText/KindThinking arrive as streaming deltas (one event per fragment); a
-// contiguous run is coalesced into a single record so the trace shows whole
-// messages, not dozens of fragments.
-func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+// captureRun runs one prompt on a new session and emits coalesced activity records.
+func captureRun(ctx context.Context, opts agentcore.Options, input string, emit ActivityEmitter) (string, harness.TerminalReason, error) {
+	assert.That(ctx != nil, "context must not be nil")
 	s := newAgentSession(opts)
-	defer s.Close() // release the session's background-task manager (temp dir + processes)
+	assert.That(s != nil, "created agent session must not be nil")
+	defer func() {
+		if closeErr := s.Close(); closeErr != nil {
+			log.Printf("[agent] close session: %v", closeErr)
+		}
+	}()
 	return captureRunSession(ctx, s, input, emit)
 }
 
-// captureRunSession is captureRun over an existing session, so a caller can run
-// multiple prompts on the SAME conversation (e.g. a settlement round that reuses
-// the worker's accumulated context after the main run hit max_turns).
-func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
+// captureRunSession runs one prompt on an active session so callers can reuse
+// chat history across multiple prompts.
+func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit ActivityEmitter) (string, harness.TerminalReason, error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(s != nil, "session must not be nil")
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
-	var reason harness.TerminalReason
-	rec := func(r db.Activity) {
-		if r.Kind == "text" || r.Kind == "tool_result" {
-			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: r.Detail, IsError: r.IsError})
-		}
-		if emit != nil {
-			emit(r)
-		}
-	}
-	toolNames := map[string]string{} // tool_use id -> name, to label results
 
-	var tbuf strings.Builder
-	var tkind string
-	flush := func() {
-		if tbuf.Len() == 0 {
-			return
-		}
-		s := strings.TrimSpace(tbuf.String())
-		k := tkind
-		tbuf.Reset()
-		tkind = ""
-		if s != "" {
-			rec(db.Activity{Kind: k, Summary: firstLine(s, 200), Detail: s})
-		}
+	st := &captureState{
+		ctx:        ctx,
+		emit:       emit,
+		auditTrace: auditTrace,
+		toolNames:  map[string]string{},
+		lastTool:   &runTrace{startedAt: time.Now()},
 	}
-	addDelta := func(kind, text string) {
-		if text == "" {
-			return
-		}
-		if tkind != "" && tkind != kind {
-			flush()
-		}
-		tkind = kind
-		tbuf.WriteString(text)
-	}
-	lastTool := &runTrace{startedAt: time.Now()}
-	var lastUsage *llm.Usage
-
-	var finalText string
-	var rerr error
 	for ev, err := range s.Prompt(ctx, input) {
 		if err != nil {
-			flush()
-			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
-				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
-				rec(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
-				return finalText, reason, ctx.Err()
-			}
-			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "Execution error: " + err.Error(), Detail: err.Error()}, lastUsage))
-			return finalText, reason, err
+			return st.handleStreamError(err)
 		}
-		switch ev.Kind {
-		case harness.KindToolUse:
-			if ev.ToolUse == nil {
-				continue
-			}
-			flush()
-			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			in := string(ev.ToolUse.Input)
-			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
-			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
-				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
-		case harness.KindToolResult:
-			if ev.ToolResult == nil {
-				continue
-			}
-			flush()
-			out := blocksText(ev.ToolResult.Content)
-			lastTool.done(ev.ToolResult.ToolUseID)
-			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
-		case harness.KindText:
-			addDelta("text", ev.Text)
-		case harness.KindThinking:
-			addDelta("thinking", ev.Text)
-		case harness.KindUsage:
-			// live cumulative token usage (per model turn). Emitted as a non-rendered
-			// "usage" activity carrying only the token fields; the UI uses the latest
-			// one for a running session's live token count. Don't flush() here — the
-			// buffered final-answer text must stay for the KindResult de-dup.
-			if ev.Usage != nil {
-				u := *ev.Usage
-				lastUsage = &u
-				rec(db.Activity{Kind: "usage",
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
-			}
-		case harness.KindResult:
-			if ev.Terminal != nil {
-				if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
-					sidequestion.Finish(ctx, ev.Terminal.Messages)
-				}
-				finalText = ev.Terminal.Text
-				reason = ev.Terminal.Reason
-				// the buffered tail text usually equals Terminal.Text (final answer);
-				// drop it to avoid a duplicate record, the result row carries it.
-				if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
-					tbuf.Reset()
-					tkind = ""
-				}
-				flush() // flush any trailing thinking / non-final text
-				sum, detail := ev.Terminal.Text, ev.Terminal.Text
-				if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
-					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
-				}
-				u := ev.Terminal.Usage // cumulative token usage for this session
-				rec(db.Activity{Kind: "result", IsError: ev.Terminal.Err != nil,
-					Summary: firstLine(sum, 400), Detail: detail,
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
-				if ev.Terminal.Err != nil {
-					rerr = ev.Terminal.Err
-				}
-			}
-		}
+		st.handleEvent(ev)
 	}
-	flush() // safety: any unflushed text if the stream ended without KindResult
-	return finalText, reason, rerr
+	st.flush()
+	assert.That(st.tbuf.Len() == 0, "text buffer must be empty after flush")
+	return st.finalText, st.reason, st.rerr
+}
+
+type captureState struct {
+	ctx        context.Context
+	emit       ActivityEmitter
+	auditTrace *intercept.Trace
+	toolNames  map[string]string
+	tbuf       strings.Builder
+	tkind      string
+	lastTool   *runTrace
+	lastUsage  *llm.Usage
+	finalText  string
+	reason     harness.TerminalReason
+	rerr       error
+}
+
+func (st *captureState) record(r db.Activity) {
+	assert.That(st != nil, "capture state must not be nil")
+	assert.That(st.auditTrace != nil, "capture audit trace must not be nil")
+	assert.That(r.Kind != "", "activity kind must not be empty")
+	if r.Kind == "text" || r.Kind == "tool_result" {
+		st.auditTrace.Append(db.InterceptContextEntry{
+			Kind:      r.Kind,
+			Tool:      r.Tool,
+			ToolUseID: r.ToolUseID,
+			Text:      r.Detail,
+			IsError:   r.IsError,
+		})
+	}
+	if st.emit != nil {
+		st.emit.Emit(r)
+	}
+}
+
+func (st *captureState) flush() {
+	assert.That(st != nil, "capture state must not be nil")
+	if st.tbuf.Len() == 0 {
+		return
+	}
+	text := strings.TrimSpace(st.tbuf.String())
+	kind := st.tkind
+	st.tbuf.Reset()
+	st.tkind = ""
+	if text != "" {
+		st.record(db.Activity{Kind: kind, Summary: firstLine(text, 200), Detail: text})
+	}
+	assert.That(st.tbuf.Len() == 0 && st.tkind == "", "flush must reset text buffer and kind")
+}
+
+func (st *captureState) addDelta(kind, text string) {
+	assert.That(st != nil, "capture state must not be nil")
+	assert.That(kind != "", "delta kind must not be empty")
+	if text == "" {
+		return
+	}
+	if st.tkind != "" && st.tkind != kind {
+		st.flush()
+	}
+	st.tkind = kind
+	st.tbuf.WriteString(text)
+	assert.That(st.tkind == kind, "delta kind mismatch")
+	assert.That(st.tbuf.Len() > 0, "delta buffer must not be empty")
+}
+
+func (st *captureState) handleStreamError(err error) (string, harness.TerminalReason, error) {
+	assert.That(st != nil, "capture state must not be nil")
+	assert.That(err != nil, "stream error must not be nil")
+	st.flush()
+	assert.That(st.tbuf.Len() == 0, "buffer must be empty before recording stream error")
+	if st.ctx.Err() != nil {
+		sum, detail := terminalText(st.ctx, &harness.Terminal{Reason: st.reason, Err: st.ctx.Err()}, st.lastTool)
+		st.record(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, st.lastUsage))
+		return st.finalText, st.reason, st.ctx.Err()
+	}
+	st.record(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "Execution error: " + err.Error(), Detail: err.Error()}, st.lastUsage))
+	return st.finalText, st.reason, err
+}
+
+func (st *captureState) handleEvent(ev harness.Event) {
+	assert.That(st != nil, "capture state must not be nil")
+	assert.That(st.auditTrace != nil, "capture audit trace must not be nil")
+	switch ev.Kind {
+	case harness.KindToolUse:
+		st.handleToolUse(ev.ToolUse)
+	case harness.KindToolResult:
+		st.handleToolResult(ev.ToolResult)
+	case harness.KindText:
+		st.addDelta("text", ev.Text)
+	case harness.KindThinking:
+		st.addDelta("thinking", ev.Text)
+	case harness.KindUsage:
+		st.handleUsage(ev.Usage)
+	case harness.KindResult:
+		st.handleResult(ev.Terminal)
+	}
+}
+
+func (st *captureState) handleToolUse(tu *llm.ContentBlock) {
+	assert.That(st != nil, "capture state must not be nil")
+	if tu == nil {
+		return
+	}
+	st.flush()
+	st.toolNames[tu.ID] = tu.Name
+	in := string(tu.Input)
+	st.lastTool.start(tu.ID, tu.Name, in)
+	st.auditTrace.Start(tu.ID, tu.Name, tu.Input)
+	st.record(db.Activity{
+		Kind:      "tool_use",
+		Tool:      tu.Name,
+		ToolUseID: tu.ID,
+		Summary:   tu.Name + " " + firstLine(in, 200),
+		Detail:    in,
+	})
+	assert.That(st.toolNames[tu.ID] == tu.Name, "tool name index mismatch")
+}
+
+func (st *captureState) handleToolResult(tr *llm.ContentBlock) {
+	assert.That(st != nil, "capture state must not be nil")
+	if tr == nil {
+		return
+	}
+	st.flush()
+	out := blocksText(tr.Content)
+	st.lastTool.done(tr.ToolUseID)
+	st.auditTrace.Complete(tr.ToolUseID, out, tr.IsError)
+	st.record(db.Activity{
+		Kind:      "tool_result",
+		Tool:      st.toolNames[tr.ToolUseID],
+		ToolUseID: tr.ToolUseID,
+		IsError:   tr.IsError,
+		Summary:   firstLine(out, 200),
+		Detail:    out,
+	})
+	assert.That(st.tbuf.Len() == 0, "buffer must be flushed on tool result")
+}
+
+func (st *captureState) handleUsage(usage *llm.Usage) {
+	assert.That(st != nil, "capture state must not be nil")
+	if usage == nil {
+		return
+	}
+	// Do not flush buffered text here so KindResult can deduplicate final output.
+	u := *usage
+	st.lastUsage = &u
+	st.record(db.Activity{
+		Kind:             "usage",
+		InputTokens:      &u.InputTokens,
+		OutputTokens:     &u.OutputTokens,
+		CacheReadTokens:  &u.CacheReadTokens,
+		CacheWriteTokens: &u.CacheWriteTokens,
+	})
+	assert.That(st.lastUsage != nil, "recorded usage must be cached")
+}
+
+func (st *captureState) handleResult(term *harness.Terminal) {
+	assert.That(st != nil, "capture state must not be nil")
+	if term == nil {
+		return
+	}
+	if term.Reason != harness.ReasonAbortedStreaming {
+		sidequestion.Finish(st.ctx, term.Messages)
+	}
+	st.finalText = term.Text
+	st.reason = term.Reason
+	if st.tkind == "text" && strings.TrimSpace(st.tbuf.String()) == strings.TrimSpace(term.Text) {
+		st.tbuf.Reset()
+		st.tkind = ""
+	}
+	st.flush()
+	sum, detail := term.Text, term.Text
+	if sum == "" || term.Reason == harness.ReasonAbortedTools || term.Reason == harness.ReasonAbortedStreaming {
+		sum, detail = terminalText(st.ctx, term, st.lastTool)
+	}
+	u := term.Usage
+	st.record(db.Activity{
+		Kind:             "result",
+		IsError:          term.Err != nil,
+		Summary:          firstLine(sum, 400),
+		Detail:           detail,
+		InputTokens:      &u.InputTokens,
+		OutputTokens:     &u.OutputTokens,
+		CacheReadTokens:  &u.CacheReadTokens,
+		CacheWriteTokens: &u.CacheWriteTokens,
+	})
+	if term.Err != nil {
+		st.rerr = term.Err
+	}
+	assert.That(st.tbuf.Len() == 0, "buffer must be empty after terminal result")
 }
 
 func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
@@ -168,10 +254,10 @@ func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
 	activity.OutputTokens = &u.OutputTokens
 	activity.CacheReadTokens = &u.CacheReadTokens
 	activity.CacheWriteTokens = &u.CacheWriteTokens
+	assert.That(activity.InputTokens != nil && activity.OutputTokens != nil, "usage pointers must be attached")
 	return activity
 }
 
-// blocksText concatenates the text of a tool-result's content blocks.
 func blocksText(blocks []llm.ContentBlock) string {
 	var b strings.Builder
 	for _, bl := range blocks {
@@ -182,24 +268,25 @@ func blocksText(blocks []llm.ContentBlock) string {
 			b.WriteString(bl.Text)
 		}
 	}
-	return b.String()
+	out := b.String()
+	assert.That(len(out) == b.Len(), "block text byte count mismatch")
+	return out
 }
 
-// firstLine returns a single-line, rune-capped preview for the summary column.
-func firstLine(s string, max int) string {
+func firstLine(s string, maxLen int) string {
+	assert.That(maxLen >= 0, "max preview runes must be non-negative")
 	s = strings.TrimSpace(s)
 	if before, _, found := strings.Cut(s, "\n"); found {
 		s = before
 	}
-	if utf8.RuneCountInString(s) > max {
-		s = string([]rune(s)[:max]) + "…"
+	if utf8.RuneCountInString(s) > maxLen {
+		s = string([]rune(s)[:maxLen]) + "…"
 	}
+	assert.That(!strings.ContainsRune(s, '\n'), "preview must not contain newlines")
 	return s
 }
 
-// Preserve the recorded session's visible messages, excluding thinking blocks.
-// This is audit context; the judge receives only bounded, paired execution
-// evidence selected from it, never assistant prose or thinking blocks.
+// approvalHistory extracts visible text, tool calls, and tool results for audit context.
 func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 	var entries []db.InterceptContextEntry
 	for _, message := range messages {
@@ -218,5 +305,6 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 			entries = append(entries, entry)
 		}
 	}
+	assert.That(len(messages) > 0 || len(entries) == 0, "empty messages must yield empty approval history")
 	return entries
 }

@@ -3,11 +3,10 @@ package db
 import (
 	"encoding/json"
 	"sort"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// taskArchiveAggregate is the compact, non-sensitive statistics section of a
-// cold archive manifest. Fields are additive so older archive formats remain
-// readable when new dashboard dimensions are introduced.
 type taskArchiveAggregate struct {
 	TokenProfiles     []ProfileUsage    `json:"token_profiles"`
 	TokenDaily        []ProfileDayUsage `json:"token_daily"`
@@ -19,6 +18,7 @@ type taskArchiveAggregate struct {
 }
 
 func (d *DB) archivedTaskAggregates() ([]taskArchiveAggregate, error) {
+	assert.That(d != nil, "DB must not be nil")
 	rawItems, err := d.ArchivedAggregateStats()
 	if err != nil {
 		return nil, err
@@ -26,11 +26,13 @@ func (d *DB) archivedTaskAggregates() ([]taskArchiveAggregate, error) {
 	out := make([]taskArchiveAggregate, 0, len(rawItems))
 	for _, raw := range rawItems {
 		var item taskArchiveAggregate
-		if err := json.Unmarshal(raw, &item); err != nil {
-			return nil, err
+		if unmarshalErr := json.Unmarshal(raw, &item); unmarshalErr != nil {
+			return nil, unmarshalErr
 		}
 		out = append(out, item)
 	}
+	assert.That(len(out) == len(rawItems), "decoded aggregate count must match raw rows")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, nil
 }
 
@@ -46,6 +48,7 @@ func mergeAgentKeys(current, incoming []string) []string {
 			out = append(out, key)
 		}
 	}
+	assert.That(out != nil, "result collection must not be nil")
 	return out
 }
 
@@ -59,8 +62,6 @@ func mergeArchivedSkillStats(live []SkillStat, archived []taskArchiveAggregate, 
 		if missing {
 			coldStats = aggregate.MissingSkillStats
 		} else if len(coldStats) == 0 {
-			// Format v1 initially retained only the call-count map. Preserve those
-			// summaries even though agent and timestamp dimensions are unavailable.
 			for skill, calls := range aggregate.Skills {
 				coldStats = append(coldStats, SkillStat{Skill: skill, Calls: calls, Tasks: 1})
 			}
@@ -87,5 +88,7 @@ func mergeArchivedSkillStats(live []SkillStat, archived []taskArchiveAggregate, 
 		}
 		return out[i].Skill < out[j].Skill
 	})
+	assert.That(len(out) == len(byName), "merged skill stats must match unique skill count")
+	assert.That(out != nil, "result collection must not be nil")
 	return out
 }

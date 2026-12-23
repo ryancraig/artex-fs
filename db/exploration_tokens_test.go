@@ -10,13 +10,13 @@ func TestTokenStatsBySessionUsesCompleteIntentHistory(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	expID, err := d.CreateExploration("token sessions", "aggregate complete session history")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	defer cleanupExec(d, `DELETE FROM explorations WHERE id=$1`, expID)
 	store := d.Exploration(expID)
 
 	intentID, err := store.AddIntent(map[string]any{"summary": "worker session"}, 1, nil, "planner")
@@ -32,7 +32,7 @@ func TestTokenStatsBySessionUsesCompleteIntentHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, otherExpID)
+	defer cleanupExec(d, `DELETE FROM explorations WHERE id=$1`, otherExpID)
 	foreignIntentID, err := d.Exploration(otherExpID).AddIntent(map[string]any{"summary": "foreign worker"}, 1, nil, "planner")
 	if err != nil {
 		t.Fatal(err)
@@ -55,20 +55,18 @@ func TestTokenStatsBySessionUsesCompleteIntentHistory(t *testing.T) {
 
 	appendResult(nil, "mainagent", 11, 12, 13, 14)
 	appendResult(nil, "planner", 21, 22, 23, 24)
-	// More than ActivityPage's default limit proves this aggregate reads the
-	// persisted history directly instead of summing the currently loaded page.
+	// Exceed the ActivityPage limit to prove the aggregate queries full history directly.
 	const completedRuns = 205
 	for i := 0; i < completedRuns; i++ {
 		appendResult(&intentID, fmt.Sprintf("work#%d", i%3+1), 1, 2, 3, 4)
 	}
 
-	// All three rows remain part of the legacy worker/whole-task totals, but none
-	// represents a local Worker session and therefore none may create intent:*.
+	// All three rows count in legacy totals, so none create an intent:* session.
 	appendResult(&factID, "work#fact", 31, 32, 33, 34)
 	appendResult(nil, "work#missing-node", 41, 42, 43, 44)
 	appendResult(&foreignIntentID, "work#foreign", 51, 52, 53, 54)
 	ignoredInput := 1000
-	if _, err := store.AppendActivity(Activity{
+	if _, err = store.AppendActivity(Activity{
 		NodeID:      &intentID,
 		Worker:      "work#1",
 		Kind:        "usage",

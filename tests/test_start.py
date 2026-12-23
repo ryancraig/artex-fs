@@ -15,10 +15,10 @@ import unittest
 @unittest.skipUnless(os.name == "posix", "start.sh requires a POSIX shell")
 class StartTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="artex-start-test-")
+        self.directory = tempfile.TemporaryDirectory(prefix="lantern-start-test-")
         self.root = Path(self.directory.name)
         shutil.copyfile(Path(__file__).resolve().parents[1] / "start.sh", self.root / "start.sh")
-        self.write_executable("artex", """
+        self.write_executable("lantern", """
 import json, os, signal, sys, time
 from pathlib import Path
 attempts = Path('attempts')

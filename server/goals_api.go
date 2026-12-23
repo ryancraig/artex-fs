@@ -1,22 +1,22 @@
 package server
 
 import (
-	"encoding/json"
+	"context"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Manual CRUD endpoints for the overview's "Goal management" card. They write the same goal nodes as
-// the agent-side set_goals tool, but the entry point is a human adding/editing/deleting directly in the
-// UI; after an add/edit the "revive task" logic is reused (admitTask resume: terminal -> running, unpause,
-// queue if necessary), while a delete does not revive (product decision). Every mutating handler goes
-// through beginTaskOperation/decInflight to avoid racing with task deletion (same as the intent CRUD).
+// Manual goal CRUD endpoints write the same goal nodes as set_goals.
+// Add and edit revive the task, and delete does not revive the task.
 
-// listGoals returns all goals of this task (text/vulnclass/state already split out) for the goal-management card to render.
+// listGoals returns all goals of the task.
 func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -27,13 +27,13 @@ func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(t.ID != "", "task id must not be empty")
 	writeJSON(w, 200, map[string]any{"goals": goalDTOs(goals)})
 }
 
-// addGoal manually adds a goal: persist it (attached under the task root via spawns) -> record a
-// "goal added" trigger that wakes the planner -> revive the task so the Planner re-judges completion
-// against the new goal.
+// addGoal saves a goal node, notifies the planner, and revives the task.
 func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -49,8 +49,8 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		Text      string `json:"text"`
 		VulnClass string `json:"vulnclass"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#GoalRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -67,23 +67,25 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
-		_ = t.Store.Link(of, db.RelSpawns, id) // goal descends from the task root (origin fact)
+	if of, originErr := t.Store.OriginFactID(); originErr == nil && of > 0 && id > 0 {
+		if linkErr := t.Store.Link(of, db.RelSpawns, id); linkErr != nil {
+			log.Printf("[goals] link goal %d to origin fact %d: %v", id, of, linkErr)
+		}
 	}
-	t.NotifyGoal([]string{text}) // record the "a human added a goal: ..." trigger and wake the planner
-	s.reviveTask(t)              // pull a finished/paused task back to running so it continues
-	node, _ := t.Store.GetNode(id)
-	if node == nil {
+	t.NotifyGoal([]string{text})
+	s.reviveTask(context.WithoutCancel(r.Context()), t)
+	node, readErr := t.Store.GetNode(id)
+	if readErr != nil || node == nil {
 		writeErr(w, 500, "failed to read the goal back after writing it")
 		return
 	}
+	assert.That(node.ID == id, "read goal node id mismatch")
 	writeJSON(w, 200, goalDTO(node))
 }
 
-// editGoal manually edits a goal's text (and vulnclass): update the DB -> record the "the user changed
-// the goal from old to new" trigger that wakes the planner -> revive the task so the Planner adjusts
-// direction to the new goal.
+// editGoal updates a goal node, notifies the planner, and revives the task.
 func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -104,8 +106,8 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		Text      string `json:"text"`
 		VulnClass string `json:"vulnclass"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "invalid JSON")
+	if decErr := decodeBody(w, r, defaultAPIMaxBodyBytes, "#GoalRequest", &body); decErr != nil {
+		writeErr(w, bodyErrorStatus(decErr), "invalid JSON")
 		return
 	}
 	text := strings.TrimSpace(body.Text)
@@ -123,24 +125,24 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	oldText := goalDTO(node).Text
-	if err := t.Store.UpdateGoalPayload(gid, text, strings.TrimSpace(body.VulnClass)); err != nil {
-		writeErr(w, 500, err.Error())
+	if updateErr := t.Store.UpdateGoalPayload(gid, text, strings.TrimSpace(body.VulnClass)); updateErr != nil {
+		writeErr(w, 500, updateErr.Error())
 		return
 	}
-	t.NotifyGoalEdited(oldText, text) // record the "a human changed the goal from old to new" trigger and wake the planner
-	s.reviveTask(t)                   // same as add: revive the task to re-judge against the new goal
-	updated, _ := t.Store.GetNode(gid)
-	if updated == nil {
+	t.NotifyGoalEdited(oldText, text)
+	s.reviveTask(context.WithoutCancel(r.Context()), t)
+	updated, readErr := t.Store.GetNode(gid)
+	if readErr != nil || updated == nil {
 		writeErr(w, 500, "failed to read the goal back after updating it")
 		return
 	}
+	assert.That(updated.ID == gid, "updated goal node id mismatch")
 	writeJSON(w, 200, goalDTO(updated))
 }
 
-// deleteGoal manually deletes a goal (hard delete, cascading to edges/anchors): delete from the DB ->
-// record the "the user deleted goal X" trigger that wakes the planner to re-judge the remaining goals.
-// By product decision, a delete does NOT revive the task.
+// deleteGoal deletes a goal node and notifies the planner without task revival.
 func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, 404, "task not found")
@@ -167,10 +169,11 @@ func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text := goalDTO(node).Text
-	if err := t.Store.DeleteGoal(gid); err != nil {
-		writeErr(w, 500, err.Error())
+	if delErr := t.Store.DeleteGoal(gid); delErr != nil {
+		writeErr(w, 500, delErr.Error())
 		return
 	}
-	t.NotifyGoalDeleted(text) // record the "a human deleted this goal: ..." trigger and wake the planner (no task revival)
+	t.NotifyGoalDeleted(text)
+	assert.That(gid > 0, "deleted goal id must be positive")
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }

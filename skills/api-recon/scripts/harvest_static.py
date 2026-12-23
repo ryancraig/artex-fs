@@ -44,17 +44,27 @@ USER_AGENTS = (
 )
 
 
+def default_user_agent():
+    """Return the Lantern identity, or a browser sample in browser-pool mode."""
+    if os.environ.get("LANTERN_HTTP_USER_AGENT_MODE", "").strip().lower() == "browser-pool":
+        return secrets.choice(USER_AGENTS)
+    version = os.environ.get("LANTERN_VERSION", "").strip()
+    if not re.fullmatch(r"[\x21-\x7e]+", version):
+        version = "dev"
+    return f"Lantern/{version} (authorized security test)"
+
+
 def user_agent(value=None):
-    """Explicit value > environment > random sample; explicit empty omits UA."""
+    """Explicit value > environment > default; an explicit empty value omits the header."""
     explicit = value is not None
     if value is None:
-        value = os.environ.get("ARTEX_HTTP_USER_AGENT", "")
+        value = os.environ.get("LANTERN_HTTP_USER_AGENT", "")
     value = value.strip(" ")
     if not all(32 <= ord(c) <= 126 for c in value):
-        return secrets.choice(USER_AGENTS)
+        return default_user_agent()
     if value or explicit:
         return value
-    return secrets.choice(USER_AGENTS)
+    return default_user_agent()
 
 
 def fetch(url, binary=False, user_agent_value=None):
@@ -74,7 +84,7 @@ def origin_of(u):
     p = urllib.parse.urlparse(u)
     return f"{p.scheme}://{p.netloc}"
 
-# ---- chunk manifest parsing -------------------------------------------------
+# ---- parse the chunk manifest -----------------------------------------------
 def matched_block(s, end_brace_idx):
     """Walk back from a '}' index to its matching '{' and return the object body."""
     depth = 0; j = end_brace_idx
@@ -121,7 +131,7 @@ def chunk_urls(base, js_text):
                 out.add(f"{bareorigin}{prefix}{cid}.{h}.js")
     return out
 
-# ---- endpoint / route extraction -------------------------------------------
+# ---- extract endpoints / routes --------------------------------------------
 API_HINT = re.compile(r'/(?:api|rest|service|services|gateway|graphql|v\d|web|admin|backend|open)\b', re.I)
 ASSET_EXT = re.compile(r'\.(js|css|png|jpe?g|svg|gif|woff2?|ttf|ico|map|json|mp4|webp)(\?|$)', re.I)
 
@@ -130,7 +140,7 @@ def extract_endpoints(js_text):
     # quoted ('/...'), double-quoted, and backtick template paths
     for m in re.findall(r'''["'`](/[A-Za-z0-9_\-./{}$:]+)["'`]''', js_text):
         paths.add(m)
-    # concatenation heads:  "/api/x/" + var
+    # heads of concatenated strings:  "/api/x/" + var
     for m in re.findall(r'''["'](/[A-Za-z0-9_\-./]+/)["']\s*\+''', js_text):
         paths.add(m)
     api, other = set(), set()
@@ -149,30 +159,18 @@ def extract_routes(js_text):
     return r
 
 # ---- main -------------------------------------------------------------------
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("base"); ap.add_argument("outdir")
-    ap.add_argument("--user-agent", default=None, help="User-Agent override; default: ARTEX_HTTP_USER_AGENT or random browser sample")
-    args = ap.parse_args()
-    base, outdir = args.base, args.outdir
-    ua = user_agent(args.user_agent)
-    if not base.startswith("http"): base = "https://" + base
-    jsdir = os.path.join(outdir, "js"); os.makedirs(jsdir, exist_ok=True)
+def read_text(path):
+    """Return the text of a downloaded file, or "" when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read()
+    except OSError as err:
+        print(f"[!] cannot read {path}: {err}", file=sys.stderr)
+        return ""
 
-    print(f"[*] entry: {base}")
-    html, status = fetch(base, user_agent_value=ua)
-    open(os.path.join(outdir, "index.html"), "w").write(html)
-    origin = origin_of(base)
 
-    # initial scripts from HTML
-    srcs = set(re.findall(r'<script[^>]+src="([^"]+\.js[^"]*)"', html))
-    srcs |= set(re.findall(r'(?:src|href)="([^"]*\.js)"', html))
-    seed = set()
-    for s in srcs:
-        seed.add(s if s.startswith("http") else urllib.parse.urljoin(base, s))
-    print(f"[*] {len(seed)} scripts referenced in HTML")
-
-    have = {}  # url -> local path
+def make_downloader(jsdir, ua, have):
+    """Return a function that downloads one JS URL into jsdir and records it in have."""
     def dl(url):
         fn = os.path.basename(urllib.parse.urlparse(url).path)
         if not fn.endswith(".js"): return None
@@ -182,34 +180,41 @@ def main():
         if st == 200 and data and not data[:15].lstrip().startswith(b"<"):
             open(lp, "wb").write(data); have[url] = lp; return lp
         return None
+    return dl
 
-    with ThreadPoolExecutor(max_workers=20) as ex:
-        list(ex.map(dl, seed))
 
-    # iteratively expand via chunk manifests (chunks reference more chunks)
+def seed_scripts(base, html):
+    """Return the absolute URLs of the scripts that the HTML references."""
+    srcs = set(re.findall(r'<script[^>]+src="([^"]+\.js[^"]*)"', html))
+    srcs |= set(re.findall(r'(?:src|href)="([^"]*\.js)"', html))
+    return {s if s.startswith("http") else urllib.parse.urljoin(base, s) for s in srcs}
+
+
+def expand_chunks(base, have, dl):
+    """Download the chunks that the manifests reference, for up to 6 rounds."""
     seen_urls = set(have.keys()); frontier = list(have.values())
-    rounds = 0
-    while frontier and rounds < 6:
-        rounds += 1
+    for rounds in range(1, 7):
+        if not frontier:
+            return
         new_urls = set()
         for lp in frontier:
-            try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-            except: continue
-            for cu in chunk_urls(base, txt):
+            for cu in chunk_urls(base, read_text(lp)):
                 if cu not in seen_urls: new_urls.add(cu)
         seen_urls |= new_urls
-        if not new_urls: break
+        if not new_urls:
+            return
         print(f"[*] round {rounds}: {len(new_urls)} new chunk urls from manifest")
         before = set(have.values())
         with ThreadPoolExecutor(max_workers=24) as ex:
             list(ex.map(dl, new_urls))
         frontier = [p for p in have.values() if p not in before]
 
-    # retry-once any manifest chunk that 404'd (transient failures are real)
+
+def retry_missing(base, have, dl):
+    """Download once more each manifest chunk that failed, and return all manifest chunks."""
     all_manifest = set()
     for lp in list(have.values()):
-        try: all_manifest |= chunk_urls(base, open(lp, encoding="utf-8", errors="ignore").read())
-        except: pass
+        all_manifest |= chunk_urls(base, read_text(lp))
     missing = [u for u in all_manifest if u not in have]
     if missing:
         with ThreadPoolExecutor(max_workers=24) as ex:
@@ -217,14 +222,16 @@ def main():
         still = [u for u in all_manifest if u not in have]
         print(f"[*] manifest chunks: {len(all_manifest)} | downloaded {len(have)} | "
               f"unreachable {len(still)} (CSS-only / undeployed)")
+    return all_manifest
 
-    print(f"[+] total JS downloaded: {len(have)}")
 
-    # extract from everything
+def write_results(outdir, have, all_manifest):
+    """Extract the endpoints and routes from each downloaded file and write the lists."""
     api, other, routes = set(), set(), set()
     for lp in have.values():
-        try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-        except: continue
+        txt = read_text(lp)
+        if not txt:
+            continue
         a, o = extract_endpoints(txt); api |= a; other |= o
         routes |= extract_routes(txt)
 
@@ -236,10 +243,35 @@ def main():
     dump("paths_other.txt", other)
     dump("routes.txt", routes)
     dump("chunkmap.txt", sorted(os.path.basename(u) for u in all_manifest))
-
     print(f"[+] api endpoints: {len(api)}  (api_static.txt)")
     print(f"[+] other paths:   {len(other)} (paths_other.txt)")
     print(f"[+] route paths:   {len(routes)} (routes.txt)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("base"); ap.add_argument("outdir")
+    ap.add_argument("--user-agent", default=None, help="User-Agent override; default: LANTERN_HTTP_USER_AGENT or the Lantern identity")
+    args = ap.parse_args()
+    base, outdir = args.base, args.outdir
+    ua = user_agent(args.user_agent)
+    if not base.startswith("http"): base = "https://" + base
+    jsdir = os.path.join(outdir, "js"); os.makedirs(jsdir, exist_ok=True)
+
+    print(f"[*] entry: {base}")
+    html, status = fetch(base, user_agent_value=ua)
+    open(os.path.join(outdir, "index.html"), "w").write(html)
+    seed = seed_scripts(base, html)
+    print(f"[*] {len(seed)} scripts referenced in HTML")
+
+    have = {}  # url -> local path
+    dl = make_downloader(jsdir, ua, have)
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        list(ex.map(dl, seed))
+    expand_chunks(base, have, dl)
+    all_manifest = retry_missing(base, have, dl)
+    print(f"[+] total JS downloaded: {len(have)}")
+    write_results(outdir, have, all_manifest)
     print(f"[+] outdir: {outdir}")
     print("\n[next] reverse the 3 gate facts (see reference.md), fill config.json, "
           "then: node runtime_harvest.js config.json")

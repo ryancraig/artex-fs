@@ -2,14 +2,17 @@ package llmrec
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
+
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/refusal"
 )
 
 type completeProvider struct{}
@@ -36,7 +39,8 @@ func TestTaskIDContextUsesExplicitRegistryID(t *testing.T) {
 	if got := TaskIDFrom(WithTaskID(ctx, "   ")); got != "42" {
 		t.Fatalf("blank task id should preserve parent context, got %q", got)
 	}
-	if got := TaskIDFrom(nil); got != "" {
+	var nilCtx context.Context
+	if got := TaskIDFrom(nilCtx); got != "" {
 		t.Fatalf("nil context returned %q", got)
 	}
 }
@@ -52,7 +56,7 @@ func TestParseSessionFallbackIsExplorationScoped(t *testing.T) {
 }
 
 func TestCompleteForwardsAtomicResponse(t *testing.T) {
-	recorder := Wrap(completeProvider{}, nil, "model", "profile", "", "", func() bool { return false })
+	recorder := Wrap(completeProvider{}, nil, "model", "profile", "", "", StaticToggle(false))
 	msg, stopReason, usage, err := recorder.Complete(context.Background(), llm.CompletionRequest{})
 	if err != nil {
 		t.Fatalf("Complete() error: %v", err)
@@ -83,46 +87,81 @@ func (meteredStreamProvider) Stream(context.Context, llm.CompletionRequest) iter
 }
 
 func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
-	dsn := os.Getenv("ARTEX_PG_DSN")
+	dsn := os.Getenv("LANTERN_PG_DSN")
 	if dsn == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
+		t.Skip("requires isolated LANTERN_PG_DSN")
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pg.Close()
-	if err := pg.EnsureLLMUsageTable(); err != nil {
-		t.Fatal(err)
+	defer func() {
+		if cerr := pg.Close(); cerr != nil {
+			t.Errorf("close db: %v", cerr)
+		}
+	}()
+	if uerr := pg.EnsureLLMUsageTable(); uerr != nil {
+		t.Fatal(uerr)
 	}
 	for _, early := range []bool{false, true} {
-		profile := "btw-metering-" + uuid.NewString()
-		ctx, cancel := context.WithCancel(transcript.WithSessionID(t.Context(), "exp0-btw-test"))
-		recorder := Wrap(meteredStreamProvider{}, pg, "fixture", profile, "", "", func() bool { return false })
-		for event, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
-			if err != nil {
-				t.Fatal(err)
-			}
-			if early && event.Type == llm.SEMessageDelta {
-				cancel()
-				break // Consumer exits before the provider can return a cancellation event.
-			}
-		}
-		cancel()
-		var count, input, output int
-		var worker, status string
-		err = pg.QueryRow(`SELECT count(*),max(input_tokens),max(output_tokens),max(worker),max(status)
-FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &worker, &status)
-		_, _ = pg.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, profile)
+		verifySideUsageCase(t, pg, early)
+	}
+}
+
+func verifySideUsageCase(t *testing.T, pg *db.DB, early bool) {
+	t.Helper()
+	profile := "btw-metering-" + uuid.NewString()
+	ctx, cancel := context.WithCancel(transcript.WithSessionID(t.Context(), "exp0-btw-test"))
+	recorder := Wrap(meteredStreamProvider{}, pg, "fixture", profile, "", "", StaticToggle(false))
+	for event, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantStatus := "ok"
-		if early {
-			wantStatus = "error"
+		if early && event.Type == llm.SEMessageDelta {
+			cancel()
+			break // Consumer exits before the provider stops the stream.
 		}
-		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
-			t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
+	}
+	cancel()
+	var count, input, output int
+	var worker, status string
+	qerr := pg.QueryRow(`SELECT count(*),max(input_tokens),max(output_tokens),max(worker),max(status)
+FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &worker, &status)
+	if _, derr := pg.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, profile); derr != nil {
+		t.Errorf("cleanup llm_usage: %v", derr)
+	}
+	if qerr != nil {
+		t.Fatal(qerr)
+	}
+	wantStatus := "ok"
+	if early {
+		wantStatus = "error"
+	}
+	if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
+		t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
+	}
+}
+
+func TestCallStatus(t *testing.T) {
+	if callStatus(false, "end_turn", nil) != "ok" || callStatus(true, "", nil) != "repair" ||
+		callStatus(true, "", errors.New("closed")) != "error" || callStatus(false, "refusal", nil) != "refusal" ||
+		callStatus(false, "", errors.New("closed")) != "error" ||
+		callStatus(false, "refusal", &refusal.Error{Model: "m"}) != "refusal" {
+		t.Fatal("the usage status is not correct")
+	}
+}
+
+func TestIntentFromSession(t *testing.T) {
+	cases := map[string]int64{
+		"exp5-worker-i42": 42,
+		"exp5-planner":    0,
+		"exp5-worker-ix":  0,
+		"":                0,
+		"exp5-main-s2":    0,
+	}
+	for session, want := range cases {
+		if got := intentFromSession(session); got != want {
+			t.Errorf("intentFromSession(%q) = %d, want %d", session, got, want)
 		}
 	}
 }

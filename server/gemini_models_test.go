@@ -2,15 +2,16 @@ package server
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestGeminiModelListAndConnectionEndpoints(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// geminiUpstreamHandler fakes the Gemini API for the model list and the
+// connection test.
+func geminiUpstreamHandler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("x-goog-api-key") != "AIza-test-key" {
 			t.Errorf("missing x-goog-api-key header: %q", r.Header.Get("x-goog-api-key"))
 		}
@@ -20,38 +21,42 @@ func TestGeminiModelListAndConnectionEndpoints(t *testing.T) {
 				t.Errorf("models must use GET, got %s", r.Method)
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"models":[
+			writeTestBody(t, w, `{"models":[
 				{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent","countTokens"]},
 				{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
 				{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}
-			]}`))
+			]}`)
 		case "/v1beta/models/gemini-2.5-pro:streamGenerateContent":
 			if r.URL.Query().Get("alt") != "sse" {
 				t.Errorf("missing alt=sse query, got %q", r.URL.RawQuery)
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+			writeTestBody(t, w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
 		case "/v1/models/gemini-2.5-pro:generateContent":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`)
+			writeTestBody(t, w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`)
 		default:
 			t.Errorf("unexpected URL %s", r.URL.RequestURI())
 			http.NotFound(w, r)
 		}
-	}))
+	}
+}
+
+func TestGeminiModelListAndConnectionEndpoints(t *testing.T) {
+	upstream := httptest.NewServer(geminiUpstreamHandler(t))
 	defer upstream.Close()
 
 	s := &Server{}
 
 	t.Run("models", func(t *testing.T) {
-		// Bare URL without /v1beta should auto-append /v1beta and filter to generateContent models.
-		payload, _ := json.Marshal(map[string]any{
+		// For a bare URL without /v1beta, the handler must auto-append /v1beta and keep only generateContent models.
+		payload := mustMarshal(t, map[string]any{
 			"provider": "gemini",
 			"base_url": upstream.URL,
 			"api_key":  "AIza-test-key",
 		})
 		w := httptest.NewRecorder()
-		s.pgListModels(w, httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader(string(payload))))
+		s.pgListModels(w, newTestRequest(t, http.MethodPost, "/api/llm/models", strings.NewReader(string(payload))))
 		var got struct {
 			OK     bool     `json:"ok"`
 			Models []string `json:"models"`
@@ -66,14 +71,14 @@ func TestGeminiModelListAndConnectionEndpoints(t *testing.T) {
 	})
 
 	t.Run("connection_streaming", func(t *testing.T) {
-		payload, _ := json.Marshal(map[string]any{
+		payload := mustMarshal(t, map[string]any{
 			"provider": "gemini",
 			"model":    "gemini-2.5-pro",
 			"base_url": upstream.URL + "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
 			"api_key":  "AIza-test-key",
 		})
 		w := httptest.NewRecorder()
-		s.testLLM(w, httptest.NewRequest(http.MethodPost, "/api/llm/test", strings.NewReader(string(payload))))
+		s.testLLM(w, newTestRequest(t, http.MethodPost, "/api/llm/test", strings.NewReader(string(payload))))
 		var got struct {
 			OK    bool   `json:"ok"`
 			Reply string `json:"reply"`
@@ -89,7 +94,7 @@ func TestGeminiModelListAndConnectionEndpoints(t *testing.T) {
 
 	t.Run("connection_non_streaming_v1", func(t *testing.T) {
 		streaming := false
-		payload, _ := json.Marshal(map[string]any{
+		payload := mustMarshal(t, map[string]any{
 			"provider":  "gemini",
 			"model":     "gemini-2.5-pro",
 			"base_url":  upstream.URL + "/v1",
@@ -97,7 +102,7 @@ func TestGeminiModelListAndConnectionEndpoints(t *testing.T) {
 			"streaming": streaming,
 		})
 		w := httptest.NewRecorder()
-		s.testLLM(w, httptest.NewRequest(http.MethodPost, "/api/llm/test", strings.NewReader(string(payload))))
+		s.testLLM(w, newTestRequest(t, http.MethodPost, "/api/llm/test", strings.NewReader(string(payload))))
 		var got struct {
 			OK    bool   `json:"ok"`
 			Reply string `json:"reply"`

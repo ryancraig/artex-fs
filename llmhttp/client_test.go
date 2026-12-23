@@ -15,7 +15,7 @@ func TestNewClientUsesNativeSOCKS5Proxy(t *testing.T) {
 	if !ok {
 		t.Fatalf("transport type=%T", client.Transport)
 	}
-	proxyURL, err := transport.Proxy(httptest.NewRequest(http.MethodGet, "https://target.invalid", nil))
+	proxyURL, err := transport.Proxy(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://target.invalid", http.NoBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +44,16 @@ func TestNewClientRefusesCrossOriginRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, _ := http.NewRequest(http.MethodGet, first.URL+"/v1/messages", nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, first.URL+"/v1/messages", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("x-api-key", "sk-secret")
 	resp, err := client.Do(req)
 	if resp != nil {
-		resp.Body.Close()
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Errorf("close body: %v", cerr)
+		}
 	}
 	if err == nil {
 		t.Fatal("expected cross-origin redirect to be refused")

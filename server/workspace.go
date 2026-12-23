@@ -3,41 +3,124 @@ package server
 import (
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Workspace file manager — browse / view / edit / download / upload / delete the
-// shared work dir (s.m.dir), where all agents write their artifacts. Every path is
-// confined to the work dir root (traversal via ".." is neutralised). All routes sit
-// behind requireAuth (see Handler()).
+// Workspace file manager: browse, view, edit, download, upload and delete in the
+// shared work dir (s.m.dir), where all agents write their artifacts. Each path
+// stays below the work dir root, and wsResolve refuses a ".." that goes out.
+// All routes are behind requireAuth (see Handler()).
 
 const (
 	maxWorkspaceRead   = 2 << 20   // 2 MiB: files bigger than this aren't inlined for view/edit (download instead)
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
+
+	// File modes for the folders and files that the workspace API writes.
+	workspaceDirMode  = 0o750
+	workspaceFileMode = 0o600
 )
 
+// screenshotPathPrefix returns the relative folder of the report screenshots,
+// with a last path separator.
+func screenshotPathPrefix() string {
+	return filepath.Join("findings", "screenshots") + string(os.PathSeparator)
+}
+
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// dir. It rejects sensitive internal files (MITM CA private key, JWT keys,
+// restore staging) and refuses any symlink traversal outside the workspace root.
 func (s *Server) wsResolve(rel string) (string, bool) {
+	assert.That(s != nil && s.m != nil && s.m.dir != "", "server work dir must be set")
 	base := filepath.Clean(s.m.dir)
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
 	clean := filepath.Clean("/" + rel) // e.g. "/a/../../etc" → "/etc" (still rooted at "/")
+	relClean := strings.TrimPrefix(filepath.ToSlash(clean), "/")
+	if isSensitiveWorkspacePath(relClean) {
+		return "", false
+	}
 	abs := filepath.Clean(filepath.Join(base, clean))
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
+		return "", false
+	}
+	if !wsPathConfinedNoSymlink(base, relClean) {
 		return "", false
 	}
 	return abs, true
 }
 
+// isSensitiveWorkspacePath reports if rel names an internal file that the
+// workspace API must not show: a key, the MITM CA, or restore staging.
+func isSensitiveWorkspacePath(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	low := strings.ToLower(rel)
+	if low == "traffic/_ca" || strings.HasPrefix(low, "traffic/_ca/") {
+		return true
+	}
+	if strings.HasPrefix(low, ".restore-") || low == "jwt.key" || strings.HasSuffix(low, "/jwt.key") {
+		return true
+	}
+	if strings.HasSuffix(low, "mitmproxy-ca.pem") || strings.HasSuffix(low, ".key") {
+		return true
+	}
+	return false
+}
+
+// wsPathConfinedNoSymlink reports if no part of rel below base is a symlink,
+// and if the resolved path stays below base.
+func wsPathConfinedNoSymlink(base, rel string) bool {
+	assert.That(base != "", "workspace base must not be empty")
+	if rel == "" {
+		return true
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		realBase = filepath.Clean(base)
+	}
+	cur := base
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return false
+		}
+		// seg has no path separator, so Base gives seg back. It makes clear
+		// that each step adds one name.
+		cur = filepath.Join(cur, filepath.Base(seg))
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+	}
+	if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+		if resolved != realBase && !strings.HasPrefix(resolved, realBase+string(os.PathSeparator)) {
+			return false
+		}
+	}
+	return true
+}
+
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
 func (s *Server) wsRel(abs string) string {
+	assert.That(s != nil && s.m != nil, "server manager must not be nil")
 	base := filepath.Clean(s.m.dir)
 	rel, err := filepath.Rel(base, abs)
 	if err != nil || rel == "." {
@@ -46,6 +129,7 @@ func (s *Server) wsRel(abs string) string {
 	return filepath.ToSlash(rel)
 }
 
+// wsEntry is one entry of a workspace folder list.
 type wsEntry struct {
 	Name  string `json:"name"`
 	Path  string `json:"path"`
@@ -56,6 +140,7 @@ type wsEntry struct {
 
 // GET /api/workspace/list?path=<rel>
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
@@ -77,13 +162,20 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		relEntry := s.wsRel(filepath.Join(abs, e.Name()))
+		if isSensitiveWorkspacePath(relEntry) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
 		out = append(out, wsEntry{
 			Name:  e.Name(),
-			Path:  s.wsRel(filepath.Join(abs, e.Name())),
+			Path:  relEntry,
 			Dir:   e.IsDir(),
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
@@ -102,6 +194,7 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 // GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize
 // files return {binary:true}/{too_large:true} with no content (use download instead).
 func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
@@ -116,23 +209,28 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "path is a directory and cannot be read as a file")
 		return
 	}
-	f, err := os.Open(abs)
+	f, err := os.Open(filepath.Clean(abs))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			log.Printf("[workspace] close %s: %v", strconv.Quote(s.wsRel(abs)), closeErr)
+		}
+	}()
 	writeTextFile(w, s.wsRel(abs), f, fi.Size())
 }
 
 // POST /api/workspace/write  {path, content} — create/overwrite a text file.
 func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	var req struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, maxFileBodyBytes, "#WriteFileRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
@@ -144,11 +242,11 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "target is a directory")
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(abs), workspaceDirMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.WriteFile(abs, []byte(req.Content), 0o644); err != nil {
+	if err := os.WriteFile(abs, []byte(req.Content), workspaceFileMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -157,11 +255,12 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/workspace/mkdir  {path}
 func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#PathRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
@@ -169,16 +268,17 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	if err := os.MkdirAll(abs, workspaceDirMode); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "path": s.wsRel(abs)})
 }
 
-// DELETE /api/workspace/delete?path=<rel> — removes a file or a directory tree
-// (confined to the work dir; the root itself can't be deleted).
+// DELETE /api/workspace/delete?path=<rel> removes a file or a directory tree
+// below the work dir. The API cannot delete the root.
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
@@ -199,8 +299,9 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// GET /api/workspace/download?path=<rel> — stream a file as an attachment.
+// GET /api/workspace/download?path=<rel> sends a file for the browser to save.
 func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
@@ -217,29 +318,32 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, abs)
 }
 
-// GET /api/workspace/preview?path=<rel> — serve an image inline for report
-// Markdown. Unlike download, this uses an inline content disposition so a
-// report can render a saved browser screenshot with a normal Markdown image URL.
+// GET /api/workspace/preview?path=<rel> sends an image inline for report
+// Markdown. Download tells the browser to save the file, but this route tells
+// it to show the file. So a report can show a saved browser screenshot with a
+// normal Markdown image URL.
 func (s *Server) wsPreview(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && s.m != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	abs, ok := s.wsResolve(rawPath)
 	if filepath.IsAbs(rawPath) {
 		base := filepath.Clean(s.m.dir)
-		candidate := filepath.Clean(rawPath)
-		ok = candidate == base || strings.HasPrefix(candidate, base+string(os.PathSeparator))
-		if ok {
-			abs = candidate
+		if rel, rerr := filepath.Rel(base, filepath.Clean(rawPath)); rerr == nil && !strings.HasPrefix(rel, "..") {
+			rawPath = filepath.ToSlash(rel)
+		} else {
+			writeErr(w, 400, "invalid path")
+			return
 		}
 	}
+	abs, ok := s.wsResolve(rawPath)
 	if !ok {
 		writeErr(w, 400, "invalid path")
 		return
 	}
 	fi, err := os.Stat(abs)
-	// Reports use the workspace-relative canonical path
-	// findings/screenshots/finding-<node>-step-<n>.png, while the files live
-	// under the per-conversation session directory. Resolve that exact suffix
-	// in the newest matching session so the links stay portable across reports.
+	// Reports use the canonical workspace path
+	// findings/screenshots/finding-<node>-step-<n>.png, but the files are in
+	// the session folder of each conversation. Find that exact end of the path
+	// in the newest session that has it, so the links work in each report.
 	if (err != nil || fi.IsDir()) && !filepath.IsAbs(rawPath) {
 		if fallback, found := s.findSessionPreview(rawPath); found {
 			abs = fallback
@@ -259,10 +363,10 @@ func (s *Server) wsPreview(w http.ResponseWriter, r *http.Request) {
 		rawRel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rawPath), "/"))
 		rel := filepath.ToSlash(s.wsRel(abs))
 		if strings.HasPrefix(rawRel, "findings/screenshots/") || strings.HasPrefix(rel, "findings/screenshots/") || strings.Contains(rel, "/findings/screenshots/") {
-			// The frontend renders this as a small top-right overlay. Use the
-			// file mtime so the label reflects capture/save time, not view time.
-			// Containers may run with UTC even when the host is configured for
-			// China Standard Time, so make the report display zone explicit.
+			// The frontend shows this as a small label at the top right. Use the
+			// file mtime, so the label shows the save time, not the view time.
+			// A container can use UTC when the host uses China Standard Time.
+			// So give the time zone of the report explicitly.
 			w.Header().Set("X-Report-Screenshot-Timestamp", reportScreenshotTimestamp(fi.ModTime()))
 		}
 	}
@@ -270,13 +374,17 @@ func (s *Server) wsPreview(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, abs)
 }
 
+// reportScreenshotTimestamp formats t in the time zone of the reports.
 func reportScreenshotTimestamp(t time.Time) string {
 	return t.In(time.FixedZone("CST", 8*60*60)).Format("2006-01-02 15:04:05")
 }
 
+// findSessionPreview finds the newest session or task file that has the
+// screenshot path rawPath.
 func (s *Server) findSessionPreview(rawPath string) (string, bool) {
+	assert.That(s != nil && s.m != nil, "server manager must not be nil")
 	rel := filepath.Clean(strings.TrimPrefix(strings.TrimSpace(rawPath), "/"))
-	const prefix = "findings" + string(os.PathSeparator) + "screenshots" + string(os.PathSeparator)
+	prefix := screenshotPathPrefix()
 	if rel == "." || !strings.HasPrefix(rel, prefix) || strings.Contains(rel, ".."+string(os.PathSeparator)) {
 		return "", false
 	}
@@ -290,32 +398,21 @@ func (s *Server) findSessionPreview(rawPath string) (string, bool) {
 	if len(matches) == 0 {
 		return "", false
 	}
-	var newest string
-	var newestTime int64
-	for _, candidate := range matches {
-		info, statErr := os.Stat(candidate)
-		if statErr != nil || info.IsDir() {
-			continue
-		}
-		mtime := info.ModTime().UnixNano()
-		if newest == "" || mtime > newestTime {
-			newest, newestTime = candidate, mtime
-		}
-	}
-	return newest, newest != ""
+	return newestFileIn(root, matches)
 }
 
-// archiveFindingScreenshots materializes report-referenced screenshots in the
-// task workspace. Browser runs use per-session working directories, while
-// reports intentionally use the portable findings/screenshots/ path.
+// archiveFindingScreenshots copies the screenshots that a report names into
+// the task workspace. Each browser run has its own session work folder, but
+// reports use the portable findings/screenshots/ path on purpose.
 func (s *Server) archiveFindingScreenshots(taskID int64, markdown string) error {
+	assert.That(s != nil && s.m != nil, "server manager must not be nil")
 	if taskID <= 0 {
 		return nil
 	}
+	prefix := screenshotPathPrefix()
 	for _, match := range screenshotMarkdownLink.FindAllStringSubmatch(markdown, -1) {
 		raw := strings.TrimSpace(match[2])
 		rel := filepath.Clean(strings.TrimPrefix(raw, "/"))
-		const prefix = "findings" + string(os.PathSeparator) + "screenshots" + string(os.PathSeparator)
 		if !strings.HasPrefix(rel, prefix) || strings.Contains(rel, ".."+string(os.PathSeparator)) {
 			continue
 		}
@@ -327,47 +424,83 @@ func (s *Server) archiveFindingScreenshots(taskID int64, markdown string) error 
 		if !ok {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), workspaceDirMode); err != nil {
 			return err
 		}
-		in, err := os.Open(source)
-		if err != nil {
-			return err
-		}
-		out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-		if err == nil {
-			_, err = io.Copy(out, in)
-		}
-		_ = in.Close()
-		_ = out.Close()
-		if err != nil {
+		if err := copyWorkspaceFile(source, target); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Server) resolveSessionScreenshot(rel string) (string, bool) {
-	matches, err := filepath.Glob(filepath.Join(filepath.Clean(s.m.dir), "sessions", "*", rel))
-	if err != nil || len(matches) == 0 {
+// copyWorkspaceFile copies source to target. It returns the first error of the
+// open, the copy, or the close of each file.
+func copyWorkspaceFile(source, target string) (err error) {
+	assert.That(source != "" && target != "", "source and target must not be empty")
+	in, err := os.Open(filepath.Clean(source))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := in.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out, err := os.OpenFile(filepath.Clean(target), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, workspaceFileMode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := out.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+// newestFileIn gives the newest regular file of matches, which are paths in
+// root. It reads through os.Root, so a match can never point out of root.
+func newestFileIn(root string, matches []string) (string, bool) {
+	assert.That(root != "", "root must not be empty")
+	dataRoot, err := os.OpenRoot(root)
+	if err != nil {
 		return "", false
 	}
+	defer closeTaskRoot(dataRoot)
 	var newest string
 	var newestTime int64
 	for _, candidate := range matches {
-		info, statErr := os.Stat(candidate)
+		inside, relErr := filepath.Rel(root, candidate)
+		if relErr != nil {
+			continue
+		}
+		info, statErr := dataRoot.Stat(inside)
 		if statErr != nil || info.IsDir() {
 			continue
 		}
-		if newest == "" || info.ModTime().UnixNano() > newestTime {
-			newest, newestTime = candidate, info.ModTime().UnixNano()
+		mtime := info.ModTime().UnixNano()
+		if newest == "" || mtime > newestTime {
+			newest, newestTime = candidate, mtime
 		}
 	}
 	return newest, newest != ""
 }
 
+// resolveSessionScreenshot finds the newest session file at the relative path rel.
+func (s *Server) resolveSessionScreenshot(rel string) (string, bool) {
+	assert.That(s != nil && s.m != nil && rel != "", "server manager and path must be set")
+	matches, err := filepath.Glob(filepath.Join(filepath.Clean(s.m.dir), "sessions", "*", rel))
+	if err != nil || len(matches) == 0 {
+		return "", false
+	}
+	return newestFileIn(filepath.Clean(s.m.dir), matches)
+}
+
 // POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	dirAbs, ok := s.wsResolve(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
@@ -406,22 +539,34 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"uploaded": saved})
 }
 
-func saveUpload(hdr *multipart.FileHeader, dest string) error {
+// saveUpload writes one uploaded file to dest. It returns the first error of
+// the open, the copy, or the close of each file.
+func saveUpload(hdr *multipart.FileHeader, dest string) (err error) {
+	assert.That(hdr != nil && dest != "", "upload header and destination must be set")
 	src, err := hdr.Open()
 	if err != nil {
 		return err
 	}
-	defer src.Close()
-	out, err := os.Create(dest)
+	defer func() {
+		if closeErr := src.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out, err := os.Create(filepath.Clean(dest))
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	defer func() {
+		if closeErr := out.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	_, err = io.Copy(out, src)
 	return err
 }
 
-// sanitizeFilename strips characters unsafe for a Content-Disposition filename token.
+// sanitizeFilename removes the characters that are not safe in the file name
+// token of the HTTP header that names the file.
 func sanitizeFilename(name string) string {
 	name = strings.ReplaceAll(name, "\"", "")
 	name = strings.ReplaceAll(name, "\\", "")

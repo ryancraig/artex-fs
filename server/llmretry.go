@@ -3,23 +3,19 @@ package server
 import (
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
-// Server-side resolution of the retry policy; see the LLM retry design doc. Of the five layers:
-//   - connect / empty response / same-provider safety window "follow the endpoint": each LLM
-//     profile can override the global default (a field left empty on the profile inherits the
-//     global value; if the global one is unset too, the built-in default applies);
-//   - circuit breaker / intent re-run are process-wide, with a single global copy.
+// Server-side retry policy helpers:
+//   - Connect, empty response, and stream rules follow each endpoint profile.
+//   - Empty profile fields inherit the global value or built-in default.
+//   - Circuit breaker and intent replay rules apply process-wide.
 //
-// The global policy costs one DB read of one settings row, and every call site is on a
-// low-frequency path (building a provider, work wrap-up, saving config), so another cache layer
-// is not worth it; the circuit-breaker parameters are the exception -- they are read on every
-// failure, so applyRetryPolicy pushes them to the Registry to hold.
+// Global policy lookup reads one settings row on cold paths. The server pushes
+// circuit-breaker values into the Registry so failure paths do not query the DB.
 
-// retryPolicy reads the global policy; a nil DB yields the zero policy (all
-// layers on their built-in defaults).
+// retryPolicy reads the global policy; a nil DB yields the zero policy.
 func (s *Server) retryPolicy() db.LLMRetryPolicy {
 	if s.m == nil || s.m.pg == nil {
 		return db.LLMRetryPolicy{}
@@ -55,9 +51,8 @@ func (s *Server) applyProfileRetry(cfg *agent.Config, p *db.LLMProfile) {
 // overridden here when the user configured a value. For the intent re-run defaults see
 // modelErrorRetries / modelErrorRetryBackoff in engine.go.
 
-// applyRetryPolicy pushes the process-wide layers of the policy into the objects
-// that consume them on a hot path: the circuit-breaker registry. Called at
-// startup and whenever the policy is saved.
+// applyRetryPolicy pushes process-wide retry policy values into the
+// circuit-breaker registry at startup and after policy updates.
 func (s *Server) applyRetryPolicy() {
 	pol := s.retryPolicy()
 	if s.llmHealth != nil {
@@ -82,21 +77,10 @@ func (e *Engine) modelErrorRetryPolicy() (retries int, backoff time.Duration) {
 	return retries, backoff
 }
 
-// emptyTurnNudgeLimit resolves how many empty-turn continuations one work may
-// inject (see steerHooks.Stop). It deliberately reuses layer ②'s knob -- the "empty
-// response retry count": the two are two means to the same end. The SDK layer handles "not a
-// single content block" by resending the same request verbatim; this one handles "thinking
-// only, with neither text nor tool calls" by appending an instruction so the model carries on
-// from its existing thinking (a verbatim resend is pointless for an empty turn that is
-// determined by the shape of the context). The emptiness criteria differ because the SDK goes
-// by "was any event yielded" and a thinking delta is itself an event -- but what a user means
-// by "retry empty responses N times" is "try again when the model produced nothing of
-// substance", and only a single shared count across both layers matches that mental model.
-//
-// Read the global policy rather than one profile's override: a run may switch profiles midway
-// through failover, and this is a total budget for the whole intent, so it should not change
-// with the endpoint. Semantics are isomorphic to the SDK's emptyRetries():
-// 0 = default defaultEmptyTurnNudges; -1 (negative) = empty-turn continuation off; >0 = use that value.
+// emptyTurnNudgeLimit returns how many empty-turn nudges one intent can inject.
+// It shares the global empty-response retry count because failover can switch
+// endpoints mid-run. Zero uses defaultEmptyTurnNudges, negative values turn
+// nudges off, and positive values set the exact limit.
 func (e *Engine) emptyTurnNudgeLimit() int {
 	if e == nil || e.m == nil || e.m.pg == nil {
 		return defaultEmptyTurnNudges

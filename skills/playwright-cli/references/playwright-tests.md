@@ -1,6 +1,6 @@
 # Running Playwright Tests
 
-To run Playwright tests, use the `npx playwright test` command, or a package manager script. To avoid opening the interactive html report, use `PLAYWRIGHT_HTML_OPEN=never` environment variable.
+To run Playwright tests, use the `npx playwright test` command, or a package manager script. So that the interactive html report does not open, use the `PLAYWRIGHT_HTML_OPEN=never` environment variable.
 
 ```bash
 # Run all tests
@@ -12,11 +12,11 @@ PLAYWRIGHT_HTML_OPEN=never npm run special-test-command
 
 # Debugging Playwright Tests
 
-To debug a failing Playwright test, run it with `--debug=cli` option. This command will pause the test at the start and print the debugging instructions.
+To debug a Playwright test that fails, run it with `--debug=cli` option. This command pauses the test at the start and prints the debug instructions.
 
-**IMPORTANT**: run the command in the background and check the output until "Debugging Instructions" is printed. Make sure to stop the command after you have finished.
+**IMPORTANT**: run the command in the background. Check the output until the command prints `Debugging Instructions`. Make sure to stop the command after you have finished.
 
-Once instructions containing a session name are printed, use `playwright-cli` to attach the session and explore the page.
+When the command prints instructions that contain a session name, use `playwright-cli` to attach the session and explore the page.
 
 ```bash
 # Run the test
@@ -30,10 +30,10 @@ playwright-cli attach tw-abcdef
 ```
 
 Keep the test running in the background while you explore and look for a fix.
-The test is paused at the start, so you should step over or pause at a particular location
+The test pauses at the start, so step over or pause at a particular location
 where the problem is most likely to be.
 
-Every action you perform with `playwright-cli` generates corresponding Playwright TypeScript code.
-This code appears in the output and can be copied directly into the test. Most of the time, a specific locator or an expectation should be updated, but it could also be a bug in the app. Use your judgement.
+Every action you perform with `playwright-cli` generates Playwright TypeScript code for that action.
+This code appears in the output, and you can copy it directly into the test. Most of the time, the fix is to update a specific locator or an `expect` assertion. But the cause can also be a bug in the app. Decide for yourself.
 
-After fixing the test, stop the background test run. Rerun to check that test passes.
+After you fix the test, stop the background test run. Rerun it to check that the test passes.

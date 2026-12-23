@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestFindingFingerprintDeterministicAndCollisionSafe(t *testing.T) {
@@ -41,7 +41,7 @@ func TestFindingFingerprintDeterministicAndCollisionSafe(t *testing.T) {
 		t.Fatalf("expected distinct fingerprint for different class, got %q vs %q", fpClass, fpA)
 	}
 
-	// Missing location axis must return empty string (never false-collide).
+	// An empty location axis must return an empty string.
 	ambiguous := db.RecordFindingInput{
 		VulnClass: "Weak Password Policy",
 		Name:      "Weak password accepted",

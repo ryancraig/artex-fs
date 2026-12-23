@@ -171,3 +171,13 @@ func TestResultDoesNotExposeCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestCompareStripsNestedDynamicJSONFields(t *testing.T) {
+	a := exchange(t, "a", "GET", "/api/items", 200, map[string]string{"Content-Type": "application/json"}, `{"meta":{"request_id":"1","nested":[{"trace_id":"t1","id":7}]}}`)
+	b := exchange(t, "b", "GET", "/api/items", 200, map[string]string{"Content-Type": "application/json"}, `{"meta":{"request_id":"2","nested":[{"trace_id":"t2","id":7}]}}`)
+
+	got := Compare(a, b)
+	if got.Verdict != Shared {
+		t.Fatalf("verdict=%s reason=%s", got.Verdict, got.Reason)
+	}
+}

@@ -49,7 +49,7 @@ func TestSetUpstreamProxyStoreClear(t *testing.T) {
 	if got := tr.upstream.Load(); got != nil {
 		t.Fatalf("after clear upstream = %v, want nil", got)
 	}
-	// Invalid value is rejected and does not mutate current state.
+	// SetUpstreamProxy rejects an invalid value and preserves current state.
 	if err := tr.SetUpstreamProxy("nope://x"); err == nil {
 		t.Fatal("SetUpstreamProxy(invalid) expected error")
 	}

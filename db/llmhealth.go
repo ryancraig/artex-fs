@@ -1,46 +1,51 @@
 package db
 
-import "time"
+import (
+	"time"
 
-// LLM failover health: one row per profile tracking its circuit-breaker state.
-// The authoritative copy lives in memory (llmpool.Registry); this table only
-// survives a restart so a cooling-off window isn't silently reset by one.
+	"github.com/infrashift/lantern/internal/assert"
+)
 
-// LLMHealth is one profile's circuit-breaker state.
+// LLMHealth holds circuit-breaker state for one LLM profile.
 type LLMHealth struct {
 	ProfileID int64      `json:"profile_id"`
-	Fails     int        `json:"fails"`      // consecutive failures; cleared on success
-	Trips     int        `json:"trips"`      // total trips, drives the backoff ladder
-	OpenUntil *time.Time `json:"open_until"` // nil/past = closed (healthy)
+	Fails     int        `json:"fails"`
+	Trips     int        `json:"trips"`
+	OpenUntil *time.Time `json:"open_until"`
 	LastError string     `json:"last_error"`
 	LastAt    time.Time  `json:"last_at"`
 }
 
-// LoadLLMHealth returns the profiles still in an UNEXPIRED cooling-off window.
-// Expired rows are deliberately skipped: after a restart a profile that has
-// finished cooling should be treated as healthy again and re-probed on its next
-// call, not resurrected as broken.
-func (d *DB) LoadLLMHealth() ([]LLMHealth, error) {
-	rows, err := d.Query(`SELECT profile_id,fails,trips,open_until,COALESCE(last_error,''),last_at
+// LoadLLMHealth returns profiles with an active open circuit-breaker window.
+func (d *DB) LoadLLMHealth() (out []LLMHealth, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT profile_id,fails,trips,open_until,COALESCE(last_error,''),last_at
 FROM llm_profile_health WHERE open_until IS NOT NULL AND open_until > now()`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []LLMHealth
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		var h LLMHealth
-		if err := rows.Scan(&h.ProfileID, &h.Fails, &h.Trips, &h.OpenUntil, &h.LastError, &h.LastAt); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&h.ProfileID, &h.Fails, &h.Trips, &h.OpenUntil, &h.LastError, &h.LastAt); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, h)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
 	return out, rows.Err()
 }
 
-// SaveLLMHealth upserts one profile's circuit-breaker state.
+// SaveLLMHealth inserts or updates circuit-breaker state for one profile.
 func (d *DB) SaveLLMHealth(h LLMHealth) error {
-	_, err := d.Exec(`
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`
 INSERT INTO llm_profile_health(profile_id,fails,trips,open_until,last_error,last_at)
 VALUES ($1,$2,$3,$4,$5,now())
 ON CONFLICT (profile_id) DO UPDATE SET
@@ -50,8 +55,10 @@ ON CONFLICT (profile_id) DO UPDATE SET
 	return err
 }
 
-// ClearLLMHealth drops one profile's state (manual "recover now" from the UI).
+// ClearLLMHealth deletes stored circuit-breaker state for profileID.
 func (d *DB) ClearLLMHealth(profileID int64) error {
-	_, err := d.Exec(`DELETE FROM llm_profile_health WHERE profile_id=$1`, profileID)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	_, err := d.execBG(`DELETE FROM llm_profile_health WHERE profile_id=$1`, profileID)
 	return err
 }

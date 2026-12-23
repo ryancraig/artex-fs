@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestEnsureBrowserMCPArgs(t *testing.T) {
@@ -28,7 +28,7 @@ func TestEnsureBrowserMCPArgs(t *testing.T) {
 		t.Fatalf("ensureBrowserMCPArgs not idempotent: %v", again)
 	}
 
-	// Strips --user-data-dir when adding --isolated and respects explicit --browser.
+	// The function removes --user-data-dir when it adds --isolated, and keeps an explicit --browser.
 	custom := ensureBrowserMCPArgs([]string{"@playwright/mcp", "--browser", "firefox", "--user-data-dir", "/tmp/p", "--user-data-dir=/tmp/q"}, true)
 	for _, arg := range custom {
 		if strings.HasPrefix(arg, "--user-data-dir") || arg == "/tmp/p" {
@@ -43,31 +43,33 @@ func TestEnsureBrowserMCPArgs(t *testing.T) {
 	}
 }
 
-func TestResolveStdioMCPCommand(t *testing.T) {
-	orig := lookPath
-	t.Cleanup(func() { lookPath = orig })
+type stubPathLookup struct {
+	bins map[string]string
+}
 
-	lookPath = func(file string) (string, error) {
-		if file == "playwright-mcp" {
-			return "/usr/local/bin/playwright-mcp", nil
-		}
-		return "", errors.New("not found")
+func (s stubPathLookup) LookPath(file string) (string, error) {
+	if path, ok := s.bins[file]; ok {
+		return path, nil
 	}
-	cmd, args := resolveStdioMCPCommand("npx", []string{"-y", "@playwright/mcp", "--browser", "chromium", "--headless"})
+	return "", errors.New("not found")
+}
+
+func TestResolveStdioMCPCommand(t *testing.T) {
+	found := stubPathLookup{bins: map[string]string{"playwright-mcp": "/usr/local/bin/playwright-mcp"}}
+	cmd, args := resolveStdioMCPCommandWith("npx", []string{"-y", "@playwright/mcp", "--browser", "chromium", "--headless"}, found)
 	if cmd != "/usr/local/bin/playwright-mcp" || !reflect.DeepEqual(args, []string{"--browser", "chromium", "--headless"}) {
 		t.Fatalf("container path: got (%q, %v)", cmd, args)
 	}
 
-	lookPath = func(string) (string, error) { return "", errors.New("not found") }
-	cmd, args = resolveStdioMCPCommand("npx", []string{"@playwright/mcp", "--browser", "chromium"})
-	// Without a local binary the configured command is left alone: no auto-confirm
-	// flag is injected, so an unpinned package is never fetched without a prompt.
+	missing := stubPathLookup{}
+	cmd, args = resolveStdioMCPCommandWith("npx", []string{"@playwright/mcp", "--browser", "chromium"}, missing)
+	// Without a local binary, the command stays unchanged so npx does not add -y.
 	if cmd != "npx" || !reflect.DeepEqual(args, []string{"@playwright/mcp", "--browser", "chromium"}) {
 		t.Fatalf("npx fallback: got (%q, %v)", cmd, args)
 	}
 
-	// Unrelated npx packages and non-npx commands pass through unchanged.
-	cmd, args = resolveStdioMCPCommand("npx", []string{"some-other-mcp", "--flag"})
+	// Unrelated npx packages pass through with no change.
+	cmd, args = resolveStdioMCPCommandWith("npx", []string{"some-other-mcp", "--flag"}, missing)
 	if cmd != "npx" || !reflect.DeepEqual(args, []string{"some-other-mcp", "--flag"}) {
 		t.Fatalf("other npx package modified: got (%q, %v)", cmd, args)
 	}
@@ -93,7 +95,7 @@ while IFS= read -r line; do
   esac
 done
 `
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil { //nolint:gosec // G306: the test runs this script, so it needs the exec bit
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -103,7 +105,7 @@ done
 	if err != nil {
 		t.Fatalf("newStdioMCPClient: %v", err)
 	}
-	defer cl.Close()
+	defer g2Close(t, "stdio MCP client", cl)
 
 	tools, err := cl.Tools(ctx)
 	if err != nil || len(tools) != 1 || tools[0].Name() != "mcp__browser__browser_take_screenshot" {
@@ -114,14 +116,14 @@ done
 		t.Fatalf("tool call failed: res=%+v err=%v", res, err)
 	}
 	shotPath := filepath.Join(workDir, "findings", "screenshots", "finding-7-step-1.png")
-	data, err := os.ReadFile(shotPath)
+	data, err := g2ReadFile(shotPath)
 	if err != nil || string(data) != "png-bytes" {
 		t.Fatalf("screenshot not written in workDir (%s): data=%q err=%v", shotPath, string(data), err)
 	}
 
-	// Verify stderr is surfaced when a stdio MCP crashes before handshake.
+	// When a stdio MCP crashes before the handshake, the error must show its stderr.
 	failScript := filepath.Join(t.TempDir(), "fail-mcp.sh")
-	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho 'boom: chrome missing' >&2\nexit 1\n"), 0o755); err != nil {
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho 'boom: chrome missing' >&2\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: the test runs this script, so it needs the exec bit
 		t.Fatal(err)
 	}
 	if _, err := newStdioMCPClient(ctx, "browser", workDir, failScript, nil); err == nil || !strings.Contains(err.Error(), "boom: chrome missing") {
@@ -140,11 +142,11 @@ func TestDefaultEnabledSettingsAndScreenshotTimestampHeader(t *testing.T) {
 		db.SettingTaskIntelligence,
 	}
 	for _, k := range keys {
-		if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, k); err != nil {
+		if _, err := pg.ExecContext(t.Context(), `DELETE FROM settings WHERE key=$1`, k); err != nil {
 			t.Fatal(err)
 		}
 		key := k
-		t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, key) })
+		t.Cleanup(func() { g2CleanupExec(t, pg, `DELETE FROM settings WHERE key=$1`, key) })
 	}
 
 	// Browser screenshots enable the unsandboxed browser MCP, so they stay off
@@ -157,9 +159,9 @@ func TestDefaultEnabledSettingsAndScreenshotTimestampHeader(t *testing.T) {
 		}
 	}
 
-	// With task_intelligence_enabled unset (default true), enabling credential_agent_enabled must succeed.
+	// With no value for task_intelligence_enabled (default true), a request to enable credential_agent_enabled must succeed.
 	t.Cleanup(func() {
-		_, _ = pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2,$3)`, db.SettingTaskIntelligence, db.SettingCredentialAgent, db.SettingCredentialTraffic)
+		g2CleanupExec(t, pg, `DELETE FROM settings WHERE key IN ($1,$2,$3)`, db.SettingTaskIntelligence, db.SettingCredentialAgent, db.SettingCredentialTraffic)
 	})
 	if r := request("PUT", "/api/settings", `{"credential_agent_enabled":true}`); r.Code != 200 {
 		t.Fatalf("enabling credential_agent_enabled under default task_intelligence_enabled failed: %d %s", r.Code, r.Body.String())
@@ -167,14 +169,14 @@ func TestDefaultEnabledSettingsAndScreenshotTimestampHeader(t *testing.T) {
 
 	// Archived screenshot under tasks/<id>/findings/screenshots/ previews with timestamp header by default.
 	shot := filepath.Join(s.m.dir, "tasks", "99", "findings", "screenshots", "finding-99-step-1.png")
-	if err := os.MkdirAll(filepath.Dir(shot), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(shot), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(shot, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0o644); err != nil {
+	if err := os.WriteFile(shot, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/workspace/preview?path=findings/screenshots/finding-99-step-1.png", nil)
+	req := newTestRequest(t, http.MethodGet, "/api/workspace/preview?path=findings/screenshots/finding-99-step-1.png", http.NoBody)
 	s.wsPreview(rec, req)
 	if rec.Code != 200 {
 		t.Fatalf("wsPreview status = %d, body = %s", rec.Code, rec.Body.String())

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,19 +11,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func manualScheduleTestServer(t *testing.T) (*Server, *Scheduler) {
 	t.Helper()
-	if os.Getenv("ARTEX_PG_DSN") == "" {
-		t.Skip("requires isolated ARTEX_PG_DSN")
+	if os.Getenv("LANTERN_PG_DSN") == "" {
+		t.Skip("requires isolated LANTERN_PG_DSN")
 	}
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	t.Cleanup(restoreConcurrencySetting(t, m))
 	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
 		t.Fatal(err)
@@ -38,9 +39,9 @@ func manualScheduleTask(t *testing.T, s *Server) *Task {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Avoid bootstrapping real agent work; this is an existing paused task.
+	// Do not start real agent work: the test makes this task a paused task that ran before.
 	task.updateLifecycle(func(state *taskLifecycleState) { state.FirstRunAt = 1 })
-	t.Cleanup(func() { _, _ = s.m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	t.Cleanup(func() { g3DeleteTask(t, s.m, task.ID) })
 	return task
 }
 
@@ -48,29 +49,29 @@ func manualSchedulePlan(t *testing.T, s *Server, tasks ...*Task) *db.TaskSchedul
 	t.Helper()
 	ids := []int64{}
 	for _, task := range tasks {
-		id, _ := strconv.ParseInt(task.ID, 10, 64)
+		id := mustParseID(t, task.ID)
 		ids = append(ids, id)
 	}
 	plan, err := s.m.pg.CreateTaskSchedule(db.TaskScheduleInput{Name: "18:00 calendar", Enabled: true, ScheduleType: "weekly", TimezoneMode: "beijing", Weekdays: []int{1, 2, 3, 4, 5}, StartTime: "18:00", EndTime: "23:00", TaskIDs: ids})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.m.pg.DeleteTaskSchedule(plan.ID) })
+	t.Cleanup(func() { checkCleanup(t, "delete task schedule", s.m.pg.DeleteTaskSchedule(plan.ID)) })
 	return plan
 }
 
-// Admission uses the real clock. Verify it wrote a live override, then freeze
-// just its deadline so calendar ticks can exercise exact boundaries on any date.
+// The scheduler admits the task with the real clock. Make sure that it wrote a live
+// override. Then freeze only its deadline, so calendar ticks can test exact boundaries on any date.
 func freezeManualScheduleDeadline(t *testing.T, s *Server, task *Task) {
 	t.Helper()
 	var until time.Time
-	if err := s.m.pg.QueryRow(`SELECT schedule_manual_until FROM tasks WHERE id=$1`, task.ID).Scan(&until); err != nil {
+	if err := s.m.pg.QueryRowContext(t.Context(), `SELECT schedule_manual_until FROM tasks WHERE id=$1`, task.ID).Scan(&until); err != nil {
 		t.Fatal(err)
 	}
 	if !until.After(time.Now()) {
 		t.Fatalf("manual deadline already expired: %v", until)
 	}
-	if _, err := s.m.pg.Exec(`UPDATE tasks SET schedule_manual_until=$2 WHERE id=$1`, task.ID, calendarTestTime("2026-10-19T23:00:00+08:00")); err != nil {
+	if _, err := s.m.pg.ExecContext(t.Context(), `UPDATE tasks SET schedule_manual_until=$2 WHERE id=$1`, task.ID, calendarTestTime("2026-10-19T23:00:00+08:00")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -78,53 +79,67 @@ func freezeManualScheduleDeadline(t *testing.T, s *Server, task *Task) {
 func TestCalendarManualTaskResumeSurvivesTicks(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		t.Run(fmt.Sprintf("batch=%v", batch), func(t *testing.T) {
-			s, sc := manualScheduleTestServer(t)
-			task, other := manualScheduleTask(t, s), manualScheduleTask(t, s)
-			manualSchedulePlan(t, s, task, other)
-			sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:00+08:00"))
-			if !task.lifecycleSnapshot().Paused || !other.lifecycleSnapshot().Paused {
-				t.Fatal("outside window must initially pause both tasks")
-			}
-			body := `{"action":"resume"}`
-			if batch {
-				body = fmt.Sprintf(`{"action":"resume","task_ids":[%q]}`, task.ID)
-			}
-			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(body))
-			req.SetPathValue("id", task.ID)
-			rec := httptest.NewRecorder()
-			if batch {
-				s.controlTasksBatch(rec, req)
-			} else {
-				s.control(rec, req)
-			}
-			if rec.Code != http.StatusOK {
-				t.Fatalf("resume: %d %s", rec.Code, rec.Body.String())
-			}
-			freezeManualScheduleDeadline(t, s, task)
-			for _, at := range []string{"2026-10-19T17:00:05+08:00", "2026-10-19T17:00:10+08:00"} {
-				sc.fireTaskSchedulesAt(calendarTestTime(at))
-				if task.lifecycleSnapshot().Paused {
-					t.Fatal("task-page manual resume was paused again by calendar")
-				}
-				if !other.lifecycleSnapshot().Paused {
-					t.Fatal("manual resume started another task in the same plan")
-				}
-			}
-			// A fresh scheduler also reads the committed override.
-			sc = &Scheduler{s: s, pg: s.m.pg, startedAt: calendarTestTime("2026-10-19T17:01:00+08:00")}
-			sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:01:05+08:00"))
-			if task.lifecycleSnapshot().Paused {
-				t.Fatal("scheduler restart lost manual resume")
-			}
-			sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T18:00:05+08:00"))
-			if task.lifecycleSnapshot().Paused || other.lifecycleSnapshot().Paused {
-				t.Fatal("regular window did not open")
-			}
-			sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T23:00:00+08:00"))
-			if !task.lifecycleSnapshot().Paused || !other.lifecycleSnapshot().Paused {
-				t.Fatal("manual override bypassed regular end boundary")
-			}
+			checkCalendarManualResumeSurvivesTicks(t, batch)
 		})
+	}
+}
+
+// checkCalendarManualResumeSurvivesTicks resumes a task by hand through the
+// task route or the batch route. Then it checks that calendar ticks keep it.
+func checkCalendarManualResumeSurvivesTicks(t *testing.T, batch bool) {
+	t.Helper()
+	s, sc := manualScheduleTestServer(t)
+	task, other := manualScheduleTask(t, s), manualScheduleTask(t, s)
+	manualSchedulePlan(t, s, task, other)
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:00+08:00"))
+	if !task.lifecycleSnapshot().Paused || !other.lifecycleSnapshot().Paused {
+		t.Fatal("outside window must initially pause both tasks")
+	}
+	sendCalendarManualResume(t, s, task, batch)
+	freezeManualScheduleDeadline(t, s, task)
+	for _, at := range []string{"2026-10-19T17:00:05+08:00", "2026-10-19T17:00:10+08:00"} {
+		sc.fireTaskSchedulesAt(context.Background(), calendarTestTime(at))
+		if task.lifecycleSnapshot().Paused {
+			t.Fatal("task-page manual resume was paused again by calendar")
+		}
+		if !other.lifecycleSnapshot().Paused {
+			t.Fatal("manual resume started another task in the same plan")
+		}
+	}
+	// A fresh scheduler also reads the committed override.
+	sc = &Scheduler{s: s, pg: s.m.pg, startedAt: calendarTestTime("2026-10-19T17:01:00+08:00")}
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:01:05+08:00"))
+	if task.lifecycleSnapshot().Paused {
+		t.Fatal("scheduler restart lost manual resume")
+	}
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T18:00:05+08:00"))
+	if task.lifecycleSnapshot().Paused || other.lifecycleSnapshot().Paused {
+		t.Fatal("regular window did not open")
+	}
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T23:00:00+08:00"))
+	if !task.lifecycleSnapshot().Paused || !other.lifecycleSnapshot().Paused {
+		t.Fatal("manual override bypassed regular end boundary")
+	}
+}
+
+// sendCalendarManualResume sends a resume action for task through the batch
+// route or through the route of the task.
+func sendCalendarManualResume(t *testing.T, s *Server, task *Task, batch bool) {
+	t.Helper()
+	body := `{"action":"resume"}`
+	if batch {
+		body = fmt.Sprintf(`{"action":"resume","task_ids":[%q]}`, task.ID)
+	}
+	req := newTestRequest(t, http.MethodPost, "/", bytes.NewBufferString(body))
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	if batch {
+		s.controlTasksBatch(rec, req)
+	} else {
+		s.control(rec, req)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -136,31 +151,31 @@ func TestCalendarManualResumePreservesFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.engine.started.Store(holder.ID, true)
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:00+08:00"))
-	result, err := s.applyTaskControl(task, "resume")
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:00+08:00"))
+	result, err := s.applyTaskControl(context.Background(), task, "resume")
 	if err != nil || !result.Queued {
 		t.Fatalf("resume should queue: %+v %v", result, err)
 	}
 	freezeManualScheduleDeadline(t, s, task)
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:05+08:00"))
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:05+08:00"))
 	state := task.lifecycleSnapshot()
 	if state.Paused || !state.Queued {
 		t.Fatalf("calendar removed manually resumed task from FIFO: %+v", state)
 	}
-	// Promotion uses ordinary admission, which must preserve the override.
+	// To promote the task, the scheduler admits it in the usual way. This must keep the override.
 	if err := s.m.ApplyTaskPause(holder.ID); err != nil {
 		t.Fatal(err)
 	}
-	s.reconcileConcurrency()
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:10+08:00"))
+	s.reconcileConcurrency(context.Background())
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:10+08:00"))
 	state = task.lifecycleSnapshot()
 	if state.Paused || state.Queued {
 		t.Fatalf("promotion lost manual resume: %+v", state)
 	}
-	if _, err := s.applyTaskControl(task, "pause"); err != nil {
+	if _, err := s.applyTaskControl(context.Background(), task, "pause"); err != nil {
 		t.Fatal(err)
 	}
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T18:00:05+08:00"))
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T18:00:05+08:00"))
 	if !task.lifecycleSnapshot().Paused {
 		t.Fatal("calendar lifted explicit user pause")
 	}
@@ -170,15 +185,15 @@ func TestCalendarManualResumeFailureDoesNotOverride(t *testing.T) {
 	s, sc := manualScheduleTestServer(t)
 	task := manualScheduleTask(t, s)
 	manualSchedulePlan(t, s, task)
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:00+08:00"))
-	if _, err := s.m.pg.Exec(`UPDATE tasks SET status='done' WHERE id=$1`, task.ID); err != nil {
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:00+08:00"))
+	if _, err := s.m.pg.ExecContext(t.Context(), `UPDATE tasks SET status='done' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.applyTaskControl(task, "resume"); err == nil {
+	if _, err := s.applyTaskControl(context.Background(), task, "resume"); err == nil {
 		t.Fatal("stale resume must fail")
 	}
 	var manual bool
-	if err := s.m.pg.QueryRow(`SELECT schedule_manual_until IS NOT NULL FROM tasks WHERE id=$1`, task.ID).Scan(&manual); err != nil {
+	if err := s.m.pg.QueryRowContext(t.Context(), `SELECT schedule_manual_until IS NOT NULL FROM tasks WHERE id=$1`, task.ID).Scan(&manual); err != nil {
 		t.Fatal(err)
 	}
 	if manual {
@@ -190,15 +205,15 @@ func TestCalendarScheduleRunNowStillWorks(t *testing.T) {
 	s, sc := manualScheduleTestServer(t)
 	task := manualScheduleTask(t, s)
 	plan := manualSchedulePlan(t, s, task)
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:00+08:00"))
-	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:00+08:00"))
+	req := newTestRequest(t, http.MethodPost, "/", http.NoBody)
 	req.SetPathValue("id", strconv.FormatInt(plan.ID, 10))
 	rec := httptest.NewRecorder()
 	s.runScheduleNow(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("run now: %d %s", rec.Code, rec.Body.String())
 	}
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:05+08:00"))
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:05+08:00"))
 	if task.lifecycleSnapshot().Paused {
 		t.Fatal("schedule-page run now regressed")
 	}
@@ -208,14 +223,14 @@ func TestCalendarManualDeadlineAcrossRestart(t *testing.T) {
 	s, sc := manualScheduleTestServer(t)
 	task := manualScheduleTask(t, s)
 	manualSchedulePlan(t, s, task)
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T17:00:00+08:00"))
-	if _, err := s.applyTaskControl(task, "resume"); err != nil {
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T17:00:00+08:00"))
+	if _, err := s.applyTaskControl(context.Background(), task, "resume"); err != nil {
 		t.Fatal(err)
 	}
 	freezeManualScheduleDeadline(t, s, task)
 	// The process was down across the entire window; no active tick consumed it.
 	sc = &Scheduler{s: s, pg: s.m.pg, startedAt: calendarTestTime("2026-10-19T23:05:00+08:00")}
-	sc.fireTaskSchedulesAt(calendarTestTime("2026-10-19T23:05:05+08:00"))
+	sc.fireTaskSchedulesAt(context.Background(), calendarTestTime("2026-10-19T23:05:05+08:00"))
 	if !task.lifecycleSnapshot().Paused {
 		t.Fatal("restart across window retained expired manual override")
 	}

@@ -9,22 +9,58 @@ permissions:
   contents: read
 
 jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache: true
+      - name: Test the parity gate and the zmake launcher
+        run: python3 -m unittest discover -s tests -p test_make_parity.py -v
+      - name: Run the gates with GNU Make, before zmake is installed
+        run: scripts/mk.sh vet parity
+      - name: Install the pinned zmake
+        run: |
+          scripts/install-zmake.sh "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run the gates with zmake
+        env:
+          PARITY_STRICT: "1"
+        run: scripts/mk.sh vet parity shellcheck englishguard
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+      - name: Install the gate tools of tools.lock
+        run: |
+          scripts/install-tools.sh "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run every gate (build, vet, golangci-lint, semscope, lexiscope, wiki, shellcheck, parity, englishguard)
+        run: scripts/mk.sh check
+
   test:
     runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
         env:
-          POSTGRES_USER: artex
+          POSTGRES_USER: lantern
           POSTGRES_PASSWORD: regression-fixture
-          POSTGRES_DB: artex
+          POSTGRES_DB: lantern
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex"
+          --health-cmd "pg_isready -U lantern"
           --health-interval 5s --health-timeout 3s --health-retries 20
     env:
-      ARTEX_TEST_ADMIN_DSN: postgres://artex:regression-fixture@127.0.0.1:5432/artex?sslmode=disable
+      LANTERN_TEST_ADMIN_DSN: postgres://lantern:regression-fixture@127.0.0.1:5432/lantern?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - name: Test entrypoint shutdown and restart handling
@@ -38,7 +74,6 @@ jobs:
         with:
           go-version: "1.26.10"
           cache: true
-      - run: go vet ./...
       - name: Run every Go test with fresh PostgreSQL state
         run: python3 ci/go-tests-isolated.py
       - uses: actions/upload-artifact@v4
@@ -49,46 +84,33 @@ jobs:
       - name: Benchmark worker prompt assembly
         run: go test ./agent -run '^$' -bench BenchmarkWorkerPromptAssembly -benchmem -count 5
 
-  web-e2e:
+  headless-e2e:
     runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
         env:
-          POSTGRES_USER: artex
+          POSTGRES_USER: lantern
           POSTGRES_PASSWORD: e2e-fixture
-          POSTGRES_DB: artex
+          POSTGRES_DB: lantern
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex"
+          --health-cmd "pg_isready -U lantern"
           --health-interval 5s --health-timeout 3s --health-retries 20
     env:
-      ARTEX_PG_DSN: postgres://artex:e2e-fixture@127.0.0.1:5432/artex?sslmode=disable
+      LANTERN_PG_DSN: postgres://lantern:e2e-fixture@127.0.0.1:5432/lantern?sslmode=disable
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Install and build the web console
-        working-directory: web
-        run: |
-          npm ci --ignore-scripts
-          npm run build:static
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.10"
+          go-version: "1.27"
           cache: true
-      - name: Build the single binary with the embedded UI
+      - name: Build the headless single binary
         run: |
-          rm -rf server/webui/dist
-          mkdir -p server/webui/dist
-          cp -R web/out/. server/webui/dist/
-          go build -trimpath -buildvcs=false -tags embedui -o /tmp/artex ./cmd/artex
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /tmp/lantern ./cmd/lantern
       - name: End-to-end check of the built binary
-        run: python3 ci/e2e_binary.py /tmp/artex
+        run: python3 ci/e2e_binary.py /tmp/lantern
 
   integration:
     runs-on: ubuntu-latest
@@ -96,16 +118,16 @@ jobs:
       postgres:
         image: postgres:16-alpine@sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab
         env:
-          POSTGRES_USER: artex
+          POSTGRES_USER: lantern
           POSTGRES_PASSWORD: integration-fixture
-          POSTGRES_DB: artex
+          POSTGRES_DB: lantern
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U artex"
+          --health-cmd "pg_isready -U lantern"
           --health-interval 5s --health-timeout 3s --health-retries 20
     env:
-      ARTEX_PG_DSN: postgres://artex:integration-fixture@127.0.0.1:5432/artex?sslmode=disable
+      LANTERN_PG_DSN: postgres://lantern:integration-fixture@127.0.0.1:5432/lantern?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -115,7 +137,7 @@ jobs:
       - name: Test prompt ordering and runtime controls against fresh PostgreSQL
         run: >-
           go test -count=1 ./server -run
-          'TestDeferredHostToolsOrderDeterministic|TestOnlineUpdateDisabledForEveryVersion|TestReleaseCache|TestCoreTaskLifecyclePG|TestAuthStatusFailsClosedWhenDataSourceUnavailable|TestAuthInitFailsClosedWhenDataSourceUnavailable'
+          'TestDeferredHostToolsOrderDeterministic|TestCoreTaskLifecyclePG|TestAuthStatusFailsClosedWhenDataSourceUnavailable|TestAuthInitFailsClosedWhenDataSourceUnavailable'
 
   build:
     runs-on: ubuntu-latest
@@ -134,23 +156,23 @@ jobs:
           file: Dockerfile.safe
           platforms: linux/amd64
           load: true
-          tags: failsafe-security/artex:ci
+          tags: infrashift/lantern:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify implant indicators and runtime user
-        run: make verify IMAGE=failsafe-security/artex:ci
+        run: scripts/mk.sh verify IMAGE=infrashift/lantern:ci
 
       - name: Verify api-recon preinstalled runtime
         run: |
           docker run --rm --network none --shm-size=1g -v "$PWD/ci:/ci:ro" \
-            --entrypoint node failsafe-security/artex:ci /ci/api-recon-smoke.js
+            --entrypoint node infrashift/lantern:ci /ci/api-recon-smoke.js
 
       - name: Boot and exercise the full image on an internal network
-        run: python3 ci/runtime_smoke.py failsafe-security/artex:ci
+        run: python3 ci/runtime_smoke.py infrashift/lantern:ci
 
       - name: Record image digest
-        run: docker image inspect failsafe-security/artex:ci --format '{{.Id}}' | tee image-id.txt
+        run: docker image inspect infrashift/lantern:ci --format '{{.Id}}' | tee image-id.txt
 
       - uses: actions/upload-artifact@v4
         with:

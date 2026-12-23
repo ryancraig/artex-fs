@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestFindingsCSVEscapesFormulaCells(t *testing.T) {
 	t.Parallel()
-	f := &db.DBFinding{
+	f := &db.Finding{
 		ID:              1,
 		Name:            "=cmd|' /C calc'!A0",
 		VulnClass:       "+XSS",
@@ -23,7 +23,7 @@ func TestFindingsCSVEscapesFormulaCells(t *testing.T) {
 		Remark:          "\t=HYPERLINK(\"http://evil\")",
 		CreatedAt:       time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC),
 	}
-	raw := FindingsCSV([]*db.DBFinding{f})
+	raw := FindingsCSV([]*db.Finding{f})
 	raw = bytes.TrimPrefix(raw, []byte("\xEF\xBB\xBF"))
 	records, err := csv.NewReader(bytes.NewReader(raw)).ReadAll()
 	if err != nil {

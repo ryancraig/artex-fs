@@ -11,6 +11,7 @@ import (
 func testIntelligenceInput() IntelligenceInput {
 	return IntelligenceInput{Kind: "credential", Title: "test database account", Content: `{"username":"qa","password":"local-fixture-secret"}`, Evidence: "local test config file /tmp/fixture", Confidence: "observed"}
 }
+
 func TestIntelligenceValidation(t *testing.T) {
 	for _, change := range []func(*IntelligenceInput){
 		func(i *IntelligenceInput) { i.Kind = "other" }, func(i *IntelligenceInput) { i.Evidence = "" }, func(i *IntelligenceInput) { i.Status = "confirmed" },
@@ -30,22 +31,57 @@ func TestIntelligenceValidation(t *testing.T) {
 		t.Fatalf("normalization failed: %+v %v", got, err)
 	}
 }
+
+func assertIntelligenceTriageAndInheritance(t *testing.T, d *DB, firstID, secondID, node, itemID int64, in IntelligenceInput) {
+	t.Helper()
+	if err := d.UpdateIntelligenceStatus(t.Context(), secondID, itemID, "verified"); !errors.Is(err, ErrIntelligenceNotFound) {
+		t.Fatalf("cross-task mutation accepted: %v", err)
+	}
+	if err := d.UpdateIntelligenceStatus(t.Context(), firstID, itemID, "verified"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RecordIntelligence(t.Context(), firstID, node, "qa", in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetIntelligence(t.Context(), itemID)
+	if err != nil || got.Status != "verified" {
+		t.Fatal("duplicate reset triage")
+	}
+	page, err := d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: secondID})
+	if err != nil || page.Total != 0 {
+		t.Fatal("unrelated task sees intelligence")
+	}
+	if _, err = d.execBG(`INSERT INTO task_relations(task_id,source_task_id) VALUES($1,$2)`, secondID, firstID); err != nil {
+		t.Fatal(err)
+	}
+	page, err = d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: secondID})
+	if err != nil || page.Total != 1 || !page.Items[0].Inherited {
+		t.Fatalf("inheritance failed: %+v %v", page, err)
+	}
+	if err = d.DeleteTask(secondID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.RecordIntelligence(t.Context(), secondID, 0, "qa", in); !errors.Is(err, ErrIntelligenceNotFound) {
+		t.Fatalf("deleted task accepted: %v", err)
+	}
+}
+
 func TestIntelligenceProvenanceDedupAndDirectContent(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	first, err := d.CreateTask("intelligence source", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(first.ID)
+	defer cleanupDeleteTask(d, first.ID)
 	second, err := d.CreateTask("intelligence unrelated", "test", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(second.ID)
+	defer cleanupDeleteTask(d, second.ID)
 	node, err := d.Exploration(first.ExplorationID).AddIntent(map[string]any{"summary": "read fixture"}, 5, nil, "qa")
 	if err != nil {
 		t.Fatal(err)
@@ -68,45 +104,16 @@ func TestIntelligenceProvenanceDedupAndDirectContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(page)
+	raw := mustMarshalJSON(t, page)
 	if page.Total != 1 || !strings.Contains(string(raw), "local-fixture-secret") || !strings.Contains(string(raw), "/tmp/fixture") {
 		t.Fatal("list omitted recorded content or evidence")
 	}
-	if err = d.UpdateIntelligenceStatus(t.Context(), second.ID, item.ID, "verified"); !errors.Is(err, ErrIntelligenceNotFound) {
-		t.Fatalf("cross-task mutation accepted: %v", err)
-	}
-	if err = d.UpdateIntelligenceStatus(t.Context(), first.ID, item.ID, "verified"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.RecordIntelligence(t.Context(), first.ID, node, "qa", in); err != nil {
-		t.Fatal(err)
-	}
-	got, err := d.GetIntelligence(t.Context(), item.ID)
-	if err != nil || got.Status != "verified" {
-		t.Fatal("duplicate reset triage")
-	}
-	page, err = d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: second.ID})
-	if err != nil || page.Total != 0 {
-		t.Fatal("unrelated task sees intelligence")
-	}
-	if _, err = d.Exec(`INSERT INTO task_relations(task_id,source_task_id) VALUES($1,$2)`, second.ID, first.ID); err != nil {
-		t.Fatal(err)
-	}
-	page, err = d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: second.ID})
-	if err != nil || page.Total != 1 || !page.Items[0].Inherited {
-		t.Fatalf("inheritance failed: %+v %v", page, err)
-	}
-	if err = d.DeleteTask(second.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.RecordIntelligence(t.Context(), second.ID, 0, "qa", in); !errors.Is(err, ErrIntelligenceNotFound) {
-		t.Fatalf("deleted task accepted: %v", err)
-	}
+	assertIntelligenceTriageAndInheritance(t, d, first.ID, second.ID, node, item.ID, in)
 }
 
 func TestIntelligenceArchiveAssetRemapPreservesManualTriage(t *testing.T) {
 	row := map[string]any{"kind": "credential", "title": "manual validation", "content": "fixture", "evidence": "fixture", "confidence": "inferred", "status": "verified", "asset_ids": []int64{10, 20}}
-	raw, _ := json.Marshal([]any{row})
+	raw := mustMarshalJSON(t, []any{row})
 	tables, err := remapArchiveAssetReferences(map[string]json.RawMessage{"task_intelligence": raw}, map[int64]int64{10: 30})
 	if err != nil {
 		t.Fatal(err)
@@ -126,12 +133,12 @@ func TestIntelligenceSensitiveDataListIncludesContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTask("direct sensitive data display", "local fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 	in := IntelligenceInput{Kind: "sensitive_data", Title: "fixture dataset", Content: "qa@example.invalid", Evidence: "/tmp/qa-users.json", Confidence: "observed"}
 	_, err = d.RecordIntelligence(t.Context(), task.ID, 0, "qa", in)
 	if err != nil {
@@ -143,17 +150,56 @@ func TestIntelligenceSensitiveDataListIncludesContent(t *testing.T) {
 	}
 }
 
+func assertAmbiguousAndOrphanSourceSessions(t *testing.T, d *DB, store *ExplorationStore, taskID, fact int64) {
+	t.Helper()
+	other, err := store.AddIntent(map[string]any{"summary": "other worker"}, 5, nil, "qa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Link(other, RelYields, fact); err != nil {
+		t.Fatal(err)
+	}
+	page, err := d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range page.Items {
+		if *item.NodeID == fact && item.SourceSession != "" {
+			t.Fatalf("ambiguous fact has exact session: %+v", item)
+		}
+	}
+	in := testIntelligenceInput()
+	in.Content = "orphan fixture"
+	item, err := d.RecordIntelligence(t.Context(), taskID, 0, "work#3", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetIntelligence(t.Context(), item.ID)
+	if err != nil || got.SourceSession != "" {
+		t.Fatalf("guessed session: %+v %v", got, err)
+	}
+	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{URL: fmt.Sprintf("https://navigation-%d.example.invalid", taskID), TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupExec(d, `DELETE FROM assets WHERE id=$1`, assetID)
+	assets, err := d.Assets().QueryDSL(fmt.Sprintf("id==%d", assetID), "", 0, 1, 0)
+	if err != nil || len(assets) != 1 || assets[0].ID != assetID {
+		t.Fatalf("asset ID lookup failed: %+v %v", assets, err)
+	}
+}
+
 func TestIntelligenceSourceSessionUsesGraphProvenance(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 	task, err := d.CreateTask("source navigation", "local fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 	store := d.Exploration(task.ExplorationID)
 	intent, err := store.AddIntent(map[string]any{"summary": "origin worker"}, 5, nil, "qa")
 	if err != nil {
@@ -169,13 +215,13 @@ func TestIntelligenceSourceSessionUsesGraphProvenance(t *testing.T) {
 	for _, node := range []int64{intent, fact} {
 		in := testIntelligenceInput()
 		in.Content = fmt.Sprintf("fixture node %d", node)
-		item, err := d.RecordIntelligence(t.Context(), task.ID, node, "work#3", in)
-		if err != nil {
-			t.Fatal(err)
+		item, recErr := d.RecordIntelligence(t.Context(), task.ID, node, "work#3", in)
+		if recErr != nil {
+			t.Fatal(recErr)
 		}
-		got, err := d.GetIntelligence(t.Context(), item.ID)
-		if err != nil || got.SourceSession != fmt.Sprintf("intent:%d", intent) {
-			t.Fatalf("wrong source: %+v %v", got, err)
+		got, getErr := d.GetIntelligence(t.Context(), item.ID)
+		if getErr != nil || got.SourceSession != fmt.Sprintf("intent:%d", intent) {
+			t.Fatalf("wrong source: %+v %v", got, getErr)
 		}
 	}
 	page, err := d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: task.ID})
@@ -187,42 +233,5 @@ func TestIntelligenceSourceSessionUsesGraphProvenance(t *testing.T) {
 			t.Fatalf("list source: %+v", item)
 		}
 	}
-	// Multiple yielding parents must not send the user to an arbitrary worker.
-	other, err := store.AddIntent(map[string]any{"summary": "other worker"}, 5, nil, "qa")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = store.Link(other, RelYields, fact); err != nil {
-		t.Fatal(err)
-	}
-	page, err = d.ListIntelligence(t.Context(), IntelligenceFilter{TaskID: task.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, item := range page.Items {
-		if *item.NodeID == fact && item.SourceSession != "" {
-			t.Fatalf("ambiguous fact has exact session: %+v", item)
-		}
-	}
-	// No guessed session from a display label when graph provenance is absent.
-	in := testIntelligenceInput()
-	in.Content = "orphan fixture"
-	item, err := d.RecordIntelligence(t.Context(), task.ID, 0, "work#3", in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := d.GetIntelligence(t.Context(), item.ID)
-	if err != nil || got.SourceSession != "" {
-		t.Fatalf("guessed session: %+v %v", got, err)
-	}
-	// Asset IDs resolve across categories.
-	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{URL: fmt.Sprintf("https://navigation-%d.example.invalid", task.ID), TaskID: task.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Exec(`DELETE FROM assets WHERE id=$1`, assetID)
-	assets, err := d.Assets().QueryDSL(fmt.Sprintf("id==%d", assetID), "", 0, 1, 0)
-	if err != nil || len(assets) != 1 || assets[0].ID != assetID {
-		t.Fatalf("asset ID lookup failed: %+v %v", assets, err)
-	}
+	assertAmbiguousAndOrphanSourceSessions(t, d, store, task.ID, fact)
 }

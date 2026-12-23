@@ -1,6 +1,7 @@
 package sidequestion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,9 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/llmpool"
 )
 
 type fakeProvider struct {
@@ -24,19 +26,59 @@ type fakeProvider struct {
 func (p fakeProvider) Stream(ctx context.Context, r llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return p.stream(ctx, r)
 }
+
 func (p fakeProvider) Complete(ctx context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	return p.complete(ctx, r)
 }
+
+type slicePublisher struct {
+	out *[]Snapshot
+}
+
+func (p slicePublisher) Publish(s Snapshot) {
+	*p.out = append(*p.out, s)
+}
+
+type mutexPublisher struct {
+	mu    *sync.Mutex
+	count *int
+}
+
+func (p mutexPublisher) Publish(Snapshot) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.count != nil {
+		*p.count++
+	}
+}
+
 func assistant(text string) llm.Message {
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(text)}}
 }
+
 func fixture() llm.CompletionRequest {
 	temp := 0.3
-	return llm.CompletionRequest{System: []string{"system"}, Temperature: &temp, MaxTokens: 128, Stop: []string{"END"}, Messages: []llm.Message{
-		llm.UserText("<system-reminder>date</system-reminder>"), llm.UserText("read asset"),
-		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "reason", Signature: "signed"}, {Type: llm.BlockToolUse, ID: "tool-1", Name: "read", Input: json.RawMessage(`{"url":"fixture"}`)}}},
-		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("tool-1", "verified asset", false)}},
-	}, Tools: []llm.ToolSchema{{Name: "read", InputSchema: map[string]any{"properties": map[string]any{"url": map[string]any{"type": "string"}}}}}}
+	return llm.CompletionRequest{
+		System:      []string{"system"},
+		Temperature: &temp,
+		MaxTokens:   128,
+		Stop:        []string{"END"},
+		Messages: []llm.Message{
+			llm.UserText("<system-reminder>date</system-reminder>"),
+			llm.UserText("read asset"),
+			{
+				Role: llm.RoleAssistant,
+				Content: []llm.ContentBlock{
+					{Type: llm.BlockThinking, Thinking: "reason", Signature: "signed"},
+					{Type: llm.BlockToolUse, ID: "tool-1", Name: "read", Input: json.RawMessage(`{"url":"fixture"}`)},
+				},
+			},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("tool-1", "verified asset", false)}},
+		},
+		Tools: []llm.ToolSchema{
+			{Name: "read", InputSchema: map[string]any{"properties": map[string]any{"url": map[string]any{"type": "string"}}}},
+		},
+	}
 }
 
 func TestCheckpointDeepCopyAndBoundaries(t *testing.T) {
@@ -44,7 +86,7 @@ func TestCheckpointDeepCopyAndBoundaries(t *testing.T) {
 	p := Bind(fakeProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		return assistant("finished"), "end_turn", llm.Usage{}, nil
 	}}, Model{Model: "actual"})
-	ctx, deps := Attach(WithPublisher(t.Context(), func(s Snapshot) { snapshots = append(snapshots, s) }), Parent{ConversationID: 1}, harness.QueryDeps{}, p)
+	ctx, deps := Attach(WithPublisher(t.Context(), slicePublisher{out: &snapshots}), Parent{ConversationID: 1}, harness.QueryDeps{}, p)
 	req := fixture()
 	if _, _, _, err := deps.CallModelSync(ctx, req); err != nil {
 		t.Fatal(err)
@@ -52,19 +94,16 @@ func TestCheckpointDeepCopyAndBoundaries(t *testing.T) {
 	if len(snapshots) != 2 || snapshots[1].Request.Messages[len(snapshots[1].Request.Messages)-1].Text() != "finished" {
 		t.Fatalf("checkpoints: %+v", snapshots)
 	}
-	before, _ := json.Marshal(snapshots)
-	req.System[0] = "mutated"
-	*req.Temperature = 2
-	req.Stop[0] = "bad"
-	req.Messages[2].Content[1].Input[2] = 'X'
-	req.Messages[3].Content[0].Content[0].Text = "mutated"
-	req.Tools[0].InputSchema["properties"].(map[string]any)["url"].(map[string]any)["type"] = "number"
-	after, _ := json.Marshal(snapshots)
-	if string(before) != string(after) {
+	before := mustJSON(t, snapshots)
+	mutateFixtureRequest(&req)
+	after := mustJSON(t, snapshots)
+	if !bytes.Equal(before, after) {
 		t.Fatal("published checkpoint aliases structured input")
 	}
-	// Auxiliary/compaction calls lack the model-attempt marker.
-	_, _, _, _ = p.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("summary request")}})
+	// Auxiliary and compaction calls do not carry the model-call marker.
+	if _, _, _, err := p.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("summary request")}}); err != nil {
+		t.Fatal(err)
+	}
 	if len(snapshots) != 2 {
 		t.Fatal("auxiliary completion replaced snapshot")
 	}
@@ -80,11 +119,28 @@ func TestCheckpointDeepCopyAndBoundaries(t *testing.T) {
 	}
 }
 
+func mutateFixtureRequest(req *llm.CompletionRequest) {
+	req.System[0] = "mutated"
+	*req.Temperature = 2
+	req.Stop[0] = "bad"
+	req.Messages[2].Content[1].Input[2] = 'X'
+	req.Messages[3].Content[0].Content[0].Text = "mutated"
+	props, ok := req.Tools[0].InputSchema["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	urlProp, ok := props["url"].(map[string]any)
+	if !ok {
+		return
+	}
+	urlProp["type"] = "number"
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
-	b, e := json.Marshal(v)
-	if e != nil {
-		t.Fatal(e)
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return b
 }
@@ -92,7 +148,9 @@ func mustJSON(t *testing.T, v any) []byte {
 func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 	var snapshots []Snapshot
 	failed := Bind(fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-		return func(y func(llm.StreamEvent, error) bool) { y(llm.StreamEvent{}, errors.New("HTTP 503 unavailable")) }
+		return func(y func(llm.StreamEvent, error) bool) {
+			y(llm.StreamEvent{}, errors.New("HTTP 503 unavailable"))
+		}
 	}}, Model{Model: "failed"})
 	good := Bind(fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 		return func(y func(llm.StreamEvent, error) bool) {
@@ -102,8 +160,11 @@ func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
 		}
 	}}, Model{Model: "selected"})
-	pool := llmpool.New([]*llmpool.Member{{ID: 1, Name: "failed", Rank: 2, Prov: failed}, {ID: 2, Name: "selected", Rank: 1, Prov: good}}, nil)
-	ctx, deps := Attach(WithPublisher(t.Context(), func(s Snapshot) { snapshots = append(snapshots, s) }), Parent{ConversationID: 2}, harness.QueryDeps{}, pool)
+	pool := llmpool.New([]*llmpool.Member{
+		{ID: 1, Name: "failed", Rank: 2, Prov: failed},
+		{ID: 2, Name: "selected", Rank: 1, Prov: good},
+	}, nil)
+	ctx, deps := Attach(WithPublisher(t.Context(), slicePublisher{out: &snapshots}), Parent{ConversationID: 2}, harness.QueryDeps{}, pool)
 	for ev, err := range deps.CallModel(ctx, fixture()) {
 		if err != nil {
 			t.Fatal(err)
@@ -116,7 +177,10 @@ func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 		t.Fatalf("wrong selected model/checkpoint: %+v", last)
 	}
 	count := len(snapshots)
-	for range deps.CallModel(ctx, fixture()) {
+	for _, streamErr := range deps.CallModel(ctx, fixture()) {
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
 		break
 	}
 	if len(snapshots) != count+2 || len(snapshots[len(snapshots)-1].Request.Messages) != len(fixture().Messages) {
@@ -127,8 +191,8 @@ func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 func TestBuildRequestCompactionToolPairingAndBudget(t *testing.T) {
 	s := Snapshot{Request: fixture(), Model: Model{WindowTokens: 100000}}
 	s.Request.Messages = append(s.Request.Messages, llm.BoundaryMessage(llm.BoundaryMeta{Trigger: "auto"}), llm.UserText("compressed summary"), s.Request.Messages[3])
-	history := []Exchange{}
-	for i := 0; i < 25; i++ {
+	history := make([]Exchange, 0, 25)
+	for range 25 {
 		history = append(history, Exchange{Question: strings.Repeat("q", 100), Answer: "answer", Status: "completed"})
 	}
 	r, err := BuildRequest(s, history, "current question")
@@ -138,13 +202,7 @@ func TestBuildRequestCompactionToolPairingAndBudget(t *testing.T) {
 	if len(r.Messages) != 42 || r.Messages[0].Text() != "compressed summary" {
 		t.Fatalf("history cap/compaction: %d %+v", len(r.Messages), r.Messages[0])
 	}
-	for _, m := range r.Messages {
-		for _, b := range m.Content {
-			if b.Type == llm.BlockToolResult {
-				t.Fatal("orphan tool result survived")
-			}
-		}
-	}
+	assertNoOrphanToolResult(t, r.Messages)
 	s.Model.WindowTokens = 1000
 	r, err = BuildRequest(s, history, "current question")
 	if err != nil {
@@ -159,24 +217,46 @@ func TestBuildRequestCompactionToolPairingAndBudget(t *testing.T) {
 	}
 }
 
+func assertNoOrphanToolResult(t *testing.T, msgs []llm.Message) {
+	t.Helper()
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult {
+				t.Fatal("orphan tool result survived")
+			}
+		}
+	}
+}
+
 func TestServiceNoToolsAndUsageOnFailure(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
 		t.Run(map[bool]string{true: "stream", false: "atomic"}[streaming], func(t *testing.T) {
 			calls := 0
-			p := fakeProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-				calls++
-				return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "new", Name: "run_shell", Input: json.RawMessage(`{"command":"touch forbidden"}`)}}}, "tool_use", llm.Usage{InputTokens: 11}, nil
-			}, stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-				return func(y func(llm.StreamEvent, error) bool) {
+			p := fakeProvider{
+				complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 					calls++
-					y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 11}}, nil)
-					y(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "new", ToolName: "run_shell"}, nil)
-					y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
-				}
-			}}
+					return llm.Message{
+						Role: llm.RoleAssistant,
+						Content: []llm.ContentBlock{
+							{Type: llm.BlockToolUse, ID: "new", Name: "run_shell", Input: json.RawMessage(`{"command":"touch forbidden"}`)},
+						},
+					}, "tool_use", llm.Usage{InputTokens: 11}, nil
+				},
+				stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+					return func(y func(llm.StreamEvent, error) bool) {
+						calls++
+						y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 11}}, nil)
+						y(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "new", ToolName: "run_shell"}, nil)
+						y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+					}
+				},
+			}
 			before := fixture()
-			req, _ := CloneRequest(before)
-			out, err := (SideQuestionService{p}).Answer(t.Context(), req, streaming, nil)
+			req, err := CloneRequest(before)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := (Service{Provider: p}).Answer(t.Context(), req, streaming, nil)
 			if err != nil || calls != 1 || !out.ToolUse || !strings.Contains(out.Text, "cannot execute tool") || out.Usage.InputTokens != 11 {
 				t.Fatalf("answer %+v calls=%d err=%v", out, calls, err)
 			}
@@ -192,7 +272,7 @@ func TestServiceNoToolsAndUsageOnFailure(t *testing.T) {
 			y(llm.StreamEvent{}, errors.New("broken"))
 		}
 	}}
-	out, err := (SideQuestionService{p}).Answer(t.Context(), fixture(), true, nil)
+	out, err := (Service{Provider: p}).Answer(t.Context(), fixture(), true, nil)
 	if err == nil || out.Text != "partial" || out.Usage.InputTokens != 12 {
 		t.Fatalf("lost failure usage/partial: %+v %v", out, err)
 	}
@@ -201,66 +281,91 @@ func TestServiceNoToolsAndUsageOnFailure(t *testing.T) {
 func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 	for _, cancelMain := range []bool{false, true} {
 		t.Run(map[bool]string{true: "stop-main", false: "stop-side"}[cancelMain], func(t *testing.T) {
-			started := make(chan struct{}, 2)
-			p := fakeProvider{stream: func(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-				return func(y func(llm.StreamEvent, error) bool) {
-					started <- struct{}{}
-					y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 7}}, nil)
-					<-ctx.Done()
-					y(llm.StreamEvent{}, ctx.Err())
-				}
-			}}
-			mainCtx, stopMain := context.WithCancel(t.Context())
-			defer stopMain()
-			sideCtx, stopSide := context.WithCancel(t.Context())
-			defer stopSide()
-			var mu sync.Mutex
-			bound := Bind(p, Model{Model: "blocking"})
-			mainCtx, deps := Attach(WithPublisher(mainCtx, func(Snapshot) { mu.Lock(); mu.Unlock() }), Parent{ConversationID: 3}, harness.QueryDeps{}, bound)
-			mainDone, sideDone := make(chan struct{}), make(chan Answer, 1)
-			go func() {
-				defer close(mainDone)
-				for range deps.CallModel(mainCtx, fixture()) {
-				}
-			}()
-			go func() { a, _ := (SideQuestionService{bound}).Answer(sideCtx, fixture(), true, nil); sideDone <- a }()
-			for i := 0; i < 2; i++ {
-				select {
-				case <-started:
-				case <-time.After(time.Second):
-					t.Fatal("main and side did not execute concurrently")
-				}
-			}
-			if cancelMain {
-				stopMain()
-				select {
-				case <-mainDone:
-				case <-time.After(time.Second):
-					t.Fatal("main cancellation stuck")
-				}
-				select {
-				case <-sideDone:
-					t.Fatal("main cancellation stopped side")
-				default:
-				}
-				stopSide()
-			} else {
-				stopSide()
-				select {
-				case a := <-sideDone:
-					if a.Usage.InputTokens != 7 {
-						t.Fatal("cancelled usage lost")
-					}
-				case <-time.After(time.Second):
-					t.Fatal("side cancellation stuck")
-				}
-				select {
-				case <-mainDone:
-					t.Fatal("side cancellation stopped main")
-				default:
-				}
-				stopMain()
-			}
+			runIndependentCancellationCase(t, cancelMain)
 		})
 	}
+}
+
+func runIndependentCancellationCase(t *testing.T, cancelMain bool) {
+	t.Helper()
+	started := make(chan struct{}, 2)
+	p := fakeProvider{stream: func(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(y func(llm.StreamEvent, error) bool) {
+			started <- struct{}{}
+			y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 7}}, nil)
+			<-ctx.Done()
+			y(llm.StreamEvent{}, ctx.Err())
+		}
+	}}
+	mainCtx, stopMain := context.WithCancel(t.Context())
+	defer stopMain()
+	sideCtx, stopSide := context.WithCancel(t.Context())
+	defer stopSide()
+	var mu sync.Mutex
+	bound := Bind(p, Model{Model: "blocking"})
+	mainCtx, deps := Attach(WithPublisher(mainCtx, mutexPublisher{mu: &mu}), Parent{ConversationID: 3}, harness.QueryDeps{}, bound)
+	mainDone, sideDone := make(chan struct{}), make(chan Answer, 1)
+	go func() {
+		defer close(mainDone)
+		for _, streamErr := range deps.CallModel(mainCtx, fixture()) {
+			if streamErr != nil && !errors.Is(streamErr, context.Canceled) {
+				return
+			}
+		}
+	}()
+	go func() {
+		a, ansErr := (Service{Provider: bound}).Answer(sideCtx, fixture(), true, nil)
+		if ansErr != nil && !errors.Is(ansErr, context.Canceled) {
+			sideDone <- Answer{}
+			return
+		}
+		sideDone <- a
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("main and side did not execute concurrently")
+		}
+	}
+	if cancelMain {
+		verifyMainCancellation(t, stopMain, stopSide, mainDone, sideDone)
+		return
+	}
+	verifySideCancellation(t, stopMain, stopSide, mainDone, sideDone)
+}
+
+func verifyMainCancellation(t *testing.T, stopMain, stopSide context.CancelFunc, mainDone <-chan struct{}, sideDone <-chan Answer) {
+	t.Helper()
+	stopMain()
+	select {
+	case <-mainDone:
+	case <-time.After(time.Second):
+		t.Fatal("main cancellation stuck")
+	}
+	select {
+	case <-sideDone:
+		t.Fatal("main cancellation stopped side")
+	default:
+	}
+	stopSide()
+}
+
+func verifySideCancellation(t *testing.T, stopMain, stopSide context.CancelFunc, mainDone <-chan struct{}, sideDone <-chan Answer) {
+	t.Helper()
+	stopSide()
+	select {
+	case a := <-sideDone:
+		if a.Usage.InputTokens != 7 {
+			t.Fatal("cancelled usage lost")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("side cancellation stuck")
+	}
+	select {
+	case <-mainDone:
+		t.Fatal("side cancellation stopped main")
+	default:
+	}
+	stopMain()
 }

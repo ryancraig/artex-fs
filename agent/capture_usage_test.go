@@ -6,9 +6,10 @@ import (
 	"iter"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/db"
 )
 
 type captureUsageProvider struct {
@@ -46,14 +47,12 @@ func TestCaptureRunPersistsUsageOnProviderFailure(t *testing.T) {
 		yield(llm.StreamEvent{}, wantErr)
 	}}
 
-	var activities []db.Activity
-	_, _, err := captureRun(context.Background(), agentcore.Options{Provider: provider, MaxTurns: 1}, "test", func(a db.Activity) {
-		activities = append(activities, a)
-	})
+	activities := &activityCollector{}
+	_, _, err := captureRun(context.Background(), agentcore.Options{Provider: provider, MaxTurns: 1}, "test", activities)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("captureRun error=%v, want %v", err, wantErr)
 	}
-	assertCapturedResultUsage(t, activities, 11, 7, 3, 2)
+	assertCapturedResultUsage(t, activities.items, 11, 7, 3, 2)
 }
 
 func TestCaptureRunPersistsUsageOnCancellation(t *testing.T) {
@@ -75,12 +74,10 @@ func TestCaptureRunPersistsUsageOnCancellation(t *testing.T) {
 	}}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	var activities []db.Activity
+	activities := &activityCollector{}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := captureRun(ctx, agentcore.Options{Provider: provider, MaxTurns: 1}, "test", func(a db.Activity) {
-			activities = append(activities, a)
-		})
+		_, _, err := captureRun(ctx, agentcore.Options{Provider: provider, MaxTurns: 1}, "test", activities)
 		done <- err
 	}()
 	<-started
@@ -88,7 +85,7 @@ func TestCaptureRunPersistsUsageOnCancellation(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("captureRun error=%v, want context canceled", err)
 	}
-	assertCapturedResultUsage(t, activities, 13, 9, 5, 4)
+	assertCapturedResultUsage(t, activities.items, 13, 9, 5, 4)
 }
 
 func assertCapturedResultUsage(t *testing.T, activities []db.Activity, input, output, read, write int) {

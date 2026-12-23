@@ -10,15 +10,15 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	task, err := d.CreateTask("queue metadata", "keep first-run mode", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(task.ID)
+	defer cleanupDeleteTask(d, task.ID)
 
-	if err := d.Enqueue(task.ID, "bootstrap"); err != nil {
+	if err = d.Enqueue(task.ID, "bootstrap"); err != nil {
 		t.Fatal(err)
 	}
 	first, err := d.GetTask(task.ID)
@@ -29,7 +29,7 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 	// A follow-up/rerun can try to admit an already queued task as resume. The
 	// original bootstrap mode and FIFO timestamp must remain authoritative.
 	time.Sleep(time.Millisecond)
-	if err := d.Enqueue(task.ID, "resume"); err != nil {
+	if err = d.Enqueue(task.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
 	second, err := d.GetTask(task.ID)
@@ -43,9 +43,9 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 		t.Fatalf("repeated enqueue moved FIFO position: first=%v second=%v", first.QueuedAt, second.QueuedAt)
 	}
 
-	// Pausing a queued task removes it from the queue but keeps its required
-	// startup mode. A later requeue receives a new tail position.
-	if err := d.Dequeue(task.ID, false); err != nil {
+	// Pause removes a queued task from the queue and keeps its startup mode.
+	// A later requeue receives a new tail position.
+	if err = d.Dequeue(task.ID, false); err != nil {
 		t.Fatal(err)
 	}
 	paused, err := d.GetTask(task.ID)
@@ -53,7 +53,7 @@ func TestTaskQueuePreservesBootstrapAndFIFOPosition(t *testing.T) {
 		t.Fatalf("paused queue metadata: task=%+v err=%v", paused, err)
 	}
 	time.Sleep(time.Millisecond)
-	if err := d.Enqueue(task.ID, "bootstrap"); err != nil {
+	if err = d.Enqueue(task.ID, "bootstrap"); err != nil {
 		t.Fatal(err)
 	}
 	requeued, err := d.GetTask(task.ID)

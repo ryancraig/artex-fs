@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/infrashift/lantern/agent"
 )
 
 func TestEngineDeleteBarrierRejectsNewTaskOperations(t *testing.T) {
@@ -68,7 +68,7 @@ func TestBeginTaskDeleteSerializesWithLifecycleLock(t *testing.T) {
 	s := &Server{engine: NewEngine(nil)}
 	s.concMu.Lock()
 	done := make(chan bool, 1)
-	go func() { done <- s.beginTaskDelete("42") }()
+	go func() { done <- s.beginTaskDelete(context.Background(), "42") }()
 
 	select {
 	case <-done:
@@ -112,7 +112,7 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	pauseDone := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := s.applyTaskControl(task, "pause")
+		_, err := s.applyTaskControl(context.Background(), task, "pause")
 		pauseDone <- err
 	}()
 	<-started
@@ -130,7 +130,7 @@ func TestTaskLifecycleRechecksDeleteBarrierAfterConcLock(t *testing.T) {
 	admitDone := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := s.admitTask(task, "resume")
+		_, err := s.admitTask(context.Background(), task, "resume")
 		admitDone <- err
 	}()
 	<-started
@@ -149,18 +149,18 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("delete abort state", "restore persisted barrier", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := &Server{m: m, engine: NewEngine(m)}
 
 	// An engine-only pause is not authoritative. The committed task is running,
-	// so aborting deletion must clear this stale in-memory barrier.
+	// so when the code aborts the delete, it must clear this stale in-memory barrier.
 	s.engine.Pause(task.ID, agent.AbortPausedByUser)
-	if !s.beginTaskDelete(task.ID) {
+	if !s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("install first delete barrier")
 	}
 	s.abortTaskDelete(task.ID)
@@ -168,12 +168,12 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 		t.Fatal("stale engine pause survived although the persisted task is running")
 	}
 
-	// A queued row must retain its execution barrier even when BeginDelete saw the
-	// engine as running. This specifically guards against restoring a stale snapshot.
-	if err := m.EnqueueTask(task.ID, "resume"); err != nil {
+	// A queued row must keep its run barrier even when BeginDelete saw the
+	// engine as running. This check makes sure that the code does not restore a stale snapshot.
+	if err := m.EnqueueTask(context.Background(), task.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	if !s.beginTaskDelete(task.ID) {
+	if !s.beginTaskDelete(context.Background(), task.ID) {
 		t.Fatal("install second delete barrier")
 	}
 	s.abortTaskDelete(task.ID)
@@ -307,7 +307,7 @@ func TestTaskChatStatusUsesAuthoritativeBusyState(t *testing.T) {
 		chatBusy:   map[string]bool{"7": true},
 		chatCancel: map[string]context.CancelCauseFunc{},
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/7/chat/status", nil)
+	req := newTestRequest(t, http.MethodGet, "/api/tasks/7/chat/status", http.NoBody)
 	req.SetPathValue("id", "7")
 	rec := httptest.NewRecorder()
 
@@ -334,7 +334,7 @@ func TestTaskChatUploadRejectsDeleteBarrierBeforeCreatingDirectory(t *testing.T)
 		t.Fatal("delete barrier should be installed")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/chat/upload?scope=task&id=7", nil)
+	req := newTestRequest(t, http.MethodPost, "/api/chat/upload?scope=task&id=7", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.chatUpload(rec, req)
 	if rec.Code != http.StatusConflict {

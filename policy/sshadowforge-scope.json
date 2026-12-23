@@ -1,0 +1,29 @@
+{
+  "allowed_hosts": [
+    "sfd-gateway",
+    "sfd-gitd",
+    "sfd-projector",
+    "sfd-dispatcher",
+    "127.0.0.1",
+    "localhost"
+  ],
+  "allowed_cidrs": [
+    "172.16.0.0/12",
+    "10.88.0.0/16"
+  ],
+  "allowed_ports": [
+    22,
+    2222,
+    4222,
+    5432,
+    8080,
+    8443,
+    9464
+  ],
+  "denied_hosts": [
+    "metadata.google.internal"
+  ],
+  "denied_cidrs": [
+    "169.254.169.254/32"
+  ]
+}

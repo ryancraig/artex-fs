@@ -2,7 +2,7 @@ package db
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -10,13 +10,31 @@ import (
 	"testing"
 )
 
+func mustGetFindingCase(t *testing.T, d *DB, id int64) *FindingCase {
+	t.Helper()
+	c, err := d.GetFindingCase(id)
+	if err != nil || c == nil {
+		t.Fatalf("get finding case %d: c=%+v err=%v", id, c, err)
+	}
+	return c
+}
+
+func mustFindingCaseID(t *testing.T, d *DB, findingID int64) int64 {
+	t.Helper()
+	cid, err := d.FindingCaseID(findingID)
+	if err != nil {
+		t.Fatalf("finding case id %d: %v", findingID, err)
+	}
+	return cid
+}
+
 func caseTestDB(t *testing.T) (*DB, *Task, []int64) {
 	t.Helper()
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Close() })
+	t.Cleanup(func() { closeDBForTest(d) })
 	task, err := d.CreateTask("case integration", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -29,9 +47,35 @@ func caseTestDB(t *testing.T) (*DB, *Task, []int64) {
 		}
 		ids = append(ids, id)
 	}
-	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID); _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() {
+		cleanupExec(d, `DELETE FROM findings WHERE task_id=$1`, task.ID)
+		cleanupDeleteTask(d, task.ID)
+	})
 	return d, task, ids
 }
+func assertFindingCaseMergeOriginalMembers(t *testing.T, d *DB, ids []int64) {
+	t.Helper()
+	wantSev := []string{"high", "medium", "low"}
+	for i, fid := range ids {
+		f := mustGetFinding(t, d, fid)
+		if f.Severity != wantSev[i] || f.Evidence == "" || f.Status != FindingPending {
+			t.Fatalf("original overwritten %+v", f)
+		}
+	}
+}
+
+func assertFindingCaseDissolved(t *testing.T, d *DB, id int64, ids []int64) {
+	t.Helper()
+	if c := mustGetFindingCase(t, d, id); c.Active {
+		t.Fatal("singleton remains group")
+	}
+	for _, fid := range ids {
+		if g := mustFindingCaseID(t, d, fid); g != 0 {
+			t.Fatalf("dangling membership %d", g)
+		}
+	}
+}
+
 func TestFindingCaseMergePreservesRecordsAndVersions(t *testing.T) {
 	d, task, ids := caseTestDB(t)
 	ctx := context.Background()
@@ -39,10 +83,7 @@ func TestFindingCaseMergePreservesRecordsAndVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := d.GetFindingCase(id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := mustGetFindingCase(t, d, id)
 	if c.Count != 3 || c.High != 1 || c.Medium != 1 || c.Low != 1 {
 		t.Fatalf("counts %+v", c)
 	}
@@ -61,47 +102,29 @@ func TestFindingCaseMergePreservesRecordsAndVersions(t *testing.T) {
 	if err != nil || again != id {
 		t.Fatalf("idempotency %d %v", again, err)
 	}
-	same, _ := d.GetFindingCase(id)
-	if same.Version != c.Version {
+	if same := mustGetFindingCase(t, d, id); same.Version != c.Version {
 		t.Fatal("idempotent merge invalidated report")
 	}
-	if err := d.UpdateFindingCaseReport(ctx, id, c.Version, "Order IDOR", "complete PoC", "high", "verified sensitive data"); err != nil {
+	if err = d.UpdateFindingCaseReport(ctx, id, c.Version, "Order IDOR", "complete PoC", "high", "verified sensitive data"); err != nil {
 		t.Fatal(err)
 	}
-	for i, fid := range ids[:3] {
-		f, err := d.GetFinding(fid)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if f.Severity != []string{"high", "medium", "low"}[i] || f.Evidence == "" || f.Status != FindingPending {
-			t.Fatalf("original overwritten %+v", f)
-		}
-	}
-	if _, err := d.Exec(`UPDATE findings SET evidence='new proof' WHERE id=$1`, ids[1]); err != nil {
+	assertFindingCaseMergeOriginalMembers(t, d, ids[:3])
+	if _, err = d.execBG(`UPDATE findings SET evidence='new proof' WHERE id=$1`, ids[1]); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.UpdateFindingCaseReport(ctx, id, c.Version, "x", "stale", "low", "x"); err != ErrFindingCaseConflict {
+	if err = d.UpdateFindingCaseReport(ctx, id, c.Version, "x", "stale", "low", "x"); !errors.Is(err, ErrFindingCaseConflict) {
 		t.Fatalf("stale accepted %v", err)
 	}
-	if err := d.RemoveFindingCaseMember(ctx, id, ids[1], "different cause"); err != nil {
+	if err = d.RemoveFindingCaseMember(ctx, id, ids[1], "different cause"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.MergeFindingCase(ctx, task.ID, ids[:3], "x", "x", "reporter"); err == nil {
+	if _, err = d.MergeFindingCase(ctx, task.ID, ids[:3], "x", "x", "reporter"); err == nil {
 		t.Fatal("human veto ignored")
 	}
-	if err := d.RemoveFindingCaseMember(ctx, id, ids[2], "undo"); err != nil {
+	if err = d.RemoveFindingCaseMember(ctx, id, ids[2], "undo"); err != nil {
 		t.Fatal(err)
 	}
-	c, _ = d.GetFindingCase(id)
-	if c.Active {
-		t.Fatal("singleton remains group")
-	}
-	for _, fid := range ids[:3] {
-		g, err := d.FindingCaseID(fid)
-		if err != nil || g != 0 {
-			t.Fatalf("dangling membership %d %v", g, err)
-		}
-	}
+	assertFindingCaseDissolved(t, d, id, ids[:3])
 }
 func TestFindingCaseScopeSuggestionsAndDeletion(t *testing.T) {
 	d, task, ids := caseTestDB(t)
@@ -110,37 +133,36 @@ func TestFindingCaseScopeSuggestionsAndDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.DeleteTask(other.ID)
+	defer cleanupDeleteTask(d, other.ID)
 	fid, err := d.AddFinding(other.ID, 0, "IDOR", "other", "high", "same", "poc", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM findings WHERE id=$1`, fid)
-	if _, err := d.MergeFindingCase(ctx, task.ID, []int64{ids[0], fid}, "x", "x", "reporter"); err == nil {
+	defer cleanupExec(d, `DELETE FROM findings WHERE id=$1`, fid)
+	if _, err = d.MergeFindingCase(ctx, task.ID, []int64{ids[0], fid}, "x", "x", "reporter"); err == nil {
 		t.Fatal("cross task accepted")
 	}
-	if _, err := d.SuggestFindingCase(ctx, task.ID, []int64{ids[0], fid}, "x", "x"); err == nil {
+	if _, err = d.SuggestFindingCase(ctx, task.ID, []int64{ids[0], fid}, "x", "x"); err == nil {
 		t.Fatal("cross task suggestion accepted")
 	}
 	sid, err := d.SuggestFindingCase(ctx, task.ID, []int64{ids[0], ids[1]}, "order", "uncertain")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ResolveFindingCaseSuggestion(ctx, sid, false, nil); err != nil {
+	if _, err = d.ResolveFindingCaseSuggestion(ctx, sid, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.MergeFindingCase(ctx, task.ID, ids[:2], "x", "x", "reporter"); err == nil {
+	if _, err = d.MergeFindingCase(ctx, task.ID, ids[:2], "x", "x", "reporter"); err == nil {
 		t.Fatal("rejection ignored")
 	}
 	cid, err := d.MergeFindingCase(ctx, task.ID, ids[2:], "x", "proof", "reporter")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.DeleteFinding(ids[3]); err != nil {
+	if _, err = d.DeleteFinding(ids[3]); err != nil {
 		t.Fatal(err)
 	}
-	c, _ := d.GetFindingCase(cid)
-	if c.Active {
+	if c := mustGetFindingCase(t, d, cid); c.Active {
 		t.Fatal("deletion did not dissolve group")
 	}
 	f, err := d.GetFinding(ids[2])
@@ -180,8 +202,7 @@ func TestFindingCaseConcurrentUnion(t *testing.T) {
 		}
 		group = cid
 	}
-	c, _ := d.GetFindingCase(group)
-	if c.Count != 4 {
+	if c := mustGetFindingCase(t, d, group); c.Count != 4 {
 		t.Fatalf("lost member %+v", c)
 	}
 	rows, total, err := d.ListFindingCases(FindingFilter{TaskID: fmt.Sprint(task.ID), Severity: "low"}, 1, 10)
@@ -197,13 +218,13 @@ func TestFindingCaseTaskDeletionAndRepeatedDetach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A source task can disappear without deleting standalone reports or breaking old links.
-	if err := d.DeleteTask(task.ID); err != nil {
+	// DeleteTask on a source task keeps standalone reports and case links intact.
+	if err = d.DeleteTask(task.ID); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		for _, id := range ids {
-			_, _ = d.DeleteFinding(id)
+			cleanupDeleteFinding(d, id)
 		}
 	}()
 	c, err := d.GetFindingCase(cid)
@@ -222,8 +243,7 @@ func TestFindingCaseTaskDeletionAndRepeatedDetach(t *testing.T) {
 	if err := d.RemoveFindingCaseMember(ctx, cid, ids[2], "released by dissolution"); err != nil {
 		t.Fatal(err)
 	}
-	c, _ = d.GetFindingCase(cid)
-	if c.Active || c.Count != 0 {
+	if c = mustGetFindingCase(t, d, cid); c.Active || c.Count != 0 {
 		t.Fatalf("folder not dissolved %+v", c)
 	}
 	for _, id := range ids[:3] {
@@ -259,10 +279,10 @@ func TestFindingCaseSuggestionResolutionIsAtomic(t *testing.T) {
 		t.Fatalf("%d successful conflicting resolutions", success)
 	}
 	var state string
-	if err := d.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil {
+	if err := d.queryRowBG(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil {
 		t.Fatal(err)
 	}
-	cid, _ := d.FindingCaseID(ids[0])
+	cid := mustFindingCaseID(t, d, ids[0])
 	if (state == "accepted") != (cid > 0) {
 		t.Fatalf("inconsistent resolution %s %d", state, cid)
 	}
@@ -270,7 +290,7 @@ func TestFindingCaseSuggestionResolutionIsAtomic(t *testing.T) {
 
 func TestFindingCaseCandidatesAreCompactAndRelated(t *testing.T) {
 	d, task, ids := caseTestDB(t)
-	if _, err := d.Exec(`UPDATE findings SET vulnclass='SQLi',name='search injection' WHERE id=$1`, ids[3]); err != nil {
+	if _, err := d.execBG(`UPDATE findings SET vulnclass='SQLi',name='search injection' WHERE id=$1`, ids[3]); err != nil {
 		t.Fatal(err)
 	}
 	items, total, _, err := d.FindingCaseCandidates(ids[0], 1, 1)
@@ -287,7 +307,7 @@ func TestFindingCaseCandidatesAreCompactAndRelated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.RemoveFindingCaseMember(context.Background(), cid, ids[1], "different cause"); err != nil {
+	if err = d.RemoveFindingCaseMember(context.Background(), cid, ids[1], "different cause"); err != nil {
 		t.Fatal(err)
 	}
 	_, total, _, err = d.FindingCaseCandidates(ids[0], 1, 20)
@@ -296,9 +316,39 @@ func TestFindingCaseCandidatesAreCompactAndRelated(t *testing.T) {
 	}
 }
 
+func assertFindingCaseAssetAndSeverityFilters(t *testing.T, d *DB, taskID, cid int64, ids, assets []int64) {
+	t.Helper()
+	filter := FindingFilter{TaskID: fmt.Sprint(taskID), AssetScope: fmt.Sprintf("a:%d", assets[0])}
+	rows, total, err := d.ListFindingCases(filter, 1, 20)
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].Case == nil || rows[0].Case.ID != cid || !reflect.DeepEqual(rows[0].MatchedIDs, ids[:1]) {
+		t.Fatalf("filtered rows %+v total %d err %v", rows, total, err)
+	}
+	members, n, err := d.FindingCaseMembers(cid, 1, 20)
+	if err != nil || n != 3 || len(members) != 3 {
+		t.Fatalf("all folder members %d %v", n, err)
+	}
+	if matches, matchErr := d.MatchingFindingReportCount(filter); matchErr != nil || matches != 1 {
+		t.Fatalf("matching reports %d %v", matches, matchErr)
+	}
+	rows, total, err = d.ListFindingCases(FindingFilter{TaskID: fmt.Sprint(taskID), Severity: "medium"}, 1, 20)
+	if err != nil || total != 1 || len(rows) != 1 || rows[0].Case.Count != 3 || rows[0].Case.High != 1 || rows[0].Case.Medium != 1 || rows[0].Case.Low != 1 {
+		t.Fatalf("severity filter %+v %v", rows, err)
+	}
+	if matches, matchErr := d.MatchingFindingReportCount(FindingFilter{TaskID: fmt.Sprint(taskID), Severity: "medium"}); matchErr != nil || matches != 1 {
+		t.Fatalf("severity reports %d %v", matches, matchErr)
+	}
+	if _, err = d.execBG(`UPDATE findings SET severity='low' WHERE id=$1`, ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err = d.ListFindingCases(FindingFilter{TaskID: fmt.Sprint(taskID), Sort: "severity"}, 1, 1)
+	if err != nil || total != 2 || len(rows) != 1 || rows[0].Case == nil || rows[0].Case.ID != cid {
+		t.Fatalf("original severity order %+v %v", rows, err)
+	}
+}
+
 func TestFindingCaseViewContextAndAssetFiltering(t *testing.T) {
 	d, task, ids := caseTestDB(t)
-	if _, err := d.Exec(`UPDATE tasks SET name='Order API' WHERE id=$1`, task.ID); err != nil {
+	if _, err := d.execBG(`UPDATE tasks SET name='Order API' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	assets := []int64{}
@@ -308,12 +358,12 @@ func TestFindingCaseViewContextAndAssetFiltering(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		for _, a := range assets {
-			_, _ = d.Exec(`DELETE FROM assets WHERE id=$1`, a)
+			cleanupExec(d, `DELETE FROM assets WHERE id=$1`, a)
 		}
 	})
 	for i, id := range ids[:3] {
-		raw, _ := json.Marshal(assets[i*2 : i*2+2])
-		if _, err := d.Exec(`UPDATE findings SET asset_ids=$2 WHERE id=$1`, id, string(raw)); err != nil {
+		raw := mustMarshalJSON(t, assets[i*2:i*2+2])
+		if _, err := d.execBG(`UPDATE findings SET asset_ids=$2 WHERE id=$1`, id, string(raw)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -329,35 +379,7 @@ func TestFindingCaseViewContextAndAssetFiltering(t *testing.T) {
 	if c.TaskName != "Order API" || c.TaskDescription != task.Description || c.AssetCount != 6 || !reflect.DeepEqual(c.AssetIDs, assets[:4]) || c.LastFoundAt.IsZero() {
 		t.Fatalf("context %+v", c)
 	}
-	filter := FindingFilter{TaskID: fmt.Sprint(task.ID), AssetScope: fmt.Sprintf("a:%d", assets[0])}
-	rows, total, err := d.ListFindingCases(filter, 1, 20)
-	if err != nil || total != 1 || len(rows) != 1 || rows[0].Case == nil || rows[0].Case.ID != cid || !reflect.DeepEqual(rows[0].MatchedIDs, ids[:1]) {
-		t.Fatalf("filtered rows %+v total %d err %v", rows, total, err)
-	}
-	members, n, err := d.FindingCaseMembers(cid, 1, 20)
-	if err != nil || n != 3 || len(members) != 3 {
-		t.Fatalf("all folder members %d %v", n, err)
-	}
-	matches, err := d.MatchingFindingReportCount(filter)
-	if err != nil || matches != 1 {
-		t.Fatalf("matching reports %d %v", matches, err)
-	}
-	rows, total, err = d.ListFindingCases(FindingFilter{TaskID: fmt.Sprint(task.ID), Severity: "medium"}, 1, 20)
-	if err != nil || total != 1 || len(rows) != 1 || rows[0].Case.Count != 3 || rows[0].Case.High != 1 || rows[0].Case.Medium != 1 || rows[0].Case.Low != 1 {
-		t.Fatalf("severity filter %+v %v", rows, err)
-	}
-	matches, err = d.MatchingFindingReportCount(FindingFilter{TaskID: fmt.Sprint(task.ID), Severity: "medium"})
-	if err != nil || matches != 1 {
-		t.Fatalf("severity reports %d %v", matches, err)
-	}
-	// Group has no unified severity yet; it must sort by its original high report.
-	if _, err := d.Exec(`UPDATE findings SET severity='low' WHERE id=$1`, ids[3]); err != nil {
-		t.Fatal(err)
-	}
-	rows, total, err = d.ListFindingCases(FindingFilter{TaskID: fmt.Sprint(task.ID), Sort: "severity"}, 1, 1)
-	if err != nil || total != 2 || len(rows) != 1 || rows[0].Case == nil || rows[0].Case.ID != cid {
-		t.Fatalf("original severity order %+v %v", rows, err)
-	}
+	assertFindingCaseAssetAndSeverityFilters(t, d, task.ID, cid, ids, assets)
 }
 
 func TestFindingCaseSuggestionClusterLifecycle(t *testing.T) {
@@ -378,7 +400,7 @@ func TestFindingCaseSuggestionClusterLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var state string
-	if err := d.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil || state != "accepted" {
+	if err := d.queryRowBG(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil || state != "accepted" {
 		t.Fatalf("cluster state %q %v", state, err)
 	}
 	for _, fid := range ids[:3] {
@@ -403,10 +425,10 @@ func TestFindingCaseSuggestionSweepScopesEachCard(t *testing.T) {
 		t.Fatal(err)
 	}
 	var firstState, secondState string
-	if err := d.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, first).Scan(&firstState); err != nil {
+	if err := d.queryRowBG(`SELECT state FROM finding_case_suggestions WHERE id=$1`, first).Scan(&firstState); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, second).Scan(&secondState); err != nil {
+	if err := d.queryRowBG(`SELECT state FROM finding_case_suggestions WHERE id=$1`, second).Scan(&secondState); err != nil {
 		t.Fatal(err)
 	}
 	if firstState != "accepted" || secondState != "pending" {
@@ -429,7 +451,7 @@ func TestFindingCaseSuggestionSubsetSuperseded(t *testing.T) {
 		t.Fatal("subset suggestion was reused instead of superseded")
 	}
 	var state string
-	if err := d.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, subset).Scan(&state); err != nil || state != "superseded" {
+	if err := d.queryRowBG(`SELECT state FROM finding_case_suggestions WHERE id=$1`, subset).Scan(&state); err != nil || state != "superseded" {
 		t.Fatalf("subset state %q %v", state, err)
 	}
 }
@@ -445,10 +467,10 @@ func TestFindingCaseSuggestionAcceptExclusionAndReject(t *testing.T) {
 		t.Fatal(err)
 	}
 	var blocks int
-	if err := d.QueryRow(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[0], ids[2]).Scan(&blocks); err != nil || blocks != 1 {
+	if err := d.queryRowBG(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[0], ids[2]).Scan(&blocks); err != nil || blocks != 1 {
 		t.Fatalf("excluded member was not vetoed: %d %v", blocks, err)
 	}
-	if cid, _ := d.FindingCaseID(ids[2]); cid != 0 {
+	if cid := mustFindingCaseID(t, d, ids[2]); cid != 0 {
 		t.Fatalf("excluded member entered case %d", cid)
 	}
 }
@@ -467,10 +489,10 @@ func TestFindingCaseSuggestionExclusionBlocksOnlyKeptSuggestionMembers(t *testin
 		t.Fatal(err)
 	}
 	var folderMateBlock, keptBlock int
-	if err := d.QueryRow(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[1], ids[3]).Scan(&folderMateBlock); err != nil {
+	if err := d.queryRowBG(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[1], ids[3]).Scan(&folderMateBlock); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.QueryRow(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[0], ids[3]).Scan(&keptBlock); err != nil {
+	if err := d.queryRowBG(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[0], ids[3]).Scan(&keptBlock); err != nil {
 		t.Fatal(err)
 	}
 	if folderMateBlock != 0 || keptBlock != 1 {
@@ -489,7 +511,7 @@ func TestFindingCaseSuggestionRejectVetoesAllPairs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var count int
-	if err := d.QueryRow(`SELECT count(*) FROM finding_case_blocks WHERE left_id=ANY($1::bigint[]) AND right_id=ANY($1::bigint[])`, ids[:3]).Scan(&count); err != nil || count != 3 {
+	if err := d.queryRowBG(`SELECT count(*) FROM finding_case_blocks WHERE left_id=ANY($1::bigint[]) AND right_id=ANY($1::bigint[])`, ids[:3]).Scan(&count); err != nil || count != 3 {
 		t.Fatalf("reject did not veto all pairs: %d %v", count, err)
 	}
 }
@@ -508,7 +530,7 @@ func TestFindingCaseSuggestionRejectSkipsExistingFolderAndBlockedSuggest(t *test
 		t.Fatal(err)
 	}
 	var blocked int
-	if err := d.QueryRow(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[0], ids[1]).Scan(&blocked); err != nil || blocked != 0 {
+	if err := d.queryRowBG(`SELECT count(*) FROM finding_case_blocks WHERE left_id=$1 AND right_id=$2`, ids[0], ids[1]).Scan(&blocked); err != nil || blocked != 0 {
 		t.Fatalf("same-folder pair was vetoed: %d %v", blocked, err)
 	}
 	if _, err := d.SuggestFindingCase(ctx, task.ID, []int64{ids[0], ids[2]}, "orders", "retry"); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("#%d/#%d", ids[0], ids[2])) {
@@ -529,11 +551,11 @@ func TestFindingCaseSuggestionExclusionCannotPullExistingFolder(t *testing.T) {
 	if _, err := d.ResolveFindingCaseSuggestion(ctx, sid, true, []int64{ids[1]}); err == nil {
 		t.Fatal("excluded member was pulled through its existing folder")
 	}
-	if cid, _ := d.FindingCaseID(ids[2]); cid != 0 {
+	if cid := mustFindingCaseID(t, d, ids[2]); cid != 0 {
 		t.Fatalf("failed exclusion merged remaining record into case %d", cid)
 	}
 	var state string
-	if err := d.QueryRow(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil || state != "pending" {
+	if err := d.queryRowBG(`SELECT state FROM finding_case_suggestions WHERE id=$1`, sid).Scan(&state); err != nil || state != "pending" {
 		t.Fatalf("failed exclusion changed suggestion state: %q %v", state, err)
 	}
 }
@@ -545,7 +567,7 @@ func TestFindingCaseSuggestionAnchorDeletionAndLegacyPair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.DeleteFinding(ids[0]); err != nil {
+	if _, err = d.DeleteFinding(ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	items, err := d.FindingCaseSuggestions(task.ID)
@@ -555,10 +577,10 @@ func TestFindingCaseSuggestionAnchorDeletionAndLegacyPair(t *testing.T) {
 	if got := items[0].FindingIDs; len(got) != 2 || got[0] != fmt.Sprint(ids[1]) || got[1] != fmt.Sprint(ids[2]) {
 		t.Fatalf("surviving members %+v", got)
 	}
-	if _, err := d.Exec(`DELETE FROM finding_case_suggestion_members WHERE suggestion_id=$1`, sid); err != nil {
+	if _, err = d.execBG(`DELETE FROM finding_case_suggestion_members WHERE suggestion_id=$1`, sid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE finding_case_suggestions SET left_id=$2,right_id=$3 WHERE id=$1`, sid, ids[1], ids[3]); err != nil {
+	if _, err = d.execBG(`UPDATE finding_case_suggestions SET left_id=$2,right_id=$3 WHERE id=$1`, sid, ids[1], ids[3]); err != nil {
 		t.Fatal(err)
 	}
 	legacy, err := d.FindingCaseSuggestions(task.ID)
@@ -572,16 +594,16 @@ func TestFindingCaseSuggestionAnchorDeletionAndLegacyPair(t *testing.T) {
 
 func TestFindingCaseCandidatesScoreAndTier(t *testing.T) {
 	d, _, ids := caseTestDB(t)
-	if _, err := d.Exec(`UPDATE findings SET vulnclass='IDOR',name='order access',asset_ids='[101]'::jsonb WHERE id=$1`, ids[0]); err != nil {
+	if _, err := d.execBG(`UPDATE findings SET vulnclass='IDOR',name='order access',asset_ids='[101]'::jsonb WHERE id=$1`, ids[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE findings SET vulnclass='idor',name='different',asset_ids='[101]'::jsonb WHERE id=$1`, ids[1]); err != nil {
+	if _, err := d.execBG(`UPDATE findings SET vulnclass='idor',name='different',asset_ids='[101]'::jsonb WHERE id=$1`, ids[1]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE findings SET vulnclass='SQLi',name='different',asset_ids='[101]'::jsonb WHERE id=$1`, ids[2]); err != nil {
+	if _, err := d.execBG(`UPDATE findings SET vulnclass='SQLi',name='different',asset_ids='[101]'::jsonb WHERE id=$1`, ids[2]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE findings SET vulnclass='SQLi',name='order access',asset_ids='[]'::jsonb WHERE id=$1`, ids[3]); err != nil {
+	if _, err := d.execBG(`UPDATE findings SET vulnclass='SQLi',name='order access',asset_ids='[]'::jsonb WHERE id=$1`, ids[3]); err != nil {
 		t.Fatal(err)
 	}
 	items, total, strong, err := d.FindingCaseCandidates(ids[0], 1, 20)

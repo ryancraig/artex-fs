@@ -5,27 +5,27 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const reviewTextLimit = 4000
 const maxReviewScriptBytes = 1 << 20
 
+// BackgroundUserMessage identifies background text bound from a user message.
 const BackgroundUserMessage = "user_message"
 
-// ReviewBackground is explicitly bound from the current human message. Generated
-// Worker summaries are not accepted. Background cannot override review policy.
+// ReviewBackground carries the current user message as read-only review context.
 type ReviewBackground struct {
 	Source    string `json:"source"`
 	Text      string `json:"text"`
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-// ReviewScript is a bounded immutable snapshot of a script referenced by the
-// current tool call. The reviewer has no file tool or execution capability;
-// this snapshot is the only source-code evidence it can inspect.
+// ReviewScript holds a bounded snapshot of a script that a tool call names.
 type ReviewScript struct {
 	Path      string `json:"path"`
-	Source    string `json:"source,omitempty"` // file | command; command files are not created yet
+	Source    string `json:"source,omitempty"`
 	SHA256    string `json:"sha256,omitempty"`
 	Bytes     int64  `json:"bytes,omitempty"`
 	Content   string `json:"content,omitempty"`
@@ -34,8 +34,7 @@ type ReviewScript struct {
 	ReadError string `json:"read_error,omitempty"`
 }
 
-// ReviewInput contains only the current call and explicitly selected background.
-// Execution history and call correlation belong to the separate audit record.
+// ReviewInput holds the current tool call and its explicit review context.
 type ReviewInput struct {
 	Version             int               `json:"version"`
 	WorkingDir          string            `json:"working_directory,omitempty"`
@@ -53,23 +52,30 @@ type reviewEnvironment struct {
 	background ReviewBackground
 }
 
-// WithReviewContext explicitly binds the permitted background for one run. Never
-// fall back to the raw turn transcript: it may contain the full scheduler prompt.
-// This is application wiring, not a model-callable tool.
+// WithReviewContext binds workingDir and explicit user background to ctx.
 func WithReviewContext(ctx context.Context, workingDir string, background ReviewBackground) context.Context {
-	return context.WithValue(ctx, reviewContextKey{}, reviewEnvironment{workingDir, background})
+	assert.That(ctx != nil, "context must not be nil")
+	out := context.WithValue(ctx, reviewContextKey{}, reviewEnvironment{workingDir, background})
+	assert.That(out != nil, "derived context must not be nil")
+	return out
 }
 
-// WithReviewWorkingDirectory preserves only explicitly selected background.
-// Chat runs can be human-initiated or scheduled, so the Agent must not infer
-// message provenance from the text it receives.
+// WithReviewWorkingDirectory updates workingDir on ctx and keeps any explicit background.
 func WithReviewWorkingDirectory(ctx context.Context, workingDir string) context.Context {
-	env, _ := ctx.Value(reviewContextKey{}).(reviewEnvironment)
+	assert.That(ctx != nil, "context must not be nil")
+	env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment)
+	if !ok {
+		env = reviewEnvironment{}
+	}
 	env.workingDir = workingDir
-	return context.WithValue(ctx, reviewContextKey{}, env)
+	out := context.WithValue(ctx, reviewContextKey{}, env)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
 }
 
+// BuildReviewInput assembles a ReviewInput from ctx, tool name, and raw JSON arguments.
 func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessage) (ReviewInput, error) {
+	assert.That(ctx != nil, "context must not be nil")
 	if !json.Valid(arguments) {
 		return ReviewInput{}, fmt.Errorf("tool arguments are not valid JSON")
 	}
@@ -85,5 +91,6 @@ func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessag
 		}
 	}
 	in.Scripts, in.ScriptCaptureStatus = captureScripts(in.WorkingDir, tool, arguments)
+	assert.That(in.Version == 5 && in.Tool == tool, "review input version and tool must match")
 	return in, nil
 }

@@ -13,19 +13,24 @@ import (
 
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// NewBash keeps the SDK permission floor but runs commands through ARTEX's guard.
+// NewBash keeps the SDK permission floor and runs commands through Lantern's guard.
 func NewBash() actool.CoreTool {
 	base := actool.NewBash()
+	assert.That(base != nil, "base bash tool must not be nil")
 	schema := maps.Clone(base.InputSchema())
-	props := maps.Clone(schema["properties"].(map[string]any))
-	if _, ok := props["run_in_background"]; ok {
+	rawProps, ok := schema["properties"].(map[string]any)
+	assert.That(ok, "base bash schema must expose properties map")
+	props := maps.Clone(rawProps)
+	if _, hasBg := props["run_in_background"]; hasBg {
 		props["run_in_background"] = map[string]any{"type": "boolean", "description": "Run asynchronously; read output with TaskOutput and stop it with TaskStop. The same memory and time limits apply."}
 	}
 	props["timeout_ms"] = map[string]any{"type": "integer", "description": "Command timeout in milliseconds (operator-configured default, normally 120000)."}
 	schema["properties"] = props
-	return actool.Build(actool.Spec{
+	tool := actool.Build(actool.Spec{
 		Name:        base.Name(),
 		Description: base.Description(),
 		Prompt:      strings.Replace(base.Prompt(), "A timeout (default 120s, max 600s) applies.", "Commands are terminated at their timeout instead of moving to the background.", 1),
@@ -35,9 +40,12 @@ func NewBash() actool.CoreTool {
 		Permissions: base.CheckPermissions,
 		Run:         runGuardedBash,
 	})
+	assert.That(tool != nil, "built bash tool must not be nil")
+	return tool
 }
 
 func runGuardedBash(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	assert.That(ctx != nil, "context must not be nil")
 	var in struct {
 		Command         string `json:"command"`
 		TimeoutMS       int    `json:"timeout_ms"`
@@ -50,22 +58,29 @@ func runGuardedBash(ctx context.Context, input json.RawMessage, tc *actool.ToolC
 		return actool.Errorf("Error: command is required"), nil
 	}
 
-	// Custom command tools can invoke this handler directly, outside norma's
-	// permission pipeline. Always enforce the same catastrophic-command floor.
+	// Custom command tools can call this handler outside norma's permission
+	// pipeline. Enforce the same catastrophic-command floor here.
 	if dec := actool.NewBash().CheckPermissions(ctx, input, permission.Context{}); dec.Behavior == permission.Deny {
 		return actool.Errorf(dec.Message), nil
 	}
 	cfg := FromEnv()
 	timeout := cfg.ResolveTimeout(in.TimeoutMS)
+	assert.That(timeout > 0, "resolved bash timeout must be positive")
 	if in.RunInBackground && tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() {
-		return runGuardedBashBackground(tc, cfg, in.Command, timeout)
+		return runGuardedBashBackground(ctx, tc, cfg, in.Command, timeout)
 	}
+	return runGuardedBashForeground(ctx, tc, cfg, in.Command, timeout), nil
+}
 
+func runGuardedBashForeground(ctx context.Context, tc *actool.ToolContext, cfg Config, command string, timeout time.Duration) actool.Result {
+	assert.That(ctx != nil, "foreground bash requires context")
+	assert.That(command != "", "foreground bash requires command")
+	assert.That(timeout > 0, "foreground bash timeout must be positive")
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	shell, flags := platformShellCmd()
-	cmd := exec.Command(shell, append(flags, in.Command)...)
+	cmd := newShellCmd(command)
+	assert.That(cmd != nil, "constructed shell command must not be nil")
 	if tc != nil {
 		cmd.Dir = tc.WorkingDir
 		extra := EnsureTempEnv(tc.WorkingDir, tc.Env)
@@ -73,53 +88,90 @@ func runGuardedBash(ctx context.Context, input json.RawMessage, tc *actool.ToolC
 			cmd.Env = env
 		}
 	}
-
 	res := Run(cctx, cfg, cmd)
+	return formatBashResult(ctx, tc, res, timeout)
+}
+
+func formatBashResult(ctx context.Context, tc *actool.ToolContext, res RunResult, timeout time.Duration) actool.Result {
+	assert.That(ctx != nil, "bash result formatting requires context")
+	assert.That(timeout > 0, "bash result formatting requires positive timeout")
 	out := actool.Capture(tc, res.Output)
 	if res.OutputTruncated {
 		out += outputLimitNote
 	}
 	if res.MemoryKilled {
-		if strings.TrimSpace(out) == "" {
-			out = "(no output)"
-		}
-		return actool.Errorf(out + "\n\n" + FormatMemoryKilled(res.PeakMemoryBytes, res.MemoryLimitBytes, res.KilledByCgroup)), nil
+		return actool.Errorf(nonEmptyOutput(out) + "\n\n" + FormatMemoryKilled(res.PeakMemoryBytes, res.MemoryLimitBytes, res.KilledByCgroup))
 	}
 	if res.TimedOut {
-		return actool.Errorf(out + timeoutNote(timeout)), nil
+		return actool.Errorf(out + timeoutNote(timeout))
 	}
 	if ctx.Err() != nil {
-		return actool.Errorf("Error: " + ctx.Err().Error()), nil
+		return actool.Errorf("Error: " + ctx.Err().Error())
 	}
 	if res.Err != nil {
 		if res.ExitCode >= 0 {
-			if strings.TrimSpace(out) == "" {
-				out = "(no output)"
-			}
-			return actool.Errorf(fmt.Sprintf("%s\n\n[exit code %d]", out, res.ExitCode)), nil
+			return actool.Errorf(fmt.Sprintf("%s\n\n[exit code %d]", nonEmptyOutput(out), res.ExitCode))
 		}
-		return actool.Errorf(fmt.Sprintf("%s\n\n[failed to run: %v]", out, res.Err)), nil
+		return actool.Errorf(fmt.Sprintf("%s\n\n[failed to run: %v]", out, res.Err))
 	}
 	if strings.TrimSpace(out) == "" {
 		out = "(command produced no output)"
 	}
-	return actool.Text(out), nil
+	assert.That(out != "", "formatted foreground output must not be empty")
+	return actool.Text(out)
 }
 
-func platformShellCmd() (string, []string) {
-	if runtime.GOOS == "windows" {
-		return "powershell", []string{"-NoProfile", "-NonInteractive", "-Command"}
+func nonEmptyOutput(out string) string {
+	if strings.TrimSpace(out) == "" {
+		return "(no output)"
 	}
-	return "bash", []string{"-c"}
+	return out
+}
+
+func newShellCmd(command string) *exec.Cmd {
+	assert.That(command != "", "shell command must not be empty")
+	shell, flags := platformShellCmd()
+	args := make([]string, 0, len(flags)+2)
+	args = append(args, shell)
+	args = append(args, flags...)
+	args = append(args, command)
+	cmd := &exec.Cmd{Path: shell, Args: args}
+	lp, err := exec.LookPath(shell)
+	if err != nil {
+		cmd.Err = err
+	} else {
+		cmd.Path = lp
+	}
+	assert.That(len(cmd.Args) >= 2, "shell command must include executable and command arg")
+	return cmd
+}
+
+func platformShellCmd() (shell string, flags []string) {
+	if runtime.GOOS == "windows" {
+		shell = "powershell"
+		flags = []string{"-NoProfile", "-NonInteractive", "-Command"}
+	} else {
+		shell = "bash"
+		flags = []string{"-c"}
+	}
+	assert.That(shell != "", "platform shell must not be empty")
+	assert.That(len(flags) > 0, "platform shell flags must not be empty")
+	return shell, flags
 }
 
 func mergedEnv(extra []string) []string {
 	if len(extra) == 0 {
 		return nil
 	}
-	return MergeEnv(os.Environ(), extra)
+	assert.That(len(extra) > 0, "extra env must be non-empty")
+	out := MergeEnv(os.Environ(), extra)
+	assert.That(len(out) > 0, "merged env with extras must not be empty")
+	return out
 }
 
 func timeoutNote(limit time.Duration) string {
-	return fmt.Sprintf("\n\n[command timed out (configured limit %s)]", limit)
+	assert.That(limit > 0, "timeout limit must be positive")
+	note := fmt.Sprintf("\n\n[command timed out (configured limit %s)]", limit)
+	assert.That(note != "", "timeout note must not be empty")
+	return note
 }

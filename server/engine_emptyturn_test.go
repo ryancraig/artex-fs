@@ -8,7 +8,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// Detection and continuation of empty turns (thinking only, no text and no tool calls); see steerHooks.Stop.
+// These tests detect and continue empty turns (thinking only, no text and no tool calls); see steerHooks.Stop.
 
 func assistantThinking(text string) llm.Message {
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
@@ -61,11 +61,11 @@ type fakeHooks struct {
 	msg      string
 }
 
-func (f fakeHooks) PreToolUse(context.Context, string, []byte) (bool, string, []byte) {
+func (f fakeHooks) PreToolUse(context.Context, string, []byte) (block bool, reason string, rewritten []byte) {
 	return false, "", nil
 }
 func (f fakeHooks) PostToolUse(context.Context, string, []byte, []byte, bool) {}
-func (f fakeHooks) Stop(context.Context, []llm.Message) (bool, []string, string) {
+func (f fakeHooks) Stop(context.Context, []llm.Message) (prevent bool, blocking []string, msg string) {
 	return f.prevent, f.blocking, f.msg
 }
 
@@ -83,31 +83,10 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 		}
 	})
 
-	t.Run("no intervention when there is text or a tool call", func(t *testing.T) {
-		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
-		normal := []llm.Message{{
-			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{llm.TextBlock("Scan finished, no open ports found")},
-		}}
-		if _, blocking, _ := h.Stop(context.Background(), normal); blocking != nil {
-			t.Fatalf("a normal finish was misjudged as an empty turn: %v", blocking)
-		}
-		if n := h.nudges.Load(); n != 0 {
-			t.Fatalf("must not count when not intervening, got %d", n)
-		}
-	})
+	t.Run("no intervention when there is text or a tool call", steerHooksIgnoreNormalTurn)
 
 	t.Run("lets the run finish once the limit is reached", func(t *testing.T) {
-		const limit = 5 // the user set the "empty response retry count" to 5
-		h := steerHooks{nudges: &atomic.Int64{}, limit: limit}
-		for i := 1; i <= limit; i++ {
-			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
-				t.Fatalf("attempt %d should still be within the quota, blocking = %v", i, blocking)
-			}
-		}
-		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("still injecting beyond the limit: %v", blocking)
-		}
+		steerHooksStopAtLimit(t, empty)
 	})
 
 	// "Empty response retry count" set to -1 = this layer is off; emptyTurnNudgeLimit resolves to 0.
@@ -119,14 +98,7 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 	})
 
 	t.Run("does not stack when inner decides to hard-stop", func(t *testing.T) {
-		h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard refuses to finish"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
-		prevent, blocking, msg := h.Stop(context.Background(), empty)
-		if !prevent || msg != "guard refuses to finish" || blocking != nil {
-			t.Fatalf("inner hard-stop was rewritten: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
-		}
-		if n := h.nudges.Load(); n != 0 {
-			t.Fatalf("must not consume quota when yielding to inner, got %d", n)
-		}
+		steerHooksYieldToInnerHardStop(t, empty)
 	})
 
 	t.Run("does not stack when inner already wants to continue", func(t *testing.T) {
@@ -143,4 +115,48 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 			t.Fatalf("must not inject without a counter: %v", blocking)
 		}
 	})
+}
+
+// steerHooksIgnoreNormalTurn checks that a turn with text does not get a
+// nudge and does not use the quota.
+func steerHooksIgnoreNormalTurn(t *testing.T) {
+	h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+	normal := []llm.Message{{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock("Scan finished, no open ports found")},
+	}}
+	if _, blocking, _ := h.Stop(context.Background(), normal); blocking != nil {
+		t.Fatalf("a normal finish was misjudged as an empty turn: %v", blocking)
+	}
+	if n := h.nudges.Load(); n != 0 {
+		t.Fatalf("must not count when not intervening, got %d", n)
+	}
+}
+
+// steerHooksStopAtLimit checks that the hooks stop the nudges after the run uses
+// all of the quota.
+func steerHooksStopAtLimit(t *testing.T, empty []llm.Message) {
+	const limit = 5 // the user set the "empty response retry count" to 5
+	h := steerHooks{nudges: &atomic.Int64{}, limit: limit}
+	for i := 1; i <= limit; i++ {
+		if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
+			t.Fatalf("attempt %d should still be within the quota, blocking = %v", i, blocking)
+		}
+	}
+	if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
+		t.Fatalf("still injecting beyond the limit: %v", blocking)
+	}
+}
+
+// steerHooksYieldToInnerHardStop checks that a hard stop of the inner runner
+// stays as it is and does not use the quota.
+func steerHooksYieldToInnerHardStop(t *testing.T, empty []llm.Message) {
+	h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard refuses to finish"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+	prevent, blocking, msg := h.Stop(context.Background(), empty)
+	if !prevent || msg != "guard refuses to finish" || blocking != nil {
+		t.Fatalf("inner hard-stop was rewritten: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
+	}
+	if n := h.nudges.Load(); n != 0 {
+		t.Fatalf("must not consume quota when yielding to inner, got %d", n)
+	}
 }

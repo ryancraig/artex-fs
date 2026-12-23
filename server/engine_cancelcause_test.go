@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/infrashift/lantern/agent"
 )
 
 func TestPauseCancelsWithNamedCause(t *testing.T) {
@@ -34,8 +34,8 @@ func TestKillWorkCancelsOnlyThatWorkWithNamedCause(t *testing.T) {
 	if execCtx.Err() != nil {
 		t.Fatal("kill_work cancelled the entire task context")
 	}
-	_, complete := e.detachWork(42)
-	complete(nil)
+	_, work := e.detachWork(42)
+	work.complete(nil)
 }
 
 func TestControlWorkCarriesUserActionCause(t *testing.T) {
@@ -56,11 +56,11 @@ func TestControlWorkCarriesUserActionCause(t *testing.T) {
 			if code, _, _, _ := agent.AbortReason(ctx); code != tc.code {
 				t.Fatalf("code=%q, want %q", code, tc.code)
 			}
-			action, complete := e.detachWork(42)
+			action, work := e.detachWork(42)
 			if action != tc.action {
 				t.Fatalf("action=%q, want %q", action, tc.action)
 			}
-			complete(nil)
+			work.complete(nil)
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
@@ -75,9 +75,9 @@ func TestControlWorkReturnsSettlementError(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- e.ControlWork(context.Background(), 42, "pause") }()
 	<-ctx.Done()
-	_, complete := e.detachWork(42)
+	_, work := e.detachWork(42)
 	want := errors.New("pause persistence failed")
-	complete(want)
+	work.complete(want)
 	if err := <-done; !errors.Is(err, want) {
 		t.Fatalf("ControlWork error=%v, want %v", err, want)
 	}
@@ -99,8 +99,8 @@ func TestControlWorkWaitHonorsContextAndReleasesReservation(t *testing.T) {
 		t.Fatalf("timed-out control left reservation: %+v", run)
 	}
 	e.workMu.Unlock()
-	_, complete := e.detachWork(42)
-	complete(nil)
+	_, work := e.detachWork(42)
+	work.complete(nil)
 }
 
 func TestControlWorkRejectsConcurrentController(t *testing.T) {
@@ -113,11 +113,11 @@ func TestControlWorkRejectsConcurrentController(t *testing.T) {
 	if err := e.ControlWork(context.Background(), 42, "cancel"); !errors.Is(err, errWorkControlConflict) {
 		t.Fatalf("second control error=%v, want conflict", err)
 	}
-	action, complete := e.detachWork(42)
+	action, work := e.detachWork(42)
 	if action != "pause" {
 		t.Fatalf("winning action=%q, want pause", action)
 	}
-	complete(nil)
+	work.complete(nil)
 	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestControlWorkRejectsConcurrentController(t *testing.T) {
 
 func TestSettleDrainAndGoalMetCausesAreDistinct(t *testing.T) {
 	for _, tc := range []struct {
-		cause *agent.AbortCause
+		cause error
 		code  string
 	}{
 		{agent.AbortSettleDrainTimeout, "settle_drain_timeout"},
@@ -216,7 +216,7 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 	s := &Server{engine: e, ctx: ctx}
 	e.Pause(task.ID, agent.AbortPausedByUser)
 
-	s.startAdmittedTask(task, "bootstrap")
+	s.startAdmittedTask(ctx, task, "bootstrap")
 	if e.IsPaused(task.ID) {
 		t.Fatal("bootstrap admission left the queued task behind the pause barrier")
 	}

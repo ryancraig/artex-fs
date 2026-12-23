@@ -21,7 +21,7 @@ func TestValidSkillName(t *testing.T) {
 	ok := []string{"web-recon", "a", "nuclei2", "中文技能", "端口扫描-x", "日本語スキル"}
 	bad := []string{
 		"", "Web-Recon", "-lead", "trail-", "dou--ble", "has space", "中文 技能",
-		"dot.name", "a/b", `a\b`, "..", ".", "中文/技能", "sk\x00ill", "中‮文",
+		"dot.name", "a/b", `a\b`, "..", ".", "中文/技能", "sk\x00ill", "中\u202e文",
 		strings.Repeat("a", 65), "1abc", "中文技能!",
 	}
 	for _, n := range ok {
@@ -53,7 +53,7 @@ func TestSkillRelPath(t *testing.T) {
 	}
 	bad := []string{
 		"", "../etc/passwd", "a/../../b", "/abs/path", "a//b", `..\..\x`,
-		"%2e%2e/x", "a\x00b", "中文 名.md", "中‮文.md", "a#b.md", "a?b.md",
+		"%2e%2e/x", "a\x00b", "中文 名.md", "中\u202e文.md", "a#b.md", "a?b.md",
 		"a:b.md", string([]byte{0xd6, 0xd0}) + ".md", // raw GBK bytes: invalid UTF-8
 		strings.Repeat("a", maxSkillPathLen+1),
 	}
@@ -66,10 +66,10 @@ func TestSkillRelPath(t *testing.T) {
 
 func TestWalkSkillFilesUsesSlashSeparatedAPIPaths(t *testing.T) {
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "scripts", "helpers"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "scripts", "helpers"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "scripts", "helpers", "run.py"), []byte("pass\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "scripts", "helpers", "run.py"), []byte("pass\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -108,7 +108,7 @@ func buildZip(t *testing.T, files ...zipFile) []byte {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	zw.RegisterCompressor(zipMethodZstd, zstd.ZipCompressor())
-	// There is no pure-Go Deflate64 encoder; the bytes are written as-is here, only to tag
+	// There is no pure-Go Deflate64 encoder. The test writes the bytes as they are, only to tag
 	// the entry with method 9. The assertion is about "which message an unsupported method
 	// produces"; nothing actually decompresses it.
 	zw.RegisterCompressor(zipMethodDeflate64, func(w io.Writer) (io.WriteCloser, error) {
@@ -131,7 +131,7 @@ func buildZip(t *testing.T, files ...zipFile) []byte {
 }
 
 // uploadZip posts raw zip bytes to fsUploadSkill and returns the response.
-func uploadZip(t *testing.T, skillDir string, filename string, data []byte) (*httptest.ResponseRecorder, map[string]any) {
+func uploadZip(t *testing.T, skillDir, filename string, data []byte) (rr *httptest.ResponseRecorder, out map[string]any) {
 	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -142,22 +142,26 @@ func uploadZip(t *testing.T, skillDir string, filename string, data []byte) (*ht
 	if _, err := fw.Write(data); err != nil {
 		t.Fatal(err)
 	}
-	mw.Close()
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/skills/upload", &body)
+	req := newTestRequest(t, http.MethodPost, "/api/skills/upload", &body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	rr := httptest.NewRecorder()
+	rr = httptest.NewRecorder()
 	(&Server{skillDir: skillDir}).fsUploadSkill(rr, req)
 
-	var out map[string]any
-	_ = json.Unmarshal(rr.Body.Bytes(), &out)
+	if decodeErr := json.Unmarshal(rr.Body.Bytes(), &out); decodeErr != nil {
+		// A test checks the status code first, so a body that is not JSON only goes to the log.
+		t.Logf("upload response is not JSON: %v", decodeErr)
+	}
 	return rr, out
 }
 
 const zhSkillMD = "---\nname: 中文技能\ndescription: test\n---\nbody\n"
 
-// A zstd-compressed archive (an optional WinZip compression method) used to blow up with
-// "zip: unsupported compression"; it now installs like any Deflate archive.
+// A zstd archive (an optional WinZip method to compress data) caused the error
+// `zip: unsupported compression` before. Now it installs like any Deflate archive.
 func TestUploadSkillZstdAndChineseNames(t *testing.T) {
 	dir := t.TempDir()
 	data := buildZip(t,
@@ -179,8 +183,8 @@ func TestUploadSkillZstdAndChineseNames(t *testing.T) {
 	}
 }
 
-// GBK-named entries (7-Zip / File Explorer on Chinese Windows) must be decoded rather
-// than rejected as invalid UTF-8 paths.
+// The upload must decode GBK-named entries (7-Zip / File Explorer on Chinese Windows).
+// It must not reject them as invalid UTF-8 paths.
 func TestUploadSkillGBKNames(t *testing.T) {
 	gbk := func(s string) string {
 		b, err := simplifiedchinese.GBK.NewEncoder().String(s)
@@ -206,8 +210,8 @@ func TestUploadSkillGBKNames(t *testing.T) {
 	}
 }
 
-// An archive we genuinely cannot decode should name the method in a readable message instead of
-// surfacing "zip: unsupported compression algorithm".
+// If the upload cannot decode an archive, the error must name the method in a readable
+// message. It must not show `zip: unsupported compression algorithm`.
 func TestUploadSkillUnsupportedMethod(t *testing.T) {
 	data := buildZip(t,
 		zipFile{name: "demo/SKILL.md", body: "---\nname: demo\n---\n", method: zipMethodDeflate64},
@@ -216,8 +220,8 @@ func TestUploadSkillUnsupportedMethod(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rr.Code, rr.Body)
 	}
-	msg, _ := out["error"].(string)
-	if !strings.Contains(msg, "Deflate64") || !strings.Contains(msg, "unsupported compression method") {
+	msg, ok := out["error"].(string)
+	if !ok || !strings.Contains(msg, "Deflate64") || !strings.Contains(msg, "unsupported compression method") {
 		t.Fatalf("error = %q, want a readable message naming Deflate64", msg)
 	}
 }
@@ -238,12 +242,12 @@ func TestUploadSkillEncrypted(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rr.Code, rr.Body)
 	}
-	if msg, _ := out["error"].(string); !strings.Contains(msg, "is encrypted") {
+	if msg, ok := out["error"].(string); !ok || !strings.Contains(msg, "is encrypted") {
 		t.Fatalf("error = %q, want encryption hint", msg)
 	}
 }
 
-// Zip-slip must still be refused now that the path check accepts Unicode.
+// The upload must still refuse zip-slip now that the path check accepts Unicode.
 func TestUploadSkillRejectsTraversal(t *testing.T) {
 	data := buildZip(t,
 		zipFile{name: "demo/SKILL.md", body: "---\nname: demo\n---\n", method: zip.Deflate},
@@ -254,11 +258,11 @@ func TestUploadSkillRejectsTraversal(t *testing.T) {
 	if rr.Code != 400 {
 		t.Fatalf("status = %d, want 400 (body %s)", rr.Code, rr.Body)
 	}
-	if msg, _ := out["error"].(string); !strings.Contains(msg, "invalid path") {
+	if msg, ok := out["error"].(string); !ok || !strings.Contains(msg, "invalid path") {
 		t.Fatalf("error = %q, want invalid path", msg)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
-		t.Fatalf("upload left files behind: %v", entries)
+	if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 0 {
+		t.Fatalf("upload left files behind: %v %v", entries, readErr)
 	}
 }
 

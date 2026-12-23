@@ -115,37 +115,53 @@ def parent_of(code, roots, prefix_parent, extra_parent):
     return None
 
 
+# MAX_NODES limits the nodes of one tree. A tree of real permission codes is
+# far smaller. A parent cycle in the input reaches the limit and stops the run.
+MAX_NODES = 100_000
+
+
+def make_node(code, roots, children_of):
+    """Return the node of code with its subtree. Each list of children is sorted."""
+    top = {'code': code, 'position': 'top' if code in roots else 'left', 'name': code}
+    stack = [top]
+    for _ in range(MAX_NODES):
+        if not stack:
+            return top
+        node = stack.pop()
+        kids = sorted(children_of.get(node['code'], []))
+        if kids:
+            node['children'] = [{'code': c, 'position': 'top' if c in roots else 'left', 'name': c} for c in kids]
+            stack.extend(node['children'])
+    raise SystemExit(f'permission tree of {code} has more than {MAX_NODES} nodes: is there a parent cycle?')
+
+
 def build_tree(entries, roots, prefix_parent, extra_parent):
     children_of = {k: [] for k in entries}
     for code in entries:
         p = parent_of(code, roots, prefix_parent, extra_parent)
         if p:
             children_of.setdefault(p, []).append(code)
-
-    def make_node(code):
-        node = {
-            'code': code,
-            'position': 'top' if code in roots else 'left',
-            'name': code,
-        }
-        kids = sorted(children_of.get(code, []))
-        if kids:
-            node['children'] = [make_node(c) for c in kids]
-        return node
-
-    tree = [make_node(r) for r in roots if r in entries or children_of.get(r)]
+    tree = [make_node(r, roots, children_of) for r in roots if r in entries or children_of.get(r)]
     orphans = [c for c in entries if parent_of(c, roots, prefix_parent, extra_parent) is None and c not in roots]
     for code in sorted(orphans):
-        tree.append(make_node(code))
+        tree.append(make_node(code, roots, children_of))
     return tree
 
 
 def flat_codes(nodes):
+    """Return the codes of nodes and their subtrees in depth-first order."""
     out = []
-    for n in nodes:
-        out.append(n['code'])
-        out.extend(flat_codes(n.get('children', [])))
-    return out
+    stack = [iter(nodes)]
+    for _ in range(2 * MAX_NODES + 1):
+        if not stack:
+            return out
+        node = next(stack[-1], None)
+        if node is None:
+            stack.pop()
+            continue
+        out.append(node['code'])
+        stack.append(iter(node.get('children', [])))
+    raise SystemExit(f'permission tree has more than {MAX_NODES} nodes')
 
 
 def main():

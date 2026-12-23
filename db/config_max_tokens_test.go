@@ -2,19 +2,16 @@ package db
 
 import "testing"
 
-// TestProfileMaxTokensRoundTrip pins the output-cap columns through the whole
-// read/write surface: both column lists (list vs keyed loads) must carry them,
-// and an update must not drop them. A miscounted column list silently shifts
-// every later Scan target, so this is the test that catches it.
+// TestProfileMaxTokensRoundTrip checks output-cap columns across all read and write queries.
+// Both list and keyed loads carry the columns, and updates preserve them.
 func TestProfileMaxTokensRoundTrip(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	// Close via Cleanup, registered FIRST so it runs LAST: cleanups are LIFO, and a
-	// plain `defer d.Close()` would fire before them — the row-deleting cleanups
-	// would then run against a closed pool and silently leave test rows behind.
-	t.Cleanup(func() { d.Close() })
+	// Register DB close first so LIFO cleanup runs it last.
+	// Row cleanup callbacks run while the connection pool stays open.
+	t.Cleanup(func() { closeDBForTest(d) })
 
 	id, err := d.SaveProfile(&LLMProfile{
 		Name: "t-maxtok", Format: "openai", Model: "m", APIKey: "k",
@@ -23,7 +20,7 @@ func TestProfileMaxTokensRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	t.Cleanup(func() { cleanupExec(d, `DELETE FROM llm_profiles WHERE id=$1`, id) })
 
 	// Keyed single-row load (profileColsKey).
 	p, err := d.ProfileByID(id)
@@ -52,12 +49,11 @@ func TestProfileMaxTokensRoundTrip(t *testing.T) {
 		t.Fatalf("list load: max_tokens=%d field=%q", found.MaxTokens, found.MaxTokensField)
 	}
 
-	// Update with a blank key takes the "keep existing key" UPDATE branch, which
-	// has its own column list and is the easiest one to forget.
+	// A blank key exercises the UPDATE branch that keeps the stored API key.
 	p.APIKey = ""
 	p.MaxTokens = 4096
 	p.MaxTokensField = ""
-	if _, err := d.SaveProfile(p); err != nil {
+	if _, err = d.SaveProfile(p); err != nil {
 		t.Fatal(err)
 	}
 	after, err := d.ProfileByID(id)
@@ -72,23 +68,21 @@ func TestProfileMaxTokensRoundTrip(t *testing.T) {
 	}
 }
 
-// A profile saved without touching the new fields must read back as "no cap,
-// classic field name" — the pre-feature behaviour old rows also get.
+// A profile with zero new fields reads back with no cap and the classic field name.
 func TestProfileMaxTokensDefaults(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	// Close via Cleanup, registered FIRST so it runs LAST: cleanups are LIFO, and a
-	// plain `defer d.Close()` would fire before them — the row-deleting cleanups
-	// would then run against a closed pool and silently leave test rows behind.
-	t.Cleanup(func() { d.Close() })
+	// Register DB close first so LIFO cleanup runs it last.
+	// Row cleanup callbacks run while the connection pool stays open.
+	t.Cleanup(func() { closeDBForTest(d) })
 
 	id, err := d.SaveProfile(&LLMProfile{Name: "t-maxtok-default", Format: "openai", Model: "m", APIKey: "k"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	t.Cleanup(func() { cleanupExec(d, `DELETE FROM llm_profiles WHERE id=$1`, id) })
 
 	p, err := d.ProfileByID(id)
 	if err != nil || p == nil {

@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ARTEX administrator password reset script
+# Lantern administrator password reset script
 #
-# The login username is always ARTEX; the password is stored as a bcrypt hash
+# The login username is always LANTERN; the password is stored as a bcrypt hash
 # under the auth.password_hash key in the settings table. This script connects,
 # generates a bcrypt hash in-database with pgcrypto, and writes it back—fully
 # compatible with backend login verification (golang.org/x/crypto/bcrypt).
 #
 # Deployments:
 #   local  (default) — psql on the host. Priority: command-line args >
-#                      --dsn/$ARTEX_PG_DSN > config.json database.*
+#                      --dsn/$LANTERN_PG_DSN > config.json database.*
 #   docker         — psql inside the postgres container via `docker compose
 #                    exec` (or `docker exec`); 5432 is not exposed on the host.
 #
 # Usage:
 #   ./reset-password.sh                          # local, prompt for a new password
 #   ./reset-password.sh -p 'NewPass!'            # local, supply it directly
-#   ./reset-password.sh --dsn postgres://u:p@h:5432/artex
-#   ./reset-password.sh -H 127.0.0.1 -P 5433 -U autopentest -W pass -d artex
+#   ./reset-password.sh --dsn postgres://u:p@h:5432/lantern
+#   ./reset-password.sh -H 127.0.0.1 -P 5433 -U autopentest -W pass -d lantern
 #   ./reset-password.sh -m docker                # docker (reads POSTGRES_* from .env)
 #   ./reset-password.sh -m docker -c pg --exec docker
 # Security: password via env var + psql \getenv (not argv), auto-escaped with
@@ -112,7 +112,7 @@ apply_config_fields() {
 
 # ---- Auto-detect mode ------------------------------------------------------
 if [[ -z "$MODE" ]]; then
-  if [[ -n "$DSN$HOST$USER$DBNAME" || -n "${ARTEX_PG_DSN:-}" || -f "${CONFIG:-config.json}" ]]; then
+  if [[ -n "$DSN$HOST$USER$DBNAME" || -n "${LANTERN_PG_DSN:-}" || -f "${CONFIG:-config.json}" ]]; then
     MODE="local"
   elif command -v docker >/dev/null 2>&1 && [[ -f docker-compose.yml ]]; then
     MODE="docker"
@@ -124,7 +124,7 @@ info "Deployment mode: $MODE"
 
 # ---- Collect the new password ----------------------------------------------
 if [[ -z "$NEWPASS" ]]; then
-  read -r -s -p "Enter new password (username is always ARTEX): " NEWPASS; echo >&2
+  read -r -s -p "Enter new password (username is always LANTERN): " NEWPASS; echo >&2
   [[ -n "$NEWPASS" ]] || die "password cannot be empty"
   read -r -s -p "Enter again to confirm: " NEWPASS2; echo >&2
   [[ "$NEWPASS" == "$NEWPASS2" ]] || die "the two entries do not match"
@@ -132,13 +132,13 @@ fi
 [[ -n "$NEWPASS" ]] || die "password cannot be empty"
 
 # Pass the password to psql via an environment variable (\getenv reads it; it never enters argv/ps)
-export ARTEX_RESET_NEWPASS="$NEWPASS"
+export LANTERN_RESET_NEWPASS="$NEWPASS"
 
 # Generate bcrypt in-database and upsert; the password is auto-escaped with :'newpw'. CREATE EXTENSION is idempotent;
 # if the database role lacks extension-creation privileges this fails here (see the failure branch of run below).
 SQL=$(cat <<SQL
 \\set ON_ERROR_STOP on
-\\getenv newpw ARTEX_RESET_NEWPASS
+\\getenv newpw LANTERN_RESET_NEWPASS
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 INSERT INTO settings(key, value)
 VALUES ('$PASS_KEY', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)))
@@ -148,9 +148,9 @@ SQL
 
 # ---- Execute ---------------------------------------------------------------
 if [[ "$MODE" == "local" ]]; then
-  # Connection priority: command line > --dsn/$ARTEX_PG_DSN > config.json
+  # Connection priority: command line > --dsn/$LANTERN_PG_DSN > config.json
   if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
-    [[ -n "${ARTEX_PG_DSN:-}" ]] && DSN="$ARTEX_PG_DSN"
+    [[ -n "${LANTERN_PG_DSN:-}" ]] && DSN="$LANTERN_PG_DSN"
   fi
   if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
     cfg="${CONFIG:-config.json}"
@@ -178,7 +178,7 @@ if [[ "$MODE" == "local" ]]; then
 
   info "Target database: $target"
   if [[ "$ASSUME_YES" -ne 1 ]]; then
-    read -r -p "Reset the ARTEX password in this database? [y/N] " ans
+    read -r -p "Reset the Lantern password in this database? [y/N] " ans
     [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
@@ -200,29 +200,29 @@ else
     fi
   fi
 
-  # psql credentials inside the container: prefer command line, then .env POSTGRES_*, then compose defaults (artex)
+  # psql credentials inside the container: prefer command line, then .env POSTGRES_*, then compose defaults (lantern)
   if [[ -f .env ]]; then
     # shellcheck disable=SC1091
     set -a; . ./.env; set +a
   fi
-  DUSER="${USER:-${POSTGRES_USER:-artex}}"
-  DNAME="${DBNAME:-${POSTGRES_DB:-artex}}"
+  DUSER="${USER:-${POSTGRES_USER:-lantern}}"
+  DNAME="${DBNAME:-${POSTGRES_DB:-lantern}}"
   [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"
   [[ -z "${PGPASSWORD:-}" && -n "${POSTGRES_PASSWORD:-}" ]] && export PGPASSWORD="$POSTGRES_PASSWORD"
 
   info "Target: psql -U $DUSER -d $DNAME inside container $CONTAINER (exec=$EXEC_KIND)"
   if [[ "$ASSUME_YES" -ne 1 ]]; then
-    read -r -p "Reset the ARTEX password in this container's database? [y/N] " ans
+    read -r -p "Reset the Lantern password in this container's database? [y/N] " ans
     [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
   # -e passes only the name, not the value → inherited from the current environment, so the password never appears in the docker command argv.
   declare -a EXEC_CMD
   if [[ "$EXEC_KIND" == "compose" ]]; then
-    EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker compose exec -T -e LANTERN_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   else
-    EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
+    EXEC_CMD=(docker exec -i -e LANTERN_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
               psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
   fi
 
@@ -231,5 +231,5 @@ else
   fi
 fi
 
-unset ARTEX_RESET_NEWPASS
-echo "✓ ARTEX administrator password reset. Log in with username ARTEX and the new password (no service restart required)."
+unset LANTERN_RESET_NEWPASS
+echo "✓ Lantern administrator password reset. Log in with username LANTERN and the new password (no service restart required)."

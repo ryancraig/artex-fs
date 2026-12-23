@@ -2,17 +2,18 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"testing"
 )
 
 func TestSystemMetricsReturnsContainerAndDiskValues(t *testing.T) {
-	t.Setenv("ARTEX_TOOL_MEMORY_LIMIT_MB", "96")
-	t.Setenv("ARTEX_TOOL_TIMEOUT_S", "72")
-	t.Setenv("ARTEX_TOOL_PIDS_LIMIT", "48")
+	t.Setenv("LANTERN_TOOL_MEMORY_LIMIT_MB", "96")
+	t.Setenv("LANTERN_TOOL_TIMEOUT_S", "72")
+	t.Setenv("LANTERN_TOOL_PIDS_LIMIT", "48")
 	s := &Server{dataDir: t.TempDir()}
-	r := httptest.NewRequest("GET", "/api/system/metrics", nil)
+	r := newTestRequest(t, "GET", "/api/system/metrics", http.NoBody)
 	w := httptest.NewRecorder()
 	s.systemMetrics(w, r)
 	if w.Code != 200 {

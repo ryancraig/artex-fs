@@ -1,5 +1,5 @@
 name: Feature Request
-description: Suggest a capability, performance improvement, or UX enhancement
+description: Suggest a capability, performance improvement, or API improvement
 title: "[feat]: "
 labels: ["enhancement"]
 body:
@@ -14,7 +14,7 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: Describe the behavior, API, CLI, or UI change you have in mind.
+      description: Describe the behavior, API or CLI change you have in mind.
     validations:
       required: true
   - type: textarea

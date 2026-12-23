@@ -40,11 +40,11 @@ const path = require('path');
 let puppeteer;
 // Resolve puppeteer-core from a fixed, trusted location first: a node_modules/
 // inside a scanned target workspace must not be able to shadow it. In the image
-// ARTEX_PUPPETEER_PATH points at /opt/api-recon-runtime; outside it, set that
+// LANTERN_PUPPETEER_PATH points at /opt/api-recon-runtime; outside it, set that
 // env var or fall back to normal resolution (local install / NODE_PATH).
-const PUPPETEER_MODULE = process.env.ARTEX_PUPPETEER_PATH || 'puppeteer-core';
+const PUPPETEER_MODULE = process.env.LANTERN_PUPPETEER_PATH || 'puppeteer-core';
 try { puppeteer = require(PUPPETEER_MODULE); }
-catch (e) { console.error("[!] puppeteer-core not found. In the image it is preinstalled (ARTEX_PUPPETEER_PATH); elsewhere run `npm ci --ignore-scripts` in the scripts/ dir or set ARTEX_PUPPETEER_PATH."); process.exit(1); }
+catch (e) { console.error("[!] puppeteer-core not found. In the image it is preinstalled (LANTERN_PUPPETEER_PATH); elsewhere run `npm ci --ignore-scripts` in the scripts/ dir or set LANTERN_PUPPETEER_PATH."); process.exit(1); }
 
 function loadCfg(p) {
   const c = JSON.parse(fs.readFileSync(p, 'utf8'));

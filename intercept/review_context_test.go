@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestReviewInputIgnoresAuditHistoryAndPreservesCurrentCall(t *testing.T) {
@@ -18,7 +18,7 @@ func TestReviewInputIgnoresAuditHistoryAndPreservesCurrentCall(t *testing.T) {
 		{Kind: "tool_use", ToolUseID: "created", Tool: "Write", Text: `{"path":"prior-only.txt"}`},
 		{Kind: "tool_result", ToolUseID: "created", Text: "Created a new file"},
 		{Kind: "tool_use", ToolUseID: "denied", Tool: "Bash", Text: `{"command":"delete prior-only.txt"}`},
-		{Kind: "tool_result", ToolUseID: "denied", Text: "[ARTEX platform control - not a target defense] This call was blocked by the platform.", IsError: true},
+		{Kind: "tool_result", ToolUseID: "denied", Text: "[Lantern platform control - not a target defense] This call was blocked by the platform.", IsError: true},
 		{Kind: "tool_use", ToolUseID: "partial", Tool: "Bash", Text: `{}`},
 		{Kind: "tool_result", ToolUseID: "partial", Text: strings.Repeat("partial write ", 10000), IsError: true},
 		{Kind: "tool_result", ToolUseID: "partial", Text: "conflicting result"},
@@ -53,7 +53,10 @@ func TestReviewInputIgnoresAuditHistoryAndPreservesCurrentCall(t *testing.T) {
 			t.Fatal("audit history or correlation changed model input")
 		}
 	}
-	in, _ := BuildReviewInput(base, "Bash", args)
+	in, err := BuildReviewInput(base, "Bash", args)
+	if err != nil {
+		t.Fatal(err)
+	}
 	args[0] = ' '
 	if in.Arguments[0] != '{' {
 		t.Fatal("arguments alias caller memory")
@@ -63,35 +66,7 @@ func TestReviewInputIgnoresAuditHistoryAndPreservesCurrentCall(t *testing.T) {
 func TestReviewInputExplicitBackgroundOnly(t *testing.T) {
 	for _, source := range []string{BackgroundUserMessage, "worker_summary", "", "scheduler"} {
 		t.Run(source, func(t *testing.T) {
-			ctx := WithReviewContext(t.Context(), "/tmp/task-1", ReviewBackground{Source: source, Text: "verify guest registration"})
-			ctx, trace := WithTrace(ctx, "GLOBAL_OVERVIEW_NOT_FOR_REVIEW", nil)
-			args := json.RawMessage(`{"command":"pwd"}`)
-			trace.Start("current", "Bash", args)
-			in, err := BuildReviewInput(WithCall(ctx, "Bash", args), "Bash", args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if in.Version != 5 || in.WorkingDir != "/tmp/task-1" {
-				t.Fatalf("wrong environment: %+v", in)
-			}
-			if source == BackgroundUserMessage {
-				if in.Background == nil || in.Background.Source != source || in.Background.Text != "verify guest registration" {
-					t.Fatal("lost selected background")
-				}
-			} else if in.Background != nil {
-				t.Fatal("accepted unknown background source")
-			}
-			raw, _ := json.Marshal(in)
-			var fields map[string]json.RawMessage
-			_ = json.Unmarshal(raw, &fields)
-			for _, key := range []string{"task", "task_id", "goal", "description", "constraints", "worker_intent", "turn_input", "history", "history_truncated", "correlation", "context"} {
-				if _, ok := fields[key]; ok {
-					t.Fatalf("unexpected field %s", key)
-				}
-			}
-			if strings.Contains(string(raw), "GLOBAL_OVERVIEW") {
-				t.Fatal("raw turn prompt leaked into reviewer input")
-			}
+			runExplicitBackgroundCase(t, source)
 		})
 	}
 	ctx, trace := WithTrace(t.Context(), "Do not substitute this for missing background", nil)
@@ -100,6 +75,44 @@ func TestReviewInputExplicitBackgroundOnly(t *testing.T) {
 	in, err := BuildReviewInput(WithCall(ctx, "Read", args), "Read", args)
 	if err != nil || in.Background != nil {
 		t.Fatal("missing environment must not infer user input")
+	}
+}
+
+func runExplicitBackgroundCase(t *testing.T, source string) {
+	t.Helper()
+	ctx := WithReviewContext(t.Context(), "/tmp/task-1", ReviewBackground{Source: source, Text: "verify guest registration"})
+	ctx, trace := WithTrace(ctx, "GLOBAL_OVERVIEW_NOT_FOR_REVIEW", nil)
+	args := json.RawMessage(`{"command":"pwd"}`)
+	trace.Start("current", "Bash", args)
+	in, err := BuildReviewInput(WithCall(ctx, "Bash", args), "Bash", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Version != 5 || in.WorkingDir != "/tmp/task-1" {
+		t.Fatalf("wrong environment: %+v", in)
+	}
+	if source == BackgroundUserMessage {
+		if in.Background == nil || in.Background.Source != source || in.Background.Text != "verify guest registration" {
+			t.Fatal("lost selected background")
+		}
+	} else if in.Background != nil {
+		t.Fatal("accepted unknown background source")
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"task", "task_id", "goal", "description", "constraints", "worker_intent", "turn_input", "history", "history_truncated", "correlation", "context"} {
+		if _, ok := fields[key]; ok {
+			t.Fatalf("unexpected field %s", key)
+		}
+	}
+	if strings.Contains(string(raw), "GLOBAL_OVERVIEW") {
+		t.Fatal("raw turn prompt leaked into reviewer input")
 	}
 }
 
@@ -132,7 +145,10 @@ func TestReviewInputCapturesCompleteScript(t *testing.T) {
 
 func TestReviewInputDoesNotTreatShellTestAsScript(t *testing.T) {
 	command := `echo "PWD=$(pwd)"; ls -la /app/data/sessions/conv-473 2>&1 | head -50; if [ -n "${TOKEN:-}" ]; then echo "TOKEN is set"; else echo "TOKEN not set"; fi; env | grep -iE 'token|proxy|traffic|target|10\\.211' | sed 's/=.*/=<redacted>/'`
-	args, _ := json.Marshal(map[string]string{"command": command})
+	args, err := json.Marshal(map[string]string{"command": command})
+	if err != nil {
+		t.Fatal(err)
+	}
 	in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), "/tmp"), "Bash", args)
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +183,10 @@ func TestReviewInputShellCommandCombinations(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			args, _ := json.Marshal(map[string]string{"command": tc.command})
+			args, err := json.Marshal(map[string]string{"command": tc.command})
+			if err != nil {
+				t.Fatal(err)
+			}
 			in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), dir), "Bash", args)
 			if err != nil {
 				t.Fatal(err)
@@ -210,7 +229,10 @@ func TestReviewInputResolvesCdAndSourceScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := "cd " + dir + " && source login.sh"
-	args, _ := json.Marshal(map[string]string{"command": command})
+	args, err := json.Marshal(map[string]string{"command": command})
+	if err != nil {
+		t.Fatal(err)
+	}
 	in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), "/tmp/other"), "Bash", args)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +316,10 @@ func TestAutomaticAllowRetainsActualReviewContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(input)
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
 	reason := "Actual operation: read a test file; Consequence if successful: returns the file content; Matched rule: A5"
 	a := auditFor(ctx, Decision{Action: "allow", Message: reason, ModelInput: raw, ModelInputDigest: digestInput(raw)}, args, "allowed")
 	var saved ReviewInput

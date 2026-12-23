@@ -1,4 +1,4 @@
--- ARTEX PostgreSQL schema (single source of truth)
+-- Lantern PostgreSQL schema (single source of truth)
 -- Idempotent: safe to run repeatedly (IF NOT EXISTS / OR REPLACE / DROP TRIGGER IF EXISTS).
 
 -- =====================================================================
@@ -1104,6 +1104,12 @@ CREATE TABLE IF NOT EXISTS task_schedule_tasks (
     PRIMARY KEY (schedule_id, task_id)
 );
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scope_policy TEXT NOT NULL DEFAULT '';
+-- With ACP on /mcp: the person (sub) and the Agent (act.sub) that started the task.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS delegator TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';
+-- The task limits of an ACP Agent count its tasks (ADR-0013).
+CREATE INDEX IF NOT EXISTS idx_tasks_agent ON tasks(agent, created_at DESC) WHERE agent <> '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_manual_until TIMESTAMPTZ;
 UPDATE tasks SET pause_reason='paused_by_schedule' WHERE paused AND schedule_paused AND pause_reason='';
 CREATE INDEX IF NOT EXISTS idx_task_schedule_tasks_task ON task_schedule_tasks(task_id);
@@ -1223,6 +1229,12 @@ CREATE TABLE IF NOT EXISTS finding_retests (
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
+-- Proof of a retest: the traffic that it recorded. A fixed verdict has at least one ID.
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS proof_traffic_ids JSONB NOT NULL DEFAULT '[]';
+-- Version or build of the target that the retest tested.
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS tested_version TEXT NOT NULL DEFAULT '';
+-- Set when a batch retest of a task made the retest.
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS batch_id TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
 
@@ -1240,6 +1252,8 @@ CREATE TRIGGER trg_conversation_retest_delete BEFORE DELETE ON conversations
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
+-- The structured position of the finding (weakness, target, method, path, parameter). The fingerprint uses it.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS location JSONB NOT NULL DEFAULT '{}';
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,
@@ -1666,7 +1680,7 @@ CREATE INDEX IF NOT EXISTS idx_task_intelligence_assets ON task_intelligence USI
 ALTER TABLE task_intelligence ADD COLUMN IF NOT EXISTS credential_analysis JSONB;
 
 -- =====================================================================
--- MCP server (ARTEX acting as an MCP server so external agents can orchestrate tasks)
+-- MCP server (Lantern acting as an MCP server so external agents can orchestrate tasks)
 --   api_tokens       access tokens: long-lived, revocable, scope-limited; only the SHA-256 is stored and the plaintext is returned once at creation
 --   api_token_tasks  tasks created by a token, used for the concurrency / per-hour quotas
 --   mcp_audit_log    audit record of every tools/call
@@ -1713,3 +1727,6 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     duration_ms BIGINT NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- With ACP, token_id is 0 and these name the person and the Agent of the call.
+ALTER TABLE mcp_audit_log ADD COLUMN IF NOT EXISTS delegator TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_audit_log ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';

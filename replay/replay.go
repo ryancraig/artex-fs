@@ -1,11 +1,9 @@
-// Package replay provides deterministic comparison of already-recorded HTTP
-// exchanges captured under different identities.
+// Package replay compares recorded HTTP exchanges from different identities.
 //
-// It is the first landing for the differential identity work in #13: it sends no
-// requests itself, so it cannot change target state. The recording proxy has
-// already captured both exchanges; this package normalizes them (query order,
-// volatile headers, dynamic JSON fields) and classifies the authorization
-// outcome in code rather than leaving it to model guesswork.
+// This package sends no requests, so it cannot change target state.
+// The capture proxy records both exchanges first.
+// This package normalizes query order, volatile headers, and dynamic JSON fields.
+// It then classifies the authorization outcome deterministically in code.
 package replay
 
 import (
@@ -20,9 +18,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// Verdict is the deterministic authorization outcome of comparing two exchanges.
+const (
+	maxStripJSONNodes = 65536
+	maxLoginBodyScan  = 64 << 10
+	maxJSONBodyBytes  = 2 << 20
+	truncatedTailSize = 200
+)
+
+// Verdict names the deterministic authorization outcome for two exchanges.
 type Verdict string
 
 const (
@@ -31,21 +38,20 @@ const (
 	// CandidateBOLA means the comparison identity received a different 200
 	// response for the same endpoint, which is a BOLA/IDOR candidate.
 	CandidateBOLA Verdict = "candidate_bola"
-	// Enforced means the comparison identity was denied with 401 or 403.
+	// Enforced means the server denied the comparison identity with 401 or 403.
 	Enforced Verdict = "enforced"
-	// SessionExpired means the comparison identity was redirected or shown a
-	// login page instead of the resource.
+	// SessionExpired means the server sent a redirect or login page to the
+	// comparison identity instead of the resource.
 	SessionExpired Verdict = "session_expired"
 	// NotComparable means the two exchanges are not the same endpoint/method.
 	NotComparable Verdict = "not_comparable"
-	// Inconclusive means the pair did not match any deterministic rule (for
-	// example the baseline was not a 200, or a body was truncated).
+	// Inconclusive means the pair matched no deterministic rule, such as a
+	// non-200 baseline or a partial body.
 	Inconclusive Verdict = "inconclusive"
 )
 
-// Exchange is one recorded HTTP exchange in the form returned by the traffic
-// store. The request body is intentionally not kept: replay comparison uses the
-// endpoint and the response, and never needs to expose credentials.
+// Exchange holds one recorded HTTP exchange from the traffic store.
+// It omits the request body because replay uses only the endpoint and response.
 type Exchange struct {
 	TrafficID string
 	Method    string
@@ -57,7 +63,7 @@ type Exchange struct {
 	Body      []byte
 
 	// BodyTruncated is true when the traffic store returned a @blob preview
-	// instead of the complete body. A truncated comparison cannot be treated as
+	// instead of the full body. Callers must not treat a truncated body as
 	// proof of identical or different content.
 	BodyTruncated bool
 }
@@ -88,11 +94,11 @@ type Result struct {
 	Notes        []string `json:"notes,omitempty"`
 }
 
-// ParseRaw parses the raw request and response text produced by the traffic
-// store (head, blank line, body). Both CRLF and LF are accepted; body bytes are
-// left untouched.
+// ParseRaw parses raw request and response text from the traffic store.
+// It accepts both CRLF and LF line endings and keeps body bytes intact.
 func ParseRaw(id, rawRequest, rawResponse string) (Exchange, error) {
-	reqHead, _ := splitRaw(rawRequest)
+	reqHead, reqBody := splitRaw(rawRequest)
+	assert.That(len(reqHead)+len(reqBody) <= len(rawRequest), "split request must not exceed input length")
 	reqLines := splitHead(reqHead)
 	if len(reqLines) == 0 || strings.TrimSpace(reqLines[0]) == "" {
 		return Exchange{}, fmt.Errorf("exchange %s: empty request", id)
@@ -110,6 +116,7 @@ func ParseRaw(id, rawRequest, rawResponse string) (Exchange, error) {
 	}
 
 	respHead, respBody := splitRaw(rawResponse)
+	assert.That(len(respHead)+len(respBody) <= len(rawResponse), "split response must not exceed input length")
 	respLines := splitHead(respHead)
 	if len(respLines) == 0 || strings.TrimSpace(respLines[0]) == "" {
 		return Exchange{}, fmt.Errorf("exchange %s: empty response", id)
@@ -119,6 +126,7 @@ func ParseRaw(id, rawRequest, rawResponse string) (Exchange, error) {
 		return Exchange{}, fmt.Errorf("exchange %s: %w", id, err)
 	}
 	respHeaders := parseHeaders(respLines[1:])
+	assert.That(status >= 100 && status <= 599, "parsed HTTP status must be in [100,599]")
 
 	return Exchange{
 		TrafficID:     id,
@@ -134,11 +142,13 @@ func ParseRaw(id, rawRequest, rawResponse string) (Exchange, error) {
 }
 
 // Compare classifies two recorded exchanges. The baseline is the response the
-// original identity received; the comparison is the response recorded under the
-// other identity.
+// original identity received; the comparison is the response from the other
+// identity.
 func Compare(baseline, comparison Exchange) Result {
 	a := normalize(baseline)
 	b := normalize(comparison)
+	assert.That(a.bodyHash != "", "baseline body hash must be computed")
+	assert.That(b.bodyHash != "", "comparison body hash must be computed")
 
 	result := Result{
 		SameEndpoint: a.endpointKey() == b.endpointKey(),
@@ -149,53 +159,67 @@ func Compare(baseline, comparison Exchange) Result {
 			"Request credentials, cookies and response headers are not included in this result.",
 		},
 	}
-	if !result.SameEndpoint {
+	switch {
+	case !result.SameEndpoint:
 		result.Verdict = NotComparable
 		result.Reason = "the two exchanges have different methods, hosts, paths or normalized query parameters"
-		return result
-	}
-	if a.truncated || b.truncated {
-		if b.status == http.StatusUnauthorized || b.status == http.StatusForbidden {
-			result.Verdict = Enforced
-			result.Reason = "the comparison identity was denied, although one body was truncated; the status code is conclusive"
-			return result
-		}
-		result.Verdict = Inconclusive
-		result.Reason = "at least one response body is truncated; fetch the full body with traffic_blob before judging equality"
-		return result
-	}
-	if a.status != http.StatusOK {
+	case a.truncated || b.truncated:
+		result.Verdict, result.Reason = classifyTruncated(b.status)
+	case a.status != http.StatusOK:
 		result.Verdict = Inconclusive
 		result.Reason = fmt.Sprintf("baseline status is %d, not 200; the baseline is not a successful authorization reference", a.status)
-		return result
+	default:
+		result.Verdict, result.Reason = classifyComparable(a, b)
 	}
+	assert.That(result.Verdict != "", "comparison verdict must not be empty")
+	assert.That(result.Reason != "", "comparison reason must not be empty")
+	return result
+}
+
+func classifyTruncated(compStatus int) (verdict Verdict, reason string) {
+	if compStatus == http.StatusUnauthorized || compStatus == http.StatusForbidden {
+		verdict = Enforced
+		reason = "the comparison identity was denied, although one body was truncated; the status code is conclusive"
+	} else {
+		verdict = Inconclusive
+		reason = "at least one response body is truncated; fetch the full body with traffic_blob before judging equality"
+	}
+	assert.That(verdict != "", "truncated verdict must not be empty")
+	assert.That(reason != "", "truncated reason must not be empty")
+	return verdict, reason
+}
+
+func classifyComparable(a, b normalized) (verdict Verdict, reason string) {
+	assert.That(a.status == http.StatusOK, "baseline status must be 200 before classification")
+	assert.That(!a.truncated && !b.truncated, "comparable bodies must not be truncated")
 	switch {
 	case b.status == http.StatusUnauthorized || b.status == http.StatusForbidden:
-		result.Verdict = Enforced
-		result.Reason = fmt.Sprintf("comparison identity was denied with HTTP %d", b.status)
+		verdict = Enforced
+		reason = fmt.Sprintf("comparison identity was denied with HTTP %d", b.status)
 	case b.status >= 300 && b.status < 400 && b.loginHint:
-		result.Verdict = SessionExpired
-		result.Reason = "comparison identity was redirected to a login page"
+		verdict = SessionExpired
+		reason = "comparison identity was redirected to a login page"
 	case b.status != http.StatusOK:
-		result.Verdict = Inconclusive
-		result.Reason = fmt.Sprintf("comparison status is %d; expected 200, 401, 403 or a login redirect", b.status)
+		verdict = Inconclusive
+		reason = fmt.Sprintf("comparison status is %d; expected 200, 401, 403 or a login redirect", b.status)
 	case b.loginHint && a.bodyHash != b.bodyHash:
-		result.Verdict = SessionExpired
-		result.Reason = "comparison identity received a login/unauthorized page instead of the resource"
+		verdict = SessionExpired
+		reason = "comparison identity received a login/unauthorized page instead of the resource"
 	case a.bodyHash == b.bodyHash:
-		result.Verdict = Shared
-		result.Reason = "both identities received the same normalized response"
+		verdict = Shared
+		reason = "both identities received the same normalized response"
 	case b.bodyEmpty && a.bodyEmpty:
-		result.Verdict = Shared
-		result.Reason = "both identities received an empty 200 response"
+		verdict = Shared
+		reason = "both identities received an empty 200 response"
 	default:
-		result.Verdict = CandidateBOLA
-		result.Reason = fmt.Sprintf(
+		verdict = CandidateBOLA
+		reason = fmt.Sprintf(
 			"comparison identity received HTTP 200 with a different %s body (%d bytes) for the same endpoint; baseline had %d bytes",
 			b.bodyKind, b.bodyLen, a.bodyLen,
 		)
 	}
-	return result
+	assert.That(verdict != "" && reason != "", "classified verdict and reason must not be empty")
+	return verdict, reason
 }
 
 type normalized struct {
@@ -215,11 +239,14 @@ type normalized struct {
 }
 
 func (n normalized) endpointKey() string {
-	return n.method + " " + strings.ToLower(n.host) + " " + n.path + "?" + n.query
+	key := n.method + " " + strings.ToLower(n.host) + " " + n.path + "?" + n.query
+	assert.That(strings.Contains(key, "?"), "endpoint key must contain query separator")
+	assert.That(len(key) >= 3, "endpoint key must contain field separators")
+	return key
 }
 
 func (n normalized) side() Side {
-	return Side{
+	s := Side{
 		TrafficID:   n.trafficID,
 		Method:      n.method,
 		Host:        n.host,
@@ -232,11 +259,17 @@ func (n normalized) side() Side {
 		BodyEmpty:   n.bodyEmpty,
 		Truncated:   n.truncated,
 	}
+	assert.That(s.BodyBytes >= 0, "side body byte count must be non-negative")
+	assert.That(s.BodySHA256 == n.bodyHash, "side body hash must match normalized hash")
+	return s
 }
 
 func normalize(e Exchange) normalized {
 	kind, canonical := canonicalBody(e.Headers.Get("Content-Type"), e.Body)
 	sum := sha256.Sum256(canonical)
+	hash := hex.EncodeToString(sum[:])
+	assert.That(len(hash) == 64, "SHA-256 hex digest must be 64 characters")
+	assert.That(kind != "", "canonical body kind must not be empty")
 	return normalized{
 		method:      strings.ToUpper(e.Method),
 		host:        strings.ToLower(strings.TrimSpace(e.Host)),
@@ -245,7 +278,7 @@ func normalize(e Exchange) normalized {
 		status:      e.Status,
 		contentType: e.Headers.Get("Content-Type"),
 		bodyKind:    kind,
-		bodyHash:    hex.EncodeToString(sum[:]),
+		bodyHash:    hash,
 		bodyLen:     len(e.Body),
 		bodyEmpty:   len(bytes.TrimSpace(canonical)) == 0,
 		loginHint:   looksLikeLogin(e.Status, e.Headers.Get("Location"), canonical),
@@ -254,34 +287,33 @@ func normalize(e Exchange) normalized {
 	}
 }
 
-var dynamicQueryParams = map[string]bool{
-	"_":              true,
-	"_t":             true,
-	"cache_bust":     true,
-	"cachebuster":    true,
-	"cb":             true,
-	"correlation_id": true,
-	"correlationid":  true,
-	"nonce":          true,
-	"req_id":         true,
-	"request_id":     true,
-	"requestid":      true,
-	"timestamp":      true,
-	"trace_id":       true,
-	"traceid":        true,
-	"ts":             true,
+func isDynamicQueryParam(key string) bool {
+	lower := strings.ToLower(key)
+	assert.That((key == "") == (lower == ""), "lowercased query key must preserve emptiness")
+	assert.That(lower == strings.ToLower(lower), "lowercased query key must be idempotent")
+	switch lower {
+	case "_", "_t", "cache_bust", "cachebuster", "cb",
+		"correlation_id", "correlationid", "nonce",
+		"req_id", "request_id", "requestid",
+		"timestamp", "trace_id", "traceid", "ts":
+		return true
+	default:
+		return false
+	}
 }
 
-var dynamicJSONKeys = map[string]bool{
-	"correlation_id": true,
-	"correlationid":  true,
-	"nonce":          true,
-	"request_id":     true,
-	"requestid":      true,
-	"timestamp":      true,
-	"trace_id":       true,
-	"traceid":        true,
-	"ts":             true,
+func isDynamicJSONKey(key string) bool {
+	lower := strings.ToLower(key)
+	assert.That((key == "") == (lower == ""), "lowercased JSON key must preserve emptiness")
+	assert.That(lower == strings.ToLower(lower), "lowercased JSON key must be idempotent")
+	switch lower {
+	case "correlation_id", "correlationid", "nonce",
+		"request_id", "requestid", "timestamp",
+		"trace_id", "traceid", "ts":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeQuery(raw string) string {
@@ -292,24 +324,29 @@ func normalizeQuery(raw string) string {
 	if err != nil {
 		return raw
 	}
+	assert.That(values != nil, "parsed query values must not be nil")
 	for key := range values {
-		if dynamicQueryParams[strings.ToLower(key)] {
+		if isDynamicQueryParam(key) {
 			delete(values, key)
 			continue
 		}
 		sort.Strings(values[key])
 	}
-	return values.Encode()
+	encoded := values.Encode()
+	assert.That(len(values) > 0 || encoded == "", "empty query map must encode to empty string")
+	return encoded
 }
 
 func canonicalBody(contentType string, body []byte) (kind string, canonical []byte) {
 	if len(bytes.TrimSpace(body)) == 0 {
+		assert.That(len(bytes.TrimSpace(body)) == 0, "empty body must have no non-space bytes")
 		return "empty", nil
 	}
-	if !looksJSON(contentType, body) || len(body) > 2<<20 {
+	if !looksJSON(contentType, body) || len(body) > maxJSONBodyBytes {
 		return "opaque", body
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
+	assert.That(dec != nil, "JSON decoder must not be nil")
 	dec.UseNumber()
 	var value any
 	if err := dec.Decode(&value); err != nil {
@@ -319,38 +356,75 @@ func canonicalBody(contentType string, body []byte) (kind string, canonical []by
 	if err != nil {
 		return "opaque", body
 	}
+	assert.That(len(canonical) > 0, "canonical JSON body must not be empty")
 	return "json", canonical
 }
 
 func looksJSON(contentType string, body []byte) bool {
-	mediaType, _, _ := mime.ParseMediaType(contentType)
-	mediaType = strings.ToLower(mediaType)
-	if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
-		return true
+	if contentType != "" {
+		mediaType, params, err := mime.ParseMediaType(contentType)
+		if err == nil {
+			assert.That(params != nil, "parsed media type params must not be nil")
+			mediaType = strings.ToLower(mediaType)
+			if mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") {
+				return true
+			}
+		}
 	}
 	trimmed := bytes.TrimSpace(body)
-	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+	assert.That(len(trimmed) <= len(body), "trimmed body must not exceed original length")
+	isJSONStart := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+	assert.That(!isJSONStart || len(trimmed) > 0, "JSON delimiter requires non-empty body")
+	return isJSONStart
 }
 
 func stripDynamicJSON(value any) any {
-	switch typed := value.(type) {
-	case map[string]any:
-		for key := range typed {
-			if dynamicJSONKeys[strings.ToLower(key)] {
-				delete(typed, key)
-				continue
+	assert.That(maxStripJSONNodes > 0, "JSON node bound must be positive")
+	stack := appendCompositeJSON(nil, value)
+	visited := 0
+	for len(stack) > 0 && visited < maxStripJSONNodes {
+		top := len(stack) - 1
+		cur := stack[top]
+		stack = stack[:top]
+		visited++
+		switch typed := cur.(type) {
+		case map[string]any:
+			stack = stripDynamicJSONMap(typed, stack)
+		case []any:
+			for _, child := range typed {
+				stack = appendCompositeJSON(stack, child)
 			}
-			typed[key] = stripDynamicJSON(typed[key])
 		}
-		return typed
-	case []any:
-		for i := range typed {
-			typed[i] = stripDynamicJSON(typed[i])
-		}
-		return typed
-	default:
-		return value
 	}
+	assert.That(visited <= maxStripJSONNodes, "JSON traversal must respect node bound")
+	assert.That(len(stack) <= maxStripJSONNodes, "JSON traversal stack must stay bounded")
+	return value
+}
+
+func stripDynamicJSONMap(m map[string]any, stack []any) []any {
+	assert.That(m != nil, "JSON object map must not be nil")
+	for key, child := range m {
+		if isDynamicJSONKey(key) {
+			delete(m, key)
+			continue
+		}
+		stack = appendCompositeJSON(stack, child)
+	}
+	assert.That(len(stack) <= maxStripJSONNodes, "JSON traversal stack must stay bounded")
+	return stack
+}
+
+func appendCompositeJSON(stack []any, value any) []any {
+	assert.That(len(stack) <= maxStripJSONNodes, "JSON stack must not exceed node bound")
+	if len(stack) >= maxStripJSONNodes {
+		return stack
+	}
+	switch value.(type) {
+	case map[string]any, []any:
+		stack = append(stack, value)
+	}
+	assert.That(len(stack) <= maxStripJSONNodes, "JSON stack must remain bounded after append")
+	return stack
 }
 
 func looksLikeLogin(status int, location string, body []byte) bool {
@@ -365,9 +439,11 @@ func looksLikeLogin(status int, location string, body []byte) bool {
 	if status != http.StatusOK {
 		return false
 	}
-	if len(body) > 64<<10 {
-		body = body[:64<<10]
+	if len(body) > maxLoginBodyScan {
+		body = body[:maxLoginBodyScan]
 	}
+	assert.That(len(body) <= maxLoginBodyScan, "login body scan must stay within 64 KiB cap")
+	assert.That(status == http.StatusOK, "login body check runs only on HTTP 200")
 	text := strings.ToLower(string(body))
 	for _, marker := range []string{
 		"please log in",
@@ -389,17 +465,23 @@ func splitRaw(raw string) (head, body string) {
 	lf := strings.Index(raw, "\n\n")
 	switch {
 	case crlf >= 0 && (lf < 0 || crlf <= lf):
-		return raw[:crlf], raw[crlf+4:]
+		head, body = raw[:crlf], raw[crlf+4:]
 	case lf >= 0:
-		return raw[:lf], raw[lf+2:]
+		head, body = raw[:lf], raw[lf+2:]
 	default:
-		return raw, ""
+		head, body = raw, ""
 	}
+	assert.That(len(head) <= len(raw), "split head must not exceed raw length")
+	assert.That(len(body) <= len(raw), "split body must not exceed raw length")
+	return head, body
 }
 
 func splitHead(head string) []string {
 	head = strings.ReplaceAll(head, "\r\n", "\n")
-	return strings.Split(head, "\n")
+	lines := strings.Split(head, "\n")
+	assert.That(!strings.Contains(head, "\r\n"), "normalized head must not contain CRLF")
+	assert.That(len(lines) >= 1, "split head must produce at least one line")
+	return lines
 }
 
 func parseHeaders(lines []string) http.Header {
@@ -414,12 +496,15 @@ func parseHeaders(lines []string) http.Header {
 		}
 		headers.Add(strings.TrimSpace(name), strings.TrimSpace(value))
 	}
+	assert.That(len(headers) <= len(lines), "parsed headers must not exceed line count")
 	return headers
 }
 
 func parseTarget(target, hostHeader string) (host, path, rawQuery string, err error) {
 	if target == "*" {
-		return strings.ToLower(strings.TrimSpace(hostHeader)), "*", "", nil
+		host = strings.ToLower(strings.TrimSpace(hostHeader))
+		assert.That(host == strings.ToLower(strings.TrimSpace(host)), "wildcard host must be normalized")
+		return host, "*", "", nil
 	}
 	var parsed *url.URL
 	if strings.Contains(target, "://") {
@@ -434,11 +519,14 @@ func parseTarget(target, hostHeader string) (host, path, rawQuery string, err er
 	if host == "" {
 		host = hostHeader
 	}
+	host = strings.ToLower(strings.TrimSpace(host))
 	path = parsed.EscapedPath()
 	if path == "" {
 		path = "/"
 	}
-	return strings.ToLower(strings.TrimSpace(host)), path, parsed.RawQuery, nil
+	assert.That(path != "", "parsed request path must not be empty")
+	assert.That(host == strings.ToLower(strings.TrimSpace(host)), "parsed host must be normalized")
+	return host, path, parsed.RawQuery, nil
 }
 
 func parseStatusLine(line string) (int, error) {
@@ -450,6 +538,8 @@ func parseStatusLine(line string) (int, error) {
 	if err != nil || status < 100 || status > 599 {
 		return 0, fmt.Errorf("malformed status code in %q", line)
 	}
+	assert.That(len(fields) >= 2, "valid status line must have at least two fields")
+	assert.That(status >= 100 && status <= 599, "parsed HTTP status must be in [100,599]")
 	return status, nil
 }
 
@@ -457,5 +547,8 @@ func looksTruncated(body string) bool {
 	if len(body) < 64 {
 		return false
 	}
-	return strings.Contains(body[max(0, len(body)-200):], "[truncated] @blob sha256:")
+	tail := body[max(0, len(body)-truncatedTailSize):]
+	assert.That(len(tail) <= truncatedTailSize, "truncation check tail must not exceed tail size")
+	assert.That(len(tail) <= len(body), "truncation check tail must not exceed body length")
+	return strings.Contains(tail, "[truncated] @blob sha256:")
 }

@@ -41,7 +41,7 @@ export PATH="$work:$PATH"
 
 check_failure() {
   : > "$CALL_LOG"
-  if make verify COMPOSE_BIN=docker > "$work/output" 2>&1; then
+  if scripts/mk.sh verify COMPOSE_BIN=docker > "$work/output" 2>&1; then
     printf 'FAIL: verify accepted %s\n' "$1" >&2
     cat "$work/output" >&2
     exit 1
@@ -69,12 +69,12 @@ for marker in verifyCaptcha tomicdd congdonglinux; do
 done
 unset MARKER
 : > "$CALL_LOG"
-make verify COMPOSE_BIN=docker > "$work/output" 2>&1
+scripts/mk.sh verify COMPOSE_BIN=docker > "$work/output" 2>&1
 "$REAL_GREP" -q '^image-inspect$' "$CALL_LOG"
 echo 'PASS: successful checks reach image inspection'
 
 export FAIL_TOOL=image-inspect
-if make verify COMPOSE_BIN=docker > "$work/output" 2>&1; then
+if scripts/mk.sh verify COMPOSE_BIN=docker > "$work/output" 2>&1; then
   echo 'FAIL: verify accepted image inspection failure' >&2
   exit 1
 fi

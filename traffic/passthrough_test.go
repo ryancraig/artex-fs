@@ -48,7 +48,7 @@ func TestMaybePassthroughFlagsHostOnce(t *testing.T) {
 	tr := &Traffic{}
 	f := &mproxy.Flow{Request: &mproxy.Request{URL: &url.URL{Host: "target.test:443"}}}
 
-	// Target-caused error → do NOT flag (keep MITM + recording).
+	// Target-caused error does not flag passthrough; keep MITM capture.
 	tr.maybePassthrough(f, errors.New("connection refused"))
 	if _, ok := tr.pass.Load("target.test"); ok {
 		t.Fatal("target-caused error must not flag passthrough")

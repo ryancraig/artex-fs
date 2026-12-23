@@ -1,23 +1,23 @@
 {
-  "_comment": "Copy this to config.json (or point the ARTEX_CONFIG environment variable at another path). This file contains only database and skill_dir; other configuration such as LLM is supplied through environment variables or in-app settings, not here.",
+  "_comment": "Copy this to config.json (or point the LANTERN_CONFIG environment variable at another path). This file contains only database and skill_dir; other configuration such as LLM is supplied through environment variables or in-app settings, not here.",
 
-  "_comment_database": "PostgreSQL connection. Priority: the ARTEX_PG_DSN environment variable > database in this file. Choose one of two forms: (A) fill in the individual fields below; (B) fill in only database.dsn with a complete connection string.",
+  "_comment_database": "PostgreSQL connection. Priority: the LANTERN_PG_DSN environment variable > database in this file. Choose one of two forms: (A) fill in the individual fields below; (B) fill in only database.dsn with a complete connection string.",
   "database": {
     "host": "127.0.0.1",
     "port": 5433,
-    "user": "artex",
+    "user": "lantern",
     "password": "",
-    "dbname": "artex",
+    "dbname": "lantern",
     "sslmode": "disable"
   },
 
   "_comment_database_dsn": "Form (B): delete the database block above and use a complete DSN instead. When dsn is non-empty, the individual fields are ignored.",
   "_example_database_dsn": {
     "database": {
-      "dsn": "postgres://user:pass@db.example.com:5432/artex?sslmode=require"
+      "dsn": "postgres://user:pass@db.example.com:5432/lantern?sslmode=require"
     }
   },
 
-  "_comment_skill_dir": "Skill root directory (one skill per subdirectory, containing SKILL.md). Priority: the ARTEX_SKILL_DIR environment variable > this field > default (skills/ next to the executable). Leave empty or delete this field to use the default. Relative paths are resolved against the current working directory.",
-  "skill_dir": "/opt/artex/skills"
+  "_comment_skill_dir": "Skill root directory (one skill per subdirectory, containing SKILL.md). Priority: the LANTERN_SKILL_DIR environment variable > this field > default (skills/ next to the executable). Leave empty or delete this field to use the default. Relative paths are resolved against the current working directory.",
+  "skill_dir": "/opt/lantern/skills"
 }

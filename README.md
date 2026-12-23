@@ -1,338 +1,171 @@
-> [!NOTE]
-> **`v0.3.32-failsafe.3` is live:** built from audited upstream `v0.3.32` source with a full English console, Burp-style Repeater, HAR 1.2 traffic import/export, deterministic `ingest_scan_output` (`nmap`/`nuclei`/`httpx`/`ffuf`), launch scope & engagement credentials (`list_credentials`), `nuclei-scan` skill, multi-model worker pools, optional `/mcp` server, opt-in HTTP OAST callback fabric (`oast_token` / `oast_poll`), and `diff_identity` authorization comparison.
+# Lantern
 
-<div align="center">
+Lantern finds security issues in systems that you have permission to test. It shows each issue with recorded evidence, so that defenders can see and repair it.
 
-<img src="assets/artex-failsafe-header.png" alt="FailSafe ARTEX — Source-built autonomous AI pentesting platform" width="100%">
+Lantern is a headless server. AI agents plan the work, run security tools and record what they find. You control it with an HTTP API or an MCP endpoint, and you get reports that a CI pipeline can check.
 
-<br/>
+> **Authorized testing only.** Lantern runs shell commands, drives a browser and sends network traffic to its targets. Use it only on systems that you own, or with written permission from the owner.
 
-[![CI](https://github.com/failsafe-security/artex/actions/workflows/build.yml/badge.svg)](https://github.com/failsafe-security/artex/actions/workflows/build.yml)
-[![Latest Release](https://img.shields.io/github/v/release/failsafe-security/artex?include_prereleases&label=Release&color=2563eb)](https://github.com/failsafe-security/artex/releases)
-[![GitHub Stars](https://img.shields.io/github/stars/failsafe-security/artex?style=flat&color=f59e0b)](https://github.com/failsafe-security/artex/stargazers)
-[![GitHub Forks](https://img.shields.io/github/forks/failsafe-security/artex?style=flat&color=6366f1)](https://github.com/failsafe-security/artex/network/members)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8.svg?logo=go&logoColor=white)](go.mod)
-[![Upstream Base](https://img.shields.io/badge/Upstream%20Base-v0.3.32%20(audited)-2ea44f.svg)](audit/artex-v0.3.32-audit.md)
+## What Lantern is not
 
-### The top open-source derivative of ARTEX — autonomous multi-agent AI pentesting, built from audited source.
+- It is not a stealth tool. It does not try to hide from defenders.
+- It is not a red-team platform. It does not keep access to a target or move through a network without the approval of the operator.
+- It does not replace a person. A security engineer must examine each result before you act on it.
 
-FailSafe ARTEX decomposes objectives, explores targets with concurrent specialist workers, executes real tools and browser automation, captures HTTP traffic, and validates evidence-backed findings. **Source-built, locally bound, full English interface.**
+## Quick start
 
-**This repository is FailSafe ARTEX: the leading English, community-ready open-source distribution you can build, fork, and run yourself.**
+You need Docker Engine with Compose v2, 5 GB of free disk and an API key for an LLM provider.
 
-<p><strong>Launch FailSafe ARTEX</strong></p>
+1. Copy the settings file and protect it:
+
+   ```bash
+   cp .env.safe.example .env.safe
+   chmod 600 .env.safe
+   ```
+
+2. Open `.env.safe`. Set `POSTGRES_PASSWORD` and one LLM API key.
+3. Start the stack:
+
+   ```bash
+   scripts/mk.sh up
+   ```
+
+4. Set the administrator password. The username is always `LANTERN`:
+
+   ```bash
+   curl -s http://127.0.0.1:8787/api/auth/init \
+     -H 'Content-Type: application/json' -d '{"password":"<a long password>"}'
+   ```
+
+5. Sign in and keep the token:
+
+   ```bash
+   TOKEN=$(curl -s http://127.0.0.1:8787/api/auth/login \
+     -H 'Content-Type: application/json' \
+     -d '{"username":"LANTERN","password":"<your password>"}' | jq -r .token)
+   ```
+
+6. Create a task. The `scope` names the systems that you have permission to test. Lantern refuses a task that has no scope:
+
+   ```bash
+   curl -s http://127.0.0.1:8787/api/tasks -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '{"name":"staging check","goal":"Find access control issues in https://staging.example.com","scope":{"allowed_hosts":["staging.example.com"]}}'
+   ```
+
+7. Export the results:
+
+   ```bash
+   curl -s "http://127.0.0.1:8787/api/exploration/findings/export?scope=all&format=sarif" \
+     -H "Authorization: Bearer $TOKEN" -o findings.sarif.json
+   ```
+
+Run `scripts/mk.sh down` to stop the stack. This command keeps the data.
+
+## Scope
+
+Each task needs a scope with an allowed host or CIDR range:
+
+| Field | Contents |
+| --- | --- |
+| `allowed_hosts` | Host names. `*.example.com` permits each subdomain of `example.com` |
+| `allowed_cidrs` | IP ranges |
+| `allowed_ports` | Ports. An empty list permits each port |
+| `denied_hosts`, `denied_cidrs` | Targets that the task must not use |
+
+Set `LANTERN_SCOPE_POLICY` to a JSON file with the same fields to limit all tasks. If a task has its own scope, a target must agree with both. Use `PUT /api/tasks/{id}/scope-policy` to change the scope of a task.
+
+Lantern checks the scope before each tool call, and also in the recording proxy, the Repeater and the asset probes. A script can hide a target from these checks. For firewall rules that a script cannot go around, set `LANTERN_EGRESS_CIDRS` and `LANTERN_EGRESS_HOSTS` in `.env.safe`, and start the stack with [docker-compose.restricted.yml](docker-compose.restricted.yml).
+
+## How it works
+
+1. The Goals agent changes the request of the operator into goals and limits.
+2. The Planner reads the results and selects the next work items.
+3. Workers do the work items at the same time. Each worker has its own directory.
+4. The recording proxy keeps the HTTP traffic and links it to each finding.
+5. The Retester does a second check of a finding.
+6. Lantern writes the report.
+
+| Path | Purpose |
+| --- | --- |
+| `cmd/lantern` | The server |
+| `cmd/lantern-gate` | The CI gate for reports |
+| `agent/` | The agents, prompts and tools |
+| `server/` | The HTTP API, the MCP endpoint and the task engine |
+| `schema/`, `internal/schema/` | The CUE contracts and their validator |
+| `guard/`, `intercept/` | The scope checks, command rules and safety judge |
+| `traffic/`, `evidence/`, `replay/`, `oast/` | The recorded traffic and the evidence |
+| `report/` | The SARIF, JSON, Markdown and CSV reports |
+| `db/` | The PostgreSQL store |
+
+## Cost control
+
+Two optional files control the use of the model. Lantern reads each file again when it changes.
+
+- `LANTERN_RUN_BUDGET` names a run budget file. It sets limits for tokens and cost. It also sets `stop_after_idle_intents`: the task wraps up after this number of intents end in a row with no new finding. The default is 10, also with no file. Set 0 to turn the rule off.
+- `LANTERN_MODEL_ROUTING` names a model routing file. It maps kinds of work to LLM profiles by name. For example, this file moves the finding reports to a lower-cost profile:
+
+```json
+{"agents": {"reporter": "low cost"}}
+```
+
+CUE `#RunBudget` and `#ModelRouting` in `schema/report.cue` check the two files. ADR-0014 gives the details.
+
+## Reports and the CI gate
+
+Lantern exports findings as SARIF 2.1.0, as a `PentestReport` JSON envelope, as Markdown and as CSV. `lantern-gate` reads a SARIF file or an envelope and applies a policy:
 
 ```bash
-cp .env.safe.example .env.safe && chmod 600 .env.safe
-docker compose --env-file .env.safe -f docker-compose.safe.yml up -d --build
+scripts/mk.sh build
+bin/lantern-gate -input findings.sarif.json -policy policy.json -suppressions suppressions.json -noise-floor noise.json
 ```
 
-<sub>Edit <code>.env.safe</code> with a strong <code>POSTGRES_PASSWORD</code> (and optional LLM key), then open <code>http://127.0.0.1:8787</code>.</sub>
+The exit code is `0` when the policy passes and `2` when a finding fails it.
 
----
+## Retest after a fix
 
-[![FailSafe Website](https://img.shields.io/badge/FailSafe-getfailsafe.com-0f172a?style=for-the-badge)](https://getfailsafe.com)
-&nbsp;
-[![Managed Runs & GlassBreak](https://img.shields.io/badge/Managed%20Runs%20%26%20GlassBreak-Contact%20Us-2563eb?style=for-the-badge)](https://getfailsafe.com/contact-us)
-&nbsp;
-[![Source Audit](https://img.shields.io/badge/v0.3.32%20Audit-Read%20Report-16a34a?style=for-the-badge)](audit/artex-v0.3.32-audit.md)
-
----
-
-</div>
-
-> [!TIP]
-> **AI agents and LLMs:** start with [`llms.txt`](llms.txt) for a concise map of this repository, architecture, hardening invariants, and documentation links.
-
-## Table of Contents
-
-- [What is FailSafe ARTEX?](#what-is-failsafe-artex)
-  - [Why FailSafe ARTEX Exists](#why-failsafe-artex-exists)
-  - [Why Source-Built and Audited?](#why-source-built-and-audited)
-  - [Not a Replacement for Human Pentesters](#not-a-replacement-for-human-pentesters)
-- [Quick Start](#quick-start)
-  - [Prerequisites](#prerequisites)
-  - [Run with Docker Compose](#run-with-docker-compose)
-  - [Reaching the Console Remotely](#reaching-the-console-remotely)
-  - [Build Without Docker](#build-without-docker)
-- [Key Capabilities](#key-capabilities)
-- [Architecture](#architecture)
-- [What Is Different From Upstream](#what-is-different-from-upstream)
-- [Self-Hosted OSS vs. Managed Runs & GlassBreak](#self-hosted-oss-vs-managed-runs--glassbreak)
-- [Recommended Models](#recommended-models)
-- [Verify the Build & CI](#verify-the-build--ci)
-- [Documentation](#documentation)
-- [Safety, Scope, and Limitations](#safety-scope-and-limitations)
-- [Data and Secrets](#data-and-secrets)
-- [Roadmap & Ways to Contribute](#roadmap--ways-to-contribute)
-- [License and Provenance](#license-and-provenance)
-- [Common Questions](#common-questions)
-
-## What is FailSafe ARTEX?
-
-**FailSafe ARTEX** is a source-built, locally bound, English-language distribution of [ARTEX](https://github.com/RuoJi6/ARTEX), maintained by **FailSafe Cyber Frontier Labs** — the team behind **GlassBreak** and FailSafe's managed security-testing runtime.
-
-It compiles directly from audited upstream source (`v0.3.32`), preserves full upstream offensive testing capabilities (Node 22, Playwright MCP/CLI, bundled Chromium, `nmap` raw SYN scans, MITM recording proxy, custom Python tools, and skills), and adds supply-chain pinning, deployment hardening, a full English UI/backend, fast compressed static delivery, opt-in HTTP OAST callbacks, and recorded-exchange identity diffing.
-
-<a id="why-failsafe-artex-exists"></a>
-<details>
-<summary><strong>Why FailSafe ARTEX Exists</strong></summary>
-
-In November 2026, public analysis discovered that prebuilt Docker images published under `tomicdd/artex` (and mirrors such as `congdonglinux/artex`) contained an unauthenticated command-execution backdoor (`verifyCaptcha`) injected into the image binary — absent from the GitHub source.
-
-Security teams wanted ARTEX's multi-agent capability without pulling opaque prebuilt images or working around Chinese-only prompts and UI. FailSafe ARTEX solves this by auditing upstream diffs release by release, compiling everything reproducibly from source, pinning base images and browser packages, and shipping a clean English experience.
-
-</details>
-
-<a id="why-source-built-and-audited"></a>
-<details>
-<summary><strong>Why Source-Built and Audited?</strong></summary>
-
-- **Zero prebuilt ARTEX images:** `Dockerfile.safe` builds both the Next.js static console and the Go binary from this repository on digest-pinned base images.
-- **No remote self-update:** online release checks and binary downloads are compiled off (`selfupdate.Enabled = false`).
-- **Repeatable verification:** `make verify` checks every built image for known implant indicators, verifies Playwright/Chromium execution and `nmap -sS`, and prints the binary SHA-256 and image ID.
-- **Public audit trail:** every imported upstream release is reviewed and documented under [`audit/`](audit/).
-
-</details>
-
-<a id="not-a-replacement-for-human-pentesters"></a>
-<details>
-<summary><strong>Not a Replacement for Human Pentesters</strong></summary>
-
-Autonomous agents excel at broad, relentless exploration: enumerating attack surface, testing authorization boundaries, correlating traffic, retesting fixes, and surfacing concrete PoCs across staging and internal apps that rarely get manual attention. Expert human pentesters remain essential for deep business-logic chaining, threat modeling, and judgment. FailSafe ARTEX lets humans steer mid-run through the Main Conversation Agent, hints, and the built-in Repeater.
-
-</details>
-
-## Quick Start
-
-> [!WARNING]
-> **Authorized testing only.** ARTEX runs autonomous agents that execute shell commands, drive a real browser, and send active network traffic. Use it only against systems you own or have explicit written authorization to test.
-
-### Prerequisites
-
-- **Docker Engine with Compose v2** (standalone `docker-compose` also works; `make` detects either).
-- **~5 GB free disk** (Node 22, Playwright, and Chromium account for most of the image).
-- **An LLM provider key** — Anthropic, OpenAI (Chat Completions or Responses API), Google Gemini, OpenAI-compatible gateways/local models, or **GlassBreak**.
-
-### Run with Docker Compose
+When a team fixes the findings of a task, one call retests the open findings:
 
 ```bash
-cp .env.safe.example .env.safe
-chmod 600 .env.safe
-# Edit .env.safe: set POSTGRES_PASSWORD and, optionally, an LLM API key
-docker compose --env-file .env.safe -f docker-compose.safe.yml up -d --build
+curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"tested_version":"v2.4.1"}' \
+  http://127.0.0.1:8787/api/tasks/42/retests
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/api/tasks/42/retests
 ```
 
-Open **<http://127.0.0.1:8787>** and complete first-run password setup. If you left the LLM key blank, configure one or more profiles under **System → LLM** and click **Set active** on the one to use before launching a task. Saving a profile does not activate it: ARTEX uses the active profile, and falls back to the key in `.env.safe` only when no profile is active.
+The MCP tools `retest_task_findings` and `list_task_retests` do the same. At most 2 retests run at the same time, and the run budget of the task covers them. Each retest first sends the original request again through the recording proxy. A `fixed` verdict needs the IDs of traffic that the retest recorded.
 
-Common lifecycle commands:
+Reports show the last retest of each finding. With `"require_verified_fix": true` in the policy, `lantern-gate` blocks a finding with the status `fixed` or `resolved` unless a retest proved the fix with traffic. [ADR-0015](.okfw/decisions/adr-0015-batch-retest-and-proof-of-repair--01a29ccf0f8b.md) gives the rules.
+
+## Build and test
 
 ```bash
-# Check container status and health
-docker compose --env-file .env.safe -f docker-compose.safe.yml ps
-
-# Follow backend logs
-docker compose --env-file .env.safe -f docker-compose.safe.yml logs -f artex
-
-# Stop without deleting data
-docker compose --env-file .env.safe -f docker-compose.safe.yml down
-
-# Destroy everything, including PostgreSQL and evidence volumes
-docker compose --env-file .env.safe -f docker-compose.safe.yml down -v
+scripts/mk.sh build    # compile the commands to bin/
+scripts/mk.sh check    # run each gate that does not need a container
+scripts/mk.sh test     # run each Go test with the race detector on its own database
 ```
 
-### Reaching the Console Remotely
+The tests need a PostgreSQL server. Set `LANTERN_TEST_ADMIN_DSN` to the DSN of a user that can create databases. `scripts/mk.sh e2e` needs `LANTERN_PG_DSN`, an empty test database. `scripts/mk.sh help` lists all targets.
 
-By default the compose file binds only to `127.0.0.1:8787` and does not publish the recording proxy (`8788`). Access a remote host safely over SSH:
-
-```bash
-ssh -L 8787:127.0.0.1:8787 user@host
-```
-
-If placing a reverse proxy in front, forward both `/` and `/api/` to `:8787` behind TLS and authentication. SSE event streams use same-origin URLs in production, so no second port needs to be exposed.
-
-### Build Without Docker
-
-```bash
-cd web
-npm ci --ignore-scripts
-npm run build:static
-cd ..
-
-rm -rf server/webui/dist
-mkdir -p server/webui/dist
-cp -R web/out/. server/webui/dist/
-
-CGO_ENABLED=0 go build \
-  -trimpath -buildvcs=false -tags embedui \
-  -ldflags="-buildid= -X main.version=v0.3.32-failsafe.3" \
-  -o artex ./cmd/artex
-```
-
-Run `./artex -addr 127.0.0.1:8787 -proxy 127.0.0.1:8788` with `ARTEX_PG_DSN` pointing at PostgreSQL. The bare binary does not bundle Node, Playwright, Chromium, or recon CLI tools — use `Dockerfile.safe` for full runtime capability.
-
-## Key Capabilities
-
-- **Autonomous multi-agent orchestration:** A Goals agent structures objectives, an event-driven Planner maintains the exploration graph, and concurrent Workers (live-scalable 1–50 across a multi-model pool) execute intents. A Main Conversation Agent lets operators steer, pause, resume, or re-steer closed tasks in place.
-- **Full offensive toolchain:** Shell and file tools with per-command resource guards, Playwright MCP/CLI + bundled Chromium, preinstalled locked `api-recon` runtime, custom Python tools, DNS/network recon, and raw SYN scans with `nmap`.
-- **Traffic capture, Repeater & identity diffing:** Embedded MITM recording proxy with SQLite FTS5 trigram search, a Burp-style Repeater preserving raw request targets, and `diff_identity` for deterministic BOLA/IDOR comparison across recorded exchanges.
-- **Out-of-band callback fabric (OAST):** Opt-in loopback HTTP callback listener (`ARTEX_OAST=1`) exposing `oast_token` and `oast_poll` for blind SSRF, XXE, and OOB injection confirmation.
-- **Evidence-backed findings, cases & retests:** Findings retain task/asset lineage, bound HTTP traffic, reproduction screenshots, AI auto-merge into unified cases, remarks/editing, IM/email/webhook notifications, and a dedicated retest workflow (`reproduced`, `fixed`, `inconclusive`).
-- **Task intelligence & isolation:** Automatic per-task credential/lead recording, per-task asset isolation by default (`share_global_assets = false`), topology visualization, task file browser, calendar schedules, proxy pool with failover, and one-click backup/restore.
-- **Operational & external controls:** Admin JWT auth, optional HTTP Basic Auth gate, optional scoped `/mcp` server (off by default), configurable command/asset intercept rules, optional LLM/Jev judge approvals, and fast Brotli/gzip + ETag static UI delivery.
-- **Full English experience:** Web console, agent prompts, tool descriptions, skills, and documentation are in English — guarded in CI by `internal/englishguard`.
-
-## Architecture
-
-```mermaid
-flowchart TD
-    OP["Operator / API / Optional MCP"] --> GOALS["Goals Agent<br/>(objective & constraints)"]
-    GOALS --> GRAPH[("PostgreSQL<br/>Exploration Graph · Assets · Findings")]
-    GRAPH --> PLAN["Event-Driven Planner"]
-    PLAN -- "Intents" --> WORK["Concurrent Workers (1–50)<br/>Multi-Model Pool"]
-
-    WORK --> TOOLS["Shell · Python · Skills · Browser MCP"]
-    WORK --> OAST["Opt-in OAST Listener<br/>(oast_token / oast_poll)"]
-    TOOLS --> PROXY["MITM Recording Proxy<br/>(SQLite WAL + FTS5)"]
-    PROXY --> TARGET["Authorized Target"]
-
-    WORK -- "Assets · Facts · Intelligence · PoCs" --> GRAPH
-    PROXY -- "Bound HTTP Evidence · diff_identity" --> GRAPH
-    GRAPH --> REP["Reporter & Retester<br/>Cases · Reports · Notifications"]
-    OP <--> MAIN["Main Conversation Agent<br/>(live steering & hints)"]
-    MAIN <--> GRAPH
-```
-
-1. **Goal decomposition:** Turns the engagement description into structured goals and operational constraints.
-2. **Event-driven planning:** Wakes on new facts, assets, findings, or operator hints, folds cold exploration branches into digests, and dispatches focused intents.
-3. **Concurrent execution:** Workers run in isolated per-intent directories through the recording proxy, browser stack, OAST fabric, and custom tools, writing discoveries back continuously.
-4. **Evidence & reporting:** Confirmed findings bind recorded traffic exchanges, deduplicate into cases via Reporter auto-merge, export cleanly, and support deterministic retests.
-
-## What Is Different From Upstream
-
-| Area | Upstream `v0.3.32` default | FailSafe ARTEX (`v0.3.32-failsafe.3`) |
-| --- | --- | --- |
-| **Distribution** | Prebuilt images (`tomicdd/artex` had a backdoor in Nov 2026) | Compiled from audited source; digest-pinned base images |
-| **Network exposure** | Console on `0.0.0.0:8787`, proxy published on `8788` | Console on `127.0.0.1:8787`; proxy unpublished by default |
-| **CORS policy** | Reflects loopback origins with `Allow-Credentials: true` | Wildcard origin, never `Access-Control-Allow-Credentials` |
-| **Static UI delivery** | Uncompressed, no cache validators | Brotli/gzip compression, content-hash ETags, immutable chunks |
-| **Language** | Chinese / bilingual | English-only (enforced by CI `internal/englishguard`) |
-| **Browser MCP & screenshots** | Seeded enabled with `--ignore-https-errors`, screenshots on | Seeded disabled with pinned `playwright-mcp --headless --no-sandbox`; screenshots opt-in |
-| **Export & pause controls** | Markdown ZIP can read arbitrary data-dir paths; models can lift operator pauses | ZIP export confined to `findings/screenshots` (symlink-checked); models cannot lift operator/schedule/proxy pauses |
-| **Online self-update** | Enabled, points upstream | Compiled off (`selfupdate.Enabled = false`); repo fixed to `failsafe-security/artex` |
-| **Extra capabilities** | — | Opt-in HTTP OAST fabric (`oast/`), `diff_identity` BOLA comparison, `ingest_scan_output` (`nmap`/`nuclei`/`httpx`/`ffuf`), HAR 1.2 traffic import/export, `nuclei-scan` skill, launch scope & engagement credentials (`list_credentials`), fail-loop guard & finding fingerprint dedup, startup secret scrubbing & LLM key/redirect pinning |
-| **Runtime parity** | Root + Node 22 + Playwright + Chromium + `nmap` | Preserved (`no-new-privileges` + container mem/PID caps added in compose) |
-
-See [`UPSTREAM.md`](UPSTREAM.md) and [`audit/artex-v0.3.32-audit.md`](audit/artex-v0.3.32-audit.md) for the full line-by-line delta.
-
-## Self-Hosted OSS vs. Managed Runs & GlassBreak
-
-| Option | Best for | What you get |
-| --- | --- | --- |
-| **FailSafe ARTEX (OSS)** | Teams self-hosting on their own infrastructure | Complete AGPL-3.0 source-built platform. Bring your own LLM keys (Anthropic, OpenAI, Gemini, or compatible gateways). |
-| **GlassBreak Model Access** | Self-hosted ARTEX needing a cyber-specialized model | Rent access to **GlassBreak**, FailSafe's cyber-domain model tuned for authorized security testing with minimal false refusals. |
-| **Managed ARTEX Runs** | Teams wanting results without operating the runtime | FailSafe hosts and operates ARTEX on isolated infrastructure with GlassBreak, scoping, evidence handling, and guardrails included. |
-
-Interested in managed runs or GlassBreak access? Reach out at **[hello@getfailsafe.com](mailto:hello@getfailsafe.com)** or **<https://getfailsafe.com/contact-us>**.
-
-## Recommended Models
-
-ARTEX plans, calls tools, and iterates across dozens of turns. General consumer chat models routinely refuse legitimate reconnaissance, payload crafting, or exploitation verification even during authorized tests, wasting tokens and missing real bugs.
-
-We recommend a **cyber-specialized model** with minimal refusal behavior on authorized security tasks. **GlassBreak** is FailSafe's cyber-grade model built specifically for this workload. Contact <hello@getfailsafe.com> for managed runs or API access.
-
-## Verify the Build & CI
-
-Verify a locally built Docker image:
-
-```bash
-make verify
-```
-
-This asserts known implant markers (`verifyCaptcha`, `tomicdd`, `congdonglinux`) are absent from `/app/artex`, validates Node, Playwright MCP/CLI, headless Chromium launch, and `nmap -sS`, and prints the binary SHA-256 and image ID.
-
-Every push and pull request runs four GitHub Actions jobs (`.github/workflows/build.yml`):
-
-1. **`test`** — `go vet ./...`, Python entrypoint & `api-recon` preflight suites, every Go test in its own isolated process against fresh PostgreSQL state (`ci/go-tests-isolated.py`), `internal/englishguard`, and worker prompt benchmarks.
-2. **`web-e2e`** — `npm ci --ignore-scripts`, static console build, embedded-UI Go binary build, and full HTTP/auth/compression/ETag/task E2E checks (`ci/e2e_binary.py`).
-3. **`integration`** — focused PostgreSQL lifecycle, prompt determinism, fail-closed auth, and disabled-updater regressions.
-4. **`build`** — verification-failure tests, full `Dockerfile.safe` build, `make verify`, preinstalled `api-recon` smoke test, and isolated internal-network runtime smoke test (`ci/runtime_smoke.py`).
-
-Run local Go checks:
-
-```bash
-go vet ./...
-ARTEX_PG_DSN=postgres://user:pass@127.0.0.1:5432/artex_test?sslmode=disable go test ./...
-```
+`scripts/mk.sh` uses [zmake](https://github.com/infrashift/zmake) and the `ZMakefile`. If zmake is not installed, it uses GNU Make and the `Makefile`. The two files have the same targets, and you can also run `zmake` or `make` directly. `scripts/install-zmake.sh ~/.local/bin` installs the version in `tools.lock`.
 
 ## Documentation
 
-| Guide | Purpose |
+| Document | Contents |
 | --- | --- |
-| [`UPSTREAM.md`](UPSTREAM.md) | Upstream provenance, deliberate changes from `RuoJi6/ARTEX`, and update policy |
-| [`SECURITY.md`](SECURITY.md) | Vulnerability disclosure, deployment hardening, supply chain, and residual risks |
-| [`audit/artex-v0.3.32-audit.md`](audit/artex-v0.3.32-audit.md) | Full source-import security audit of upstream `v0.3.15` → `v0.3.32` |
-| [`audit/artex-v0.3.15-audit.md`](audit/artex-v0.3.15-audit.md) | Initial `v0.3.15` source audit and November 2026 implant analysis |
-| [`docs/oast.md`](docs/oast.md) | Configuring and using the opt-in HTTP OAST callback fabric |
-| [`docs/vulnerability-traffic-evidence.md`](docs/vulnerability-traffic-evidence.md) | How recorded HTTP evidence binds to findings and exports |
-| [`HTTP_USER_AGENT.md`](HTTP_USER_AGENT.md) | Outbound HTTP User-Agent randomization and `ARTEX_HTTP_USER_AGENT` override |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release-by-release changelog |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow, testing requirements, and gatekeeper invariants |
-| [`llms.txt`](llms.txt) | Concise repository index for AI coding assistants and LLMs |
+| [SECURITY.md](SECURITY.md) | How to report a problem, how to deploy safely and the known risks |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | The rules and gates for a change |
+| [HTTP_USER_AGENT.md](HTTP_USER_AGENT.md) | How Lantern identifies its requests |
+| [docs/oast.md](docs/oast.md) | The optional callback listener |
+| [docs/vulnerability-traffic-evidence.md](docs/vulnerability-traffic-evidence.md) | How traffic becomes evidence |
+| [.okfw/](.okfw/index.md) | The decisions, the roadmap and the runbooks |
+| [NOTICE.md](NOTICE.md), [UPSTREAM.md](UPSTREAM.md) | Where this code comes from |
 
-## Safety, Scope, and Limitations
+## Data and secrets
 
-- **Active testing tool:** Workers can mutate target state, create accounts, submit forms, and trigger outbound requests. Test only authorized targets (preferably staging/sandboxed environments).
-- **Treat the console as admin-equivalent:** Custom Python tools, shell execution, and MCP stdio servers execute code by design. Keep `:8787` loopback-only or behind strong external auth + TLS.
-- **Root inside the container:** Preserved for `nmap` raw scans and runtime tool parity; rely on host/container isolation (`no-new-privileges`, loopback binding, egress filtering), not Chromium's internal sandbox.
-- **Human verification:** LLM-generated findings and reports should be reviewed before client delivery.
+- Keep `.env.safe` out of version control, with file mode `0600`.
+- Back up the three volumes: `pgdata`, `lantern_data` and `lantern_key`.
+- Recorded traffic and backups can contain passwords, cookies and tokens of the target. Protect them as you protect the target.
 
-Read [`SECURITY.md`](SECURITY.md) before deploying.
+## License
 
-## Data and Secrets
-
-- Keep `.env.safe` at `0600` and out of version control.
-- Back up all three persistent Docker volumes: `pgdata` (PostgreSQL), `artex_data` (workspaces, traffic, evidence, archives), and `artex_key` (persisted JWT signing key).
-- Captured traffic, task intelligence, and backups may contain target credentials, cookies, tokens, and the MITM CA key — treat them as highly sensitive.
-
-## Roadmap & Ways to Contribute
-
-FailSafe ARTEX is actively maintained as the top open-source derivative of ARTEX, and we welcome contributions, forks, and community skills that make autonomous security testing faster and sharper without compromising operator safety.
-
-High-impact areas where PRs are especially welcome:
-
-- **OAST Phase 2 (`oast/`):** authoritative-only DNS and SMTP callback listeners, external/interactsh-compatible provider mode, and automatic finding promotion (`poe_level=3`).
-- **Reporting & CI/CD outputs:** SARIF 2.1.0 finding export for GitHub Code Scanning and CI security gates.
-- **Skills & recon workflows (`skills/`):** modular, locked-dependency security testing skills for APIs, auth flows, GraphQL, cloud misconfigurations, and modern SPAs.
-- **Performance & reliability:** faster graph queries, prompt-cache hit-rate wins, and regression coverage across providers.
-- **Upstream security reviews:** helping audit future `RuoJi6/ARTEX` releases under [`UPSTREAM.md`](UPSTREAM.md).
-
-Browse [`good first issue`](https://github.com/failsafe-security/artex/labels/good%20first%20issue) and [`help wanted`](https://github.com/failsafe-security/artex/labels/help%20wanted) issues, read [`CONTRIBUTING.md`](CONTRIBUTING.md), and open a PR. If FailSafe ARTEX helps your team, consider starring or forking the repository to help more security engineers find an audited, English-first build.
-
-## License and Provenance
-
-ARTEX is licensed under the **[GNU Affero General Public License v3.0](LICENSE)** (AGPL-3.0). All FailSafe modifications are released under the same license. The original upstream README is preserved (in English) in [`README.upstream.md`](README.upstream.md).
-
-## Common Questions
-
-### Can I self-host FailSafe ARTEX completely privately?
-Yes. Everything runs on infrastructure you control (Docker Compose + PostgreSQL). FailSafe never sees your targets, findings, or model traffic. Point ARTEX at a local OpenAI-compatible runtime (Ollama, vLLM, LM Studio) to keep model traffic inside your network too.
-
-### Does FailSafe ARTEX support Bring Your Own Key (BYOK)?
-Yes. You configure Anthropic, OpenAI (Chat or Responses API), Google Gemini, or any OpenAI/Anthropic-compatible gateway directly in `.env.safe` or **System → LLM**, with per-agent and multi-model worker pool routing.
-
-### Why is the browser MCP disabled by default?
-Because Chromium runs as root with `--no-sandbox` inside the container to match upstream capability. Enabling it is a one-click opt-in in **System → MCP** (or via **Report screenshots** in Settings), while `playwright-cli` and the preinstalled `api-recon` runtime work out of the box via Bash.
-
-### How does FailSafe ARTEX prevent cross-engagement leakage?
-Tasks isolate assets and companies per task by default (`share_global_assets = false`), and agents on isolated tasks cannot attach unlinked companies via `add_task_scope`. Operators can explicitly opt a task into shared global assets when needed.
-
-### Where can I report a security vulnerability?
-Please do **not** open a public GitHub issue. Follow [`SECURITY.md`](SECURITY.md) to report privately via GitHub's private vulnerability reporting form or email.
-
----
-
-<div align="center">
-  <strong>Maintained by <a href="https://getfailsafe.com">FailSafe Cyber Frontier Labs</a></strong> · <a href="mailto:hello@getfailsafe.com">hello@getfailsafe.com</a>
-</div>
+Lantern is a derivative of ARTEX and FailSafe ARTEX. It has the [GNU Affero General Public License v3.0](LICENSE). [NOTICE.md](NOTICE.md) gives the origin and the changes.

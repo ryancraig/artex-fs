@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"net/http"
 	"net/http/httptest"
@@ -15,10 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/db"
 )
 
 type scriptedLLMProvider struct {
@@ -58,17 +58,36 @@ func accumulateStreamForTest(ctx context.Context, stream func(context.Context, l
 	return acc.Message(), acc.StopReason, acc.Usage, nil
 }
 
-// withZeroRetryBackoff sets the same-provider retry backoff to zero for the
-// duration of a (serial) test and returns a restore func for defer.
-func withZeroRetryBackoff() func() {
-	prev := sameProviderRetryBackoff
-	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
-	return func() { sameProviderRetryBackoff = prev }
+// taskLLMStreamHooks is a test double of taskLLMHooks with one func for each hook.
+// It gives each selection without a fixed retry interval a 1ns interval, so the
+// same-provider retries of a test do not sleep.
+type taskLLMStreamHooks struct {
+	current    func() (taskLLMSelection, error)
+	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
+	transition func(taskLLMSelection, db.TaskLLMTransition, error)
 }
 
-// flakyThenOKProvider fails its first failCount stream attempts pre-commit
-// (emitting only a non-committing SEMessageStart before the error, mirroring a
-// gateway that returns 200 then drops), then serves okEvents.
+func (h taskLLMStreamHooks) selectProvider() (taskLLMSelection, error) {
+	sel, err := h.current()
+	if sel.retry.StreamInterval == 0 {
+		sel.retry.StreamInterval = time.Nanosecond
+	}
+	return sel, err
+}
+
+func (h taskLLMStreamHooks) markQuotaExhausted(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
+	return h.exhaust(selection, cause)
+}
+
+func (h taskLLMStreamHooks) reportTransition(selection taskLLMSelection, transition db.TaskLLMTransition, cause error) {
+	if h.transition != nil {
+		h.transition(selection, transition, cause)
+	}
+}
+
+// flakyThenOKProvider fails its first failCount stream tries pre-commit, then serves
+// okEvents. Before each error it emits only a SEMessageStart that does not commit.
+// This copies a gateway that returns 200 and then drops the connection.
 type flakyThenOKProvider struct {
 	failCount int
 	failErr   error
@@ -290,7 +309,7 @@ func TestTaskLLMCompleteFailsOverOnOpenCodeGoUsageLimit(t *testing.T) {
 		firstCalls.Add(1)
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (5-hour, resets in 2h 9m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KZNXXXXXXXXXXXXXXXDJFJH/go."},"metadata":{"workspace":"wrk_01KZNXXXXXXXXXXXXXXXXTEDJFJH","limitName":"5 hour"}}`)
+		writeTestBody(t, w, `{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (5-hour, resets in 2h 9m). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KZNXXXXXXXXXXXXXXXDJFJH/go."},"metadata":{"workspace":"wrk_01KZNXXXXXXXXXXXXXXXXTEDJFJH","limitName":"5 hour"}}`)
 	}))
 	defer firstServer.Close()
 
@@ -298,7 +317,7 @@ func TestTaskLLMCompleteFailsOverOnOpenCodeGoUsageLimit(t *testing.T) {
 		secondCalls.Add(1)
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"fallback-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+		writeTestBody(t, w, `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"fallback-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 	}))
 	defer secondServer.Close()
 
@@ -414,9 +433,7 @@ func TestTaskLLMStreamRetriesStalePreStreamFailureAgainstReplacementChain(t *tes
 }
 
 func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
-	// Not parallel: overrides the package-level backoff so the retryable cases
-	// don't sleep. Serial tests never overlap the parallel batch, so this is safe.
-	defer withZeroRetryBackoff()()
+	// The test hooks give a 1ns retry interval, so the retryable cases do not sleep.
 	tests := []string{
 		"openai: status 429: rate limit exceeded",
 		"openai: status 401: invalid api key",
@@ -530,13 +547,12 @@ func TestTaskLLMRuntimeErrorSkipsWorkerReplay(t *testing.T) {
 	}
 }
 
-// A transient pre-commit stream failure (200-then-drop / overloaded / 5xx) is
-// retried on the SAME provider, without switching profiles, and succeeds once the
-// blip clears — instead of surfacing as a model_error.
+// The task LLM retries a transient pre-commit stream failure (200-then-drop /
+// overloaded / 5xx) on the SAME provider. It does not switch profiles. It succeeds
+// after the blip clears, and the failure does not become a model_error.
 func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
-	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
-		failCount: 2, // fail twice, succeed on the 3rd attempt (initial + 2 retries)
+		failCount: 2, // fail twice, succeed on the 3rd try (initial + 2 retries)
 		failErr:   errors.New("anthropic: overloaded_error"),
 		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
 	}
@@ -565,10 +581,9 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 	}
 }
 
-// Once retries are exhausted, the transient error is surfaced (becoming a
-// model_error upstream) after exactly sameProviderStreamRetries+1 attempts.
+// When no retries remain, the stream returns the transient error (it becomes a
+// model_error upstream) after exactly sameProviderStreamRetries+1 tries.
 func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
-	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
 		failCount: 99, // never recovers
 		failErr:   errors.New("dial tcp: connection reset by peer"),
@@ -590,10 +605,9 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	}
 }
 
-// A deterministic 4xx rejection is NOT retried on the same provider — replaying
-// the identical request everywhere fails the same way.
+// The stream does NOT retry a deterministic 4xx error on the same provider. The
+// same request fails the same way on each try.
 func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
-	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
 		failCount: 99,
 		failErr:   errors.New("anthropic: status 400: messages.1: invalid request"),
@@ -646,8 +660,8 @@ func TestResolvedTaskStatusKeepsExhaustedStartedTaskRunning(t *testing.T) {
 	}
 }
 
-// A role with no Agent binding falls through to the task chain, then to global —
-// and an exhausted chain stays a hard stop instead of silently borrowing global.
+// A role with no Agent binding falls through to the task chain, then to global.
+// An exhausted chain stays a hard stop. It does not silently use global instead.
 func TestTaskRuntimeAvailableUnboundRoleFollowsChainThenGlobal(t *testing.T) {
 	t.Parallel()
 	// A nil pg means effectiveProfileForAgent finds no binding for any role, so
@@ -718,7 +732,7 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:   fmt.Sprintf("delete-quota-fallback-%d", time.Now().UnixNano()),
@@ -733,13 +747,15 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		LLMProfileIDs: []int64{profileID},
 	})
 	if err != nil {
-		_ = m.pg.DeleteProfile(profileID)
+		checkCleanup(t, "delete profile", m.pg.DeleteProfile(profileID))
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
-		_ = m.pg.DeleteProfile(profileID)
-	})
+	// A defer runs before the deferred close of m. The test deletes the
+	// profile itself, so the cleanup accepts that the profile is not there.
+	defer func() {
+		deleteTaskForTest(t, m, task.ID)
+		g1CleanupDeleteProfile(t, m.pg, profileID)
+	}()
 
 	intentID, err := task.Store.AddIntent(map[string]any{"action": "retry after fallback"}, 1, nil, "planner")
 	if err != nil {
@@ -749,21 +765,21 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transition, err := m.pg.MarkTaskLLMProfileQuotaExhausted(taskID, profileID, "insufficient_quota"); err != nil || !transition.ChainExhausted {
-		t.Fatalf("exhaust task chain: transition=%+v err=%v", transition, err)
+	if transition, markErr := m.pg.MarkTaskLLMProfileQuotaExhausted(taskID, profileID, "insufficient_quota"); markErr != nil || !transition.ChainExhausted {
+		t.Fatalf("exhaust task chain: transition=%+v markErr=%v", transition, markErr)
 	}
-	if err := task.Store.SetIntentBlockedReason(intentID, db.IntentBlockedLLMQuota); err != nil {
-		t.Fatal(err)
+	if setErr := task.Store.SetIntentBlockedReason(intentID, db.IntentBlockedLLMQuota); setErr != nil {
+		t.Fatal(setErr)
 	}
 	task.Paused = true
-	if err := m.SetTaskPaused(task.ID, true); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskPaused(task.ID, true); setErr != nil {
+		t.Fatal(setErr)
 	}
 
-	// Removing the final explicit entry restores the legacy/global fallback. The
-	// post-delete sync must reopen only quota-blocked work without unpausing it.
-	if err := m.pg.DeleteProfile(profileID); err != nil {
-		t.Fatal(err)
+	// When the test removes the final explicit entry, the legacy/global fallback comes back.
+	// The post-delete sync must reopen only quota-blocked work, and must not unpause it.
+	if deleteErr := m.pg.DeleteProfile(profileID); deleteErr != nil {
+		t.Fatal(deleteErr)
 	}
 	s := &Server{
 		m:             m,

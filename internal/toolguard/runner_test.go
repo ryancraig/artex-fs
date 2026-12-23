@@ -21,9 +21,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestGuardChild(t *testing.T) {
+func TestGuardChild(_ *testing.T) {
 	// Use a fixed-size child workload, never a machine-wide stress test.
-	switch os.Getenv("ARTEX_TEST_GUARD_CHILD") {
+	switch os.Getenv("LANTERN_TEST_GUARD_CHILD") {
 	case "memory":
 		b := make([]byte, 48<<20)
 		for i := 0; i < len(b); i += os.Getpagesize() {
@@ -33,17 +33,35 @@ func TestGuardChild(t *testing.T) {
 		time.Sleep(10 * time.Second)
 		runtime.KeepAlive(b)
 	case "output":
-		fmt.Fprint(os.Stdout, "stdout")
-		fmt.Fprint(os.Stderr, "stderr")
+		if _, err := fmt.Fprint(os.Stdout, "stdout"); err != nil {
+			_ = err
+		}
+		if _, err := fmt.Fprint(os.Stderr, "stderr"); err != nil {
+			_ = err
+		}
 		os.Exit(7)
 	case "sleep":
 		time.Sleep(10 * time.Second)
 	}
 }
 
+func newTestCmd(name string, args ...string) *exec.Cmd {
+	fullArgs := append([]string{name}, args...)
+	cmd := &exec.Cmd{Path: name, Args: fullArgs}
+	if filepath.Base(name) == name {
+		lp, err := exec.LookPath(name)
+		if err != nil {
+			cmd.Err = err
+		} else {
+			cmd.Path = lp
+		}
+	}
+	return cmd
+}
+
 func child(mode string) *exec.Cmd {
-	cmd := exec.Command(os.Args[0], "-test.run=^TestGuardChild$")
-	cmd.Env = append(os.Environ(), "ARTEX_TEST_GUARD_CHILD="+mode)
+	cmd := newTestCmd(os.Args[0], "-test.run=^TestGuardChild$")
+	cmd.Env = append(os.Environ(), "LANTERN_TEST_GUARD_CHILD="+mode)
 	return cmd
 }
 
@@ -79,10 +97,10 @@ func TestWatchdogLimitsDescendantMemory(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.Command("bash", "-c", `"$1" -test.run='^TestGuardChild$' & wait`, "guard-test", os.Args[0])
-	cmd.Env = append(os.Environ(), "ARTEX_TEST_GUARD_CHILD=memory")
+	cmd := newTestCmd("bash", "-c", `"$1" -test.run='^TestGuardChild$' & wait`, "guard-test", os.Args[0])
+	cmd.Env = append(os.Environ(), "LANTERN_TEST_GUARD_CHILD=memory")
 	cfg := Config{MemoryLimitMB: 16, PollInterval: 30 * time.Millisecond}.withDefaults()
-	// Explicitly exercise the fallback even if this host has delegated cgroups.
+	// Exercise the fallback directly even when this host has delegated cgroups.
 	res := run(ctx, cfg, cmd, nil, 0, nil)
 	if !res.MemoryKilled || res.KilledByCgroup || res.TimedOut || res.PeakMemoryBytes <= 16<<20 {
 		t.Fatalf("expected watchdog to terminate the process tree: %+v", res)
@@ -94,7 +112,7 @@ func TestRunDoesNotLeaveBackgroundChildren(t *testing.T) {
 		t.Skip("Unix process-group cleanup")
 	}
 	marker := filepath.Join(t.TempDir(), "child-survived")
-	cmd := exec.Command("bash", "-c", `(sleep 0.4; touch "$1") & printf done`, "guard-test", marker)
+	cmd := newTestCmd("bash", "-c", `(sleep 0.4; touch "$1") & printf done`, "guard-test", marker)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	res := Run(ctx, Config{}, cmd)

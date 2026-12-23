@@ -12,9 +12,11 @@ import (
 func TestStreamableClientRejectsOversizedJSONResponse(t *testing.T) {
 	t.Parallel()
 	oversized := strings.Repeat("a", maxMCPResponseBytes+1024)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"padding":"%s"}}`, oversized)
+		if _, err := fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"padding":"%s"}}`, oversized); err != nil {
+			return
+		}
 	}))
 	defer srv.Close()
 

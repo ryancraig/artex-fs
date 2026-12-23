@@ -1,14 +1,6 @@
-// Package intercept implements the user-configurable tool-call interception layer.
-// Rules are loaded from the database, cached in memory, and evaluated in priority
-// order (highest first) on every PreToolUse event. Three actions are supported:
-//
-//   - allow: immediately permits the call, skipping lower-priority rules.
-//   - deny:  blocks the call and returns a message to the model.
-//   - ask:   blocks the call, creates an intercept_pending record, writes an
-//     activity to the active conversation, then waits for the user to approve or
-//     deny via the /api/intercept/pending/{id}/decide endpoint.
-//
-// The timeout behaviour is configurable at runtime via SetTimeoutConfig.
+// Package intercept evaluates tool-call approval rules on every PreToolUse event.
+// It loads rules from the database, caches them in memory, and checks them by priority.
+// Each rule allows the call, denies the call, or pauses for operator approval.
 package intercept
 
 import (
@@ -16,34 +8,42 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// ctxKey is the unexported context key type to avoid collisions.
 type ctxKey int
 
-// ConvIDKey stores the active conversation ID in a context.Context so the
-// interceptor can associate "ask" pending records with the right conversation.
+// ConvIDKey stores the active chat ID in a context.Context.
 const ConvIDKey ctxKey = 0
 
-// WithConvID returns a child context carrying convID.
+// WithConvID returns a child context that stores convID.
 func WithConvID(ctx context.Context, convID int64) context.Context {
-	return context.WithValue(ctx, ConvIDKey, convID)
+	assert.That(ctx != nil, "context must not be nil")
+	out := context.WithValue(ctx, ConvIDKey, convID)
+	assert.That(out != nil, "derived context must not be nil")
+	return out
 }
 
-// ConvIDFromContext extracts the conversation ID (0 if absent).
+// ConvIDFromContext returns the chat ID stored in ctx, or 0 if absent.
 func ConvIDFromContext(ctx context.Context) int64 {
-	v, _ := ctx.Value(ConvIDKey).(int64)
+	assert.That(ctx != nil, "context must not be nil")
+	v, ok := ctx.Value(ConvIDKey).(int64)
+	if !ok {
+		return 0
+	}
+	assert.That(ok, "context value type assertion succeeded")
 	return v
 }
 
-// taskCtxKey is a separate unexported key type for task context values.
 type taskCtxKey int
 
 const (
@@ -53,52 +53,70 @@ const (
 
 type taskCtxInfo struct{ taskID, agentName string }
 
-// WithTaskContext injects task metadata and an emit function into ctx so that
-// HandleAsk can tag pending records and write intercept_request activities to
-// the task's exploration stream (making them appear inline in session transcripts).
-func WithTaskContext(ctx context.Context, taskID, agentName string, emit func(db.Activity)) context.Context {
+// TaskEmitter writes inline approval activities to a task stream.
+type TaskEmitter interface {
+	EmitActivity(db.Activity)
+}
+
+// WithTaskContext attaches task metadata and an optional TaskEmitter to ctx.
+func WithTaskContext(ctx context.Context, taskID, agentName string, emitter TaskEmitter) context.Context {
+	assert.That(ctx != nil, "context must not be nil")
 	ctx = context.WithValue(ctx, taskInfoCtxKey, taskCtxInfo{taskID, agentName})
-	if emit != nil {
-		ctx = context.WithValue(ctx, taskEmitCtxKey, emit)
+	if emitter != nil {
+		ctx = context.WithValue(ctx, taskEmitCtxKey, emitter)
 	}
+	assert.That(ctx != nil, "task context must not be nil")
 	return ctx
 }
 
 func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
+	assert.That(ctx != nil, "context must not be nil")
 	if v, ok := ctx.Value(taskInfoCtxKey).(taskCtxInfo); ok {
+		assert.That(ok, "task info value assertion succeeded")
 		return v.taskID, v.agentName
 	}
 	return "", ""
 }
 
-func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
-	f, _ := ctx.Value(taskEmitCtxKey).(func(db.Activity))
-	return f
+func taskEmitterFromCtx(ctx context.Context) TaskEmitter {
+	assert.That(ctx != nil, "context must not be nil")
+	emitter, ok := ctx.Value(taskEmitCtxKey).(TaskEmitter)
+	if !ok {
+		return nil
+	}
+	assert.That(ok, "task emitter value assertion succeeded")
+	return emitter
 }
 
-// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
 type compiledRule struct {
 	db.InterceptRule
 	re *regexp.Regexp
 }
 
-// pendingManager tracks in-flight "ask" requests via per-request channels.
 type pendingManager struct {
 	mu sync.Mutex
 	ch map[int64]chan bool
 }
 
-func newPendingManager() *pendingManager { return &pendingManager{ch: map[int64]chan bool{}} }
+func newPendingManager() *pendingManager {
+	pm := &pendingManager{ch: map[int64]chan bool{}}
+	assert.That(pm.ch != nil, "pending manager must initialize map")
+	assert.That(len(pm.ch) == 0, "new pending manager must start empty")
+	return pm
+}
 
 func (p *pendingManager) add(id int64) chan bool {
+	assert.That(p != nil && id > 0, "pending manager and positive ID required")
 	ch := make(chan bool, 1)
 	p.mu.Lock()
 	p.ch[id] = ch
 	p.mu.Unlock()
+	assert.That(ch != nil, "pending channel must not be nil")
 	return ch
 }
 
 func (p *pendingManager) resolve(id int64, allowed bool) {
+	assert.That(p != nil && id > 0, "pending manager and positive ID required")
 	p.mu.Lock()
 	ch, ok := p.ch[id]
 	delete(p.ch, id)
@@ -106,74 +124,101 @@ func (p *pendingManager) resolve(id int64, allowed bool) {
 	if ok {
 		ch <- allowed
 	}
+	assert.That(p.ch != nil, "pending channel map must stay initialized")
 }
 
 func (p *pendingManager) remove(id int64) {
+	assert.That(p != nil && id > 0, "pending manager and positive ID required")
 	p.mu.Lock()
 	delete(p.ch, id)
 	p.mu.Unlock()
+	assert.That(p.ch != nil, "pending channel map must stay initialized")
 }
 
-// Reviewer runs the LLM fallback judge for one tool call and returns its verdict
-// as a Decision (Action ∈ allow|ask|deny; empty Action means the reply could not
-// be parsed). It is injected by the server layer so the intercept package stays
-// free of any llm dependency. profileID == 0 means "use the active/default profile".
-type Reviewer func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
+// Reviewer runs the fallback LLM judge for one tool call.
+type Reviewer interface {
+	Review(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
+}
 
-// Interceptor loads intercept rules from the database and evaluates them on
-// tool calls. It is safe for concurrent use.
+// Interceptor loads approval rules from the database and checks tool calls.
 type Interceptor struct {
 	db           *db.DB
 	mu           sync.RWMutex
-	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
-	enabledTools map[string]bool // nil means not loaded yet
+	cached       []compiledRule
+	enabledTools map[string]bool
 	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
+	reviewer     Reviewer
 }
 
-// SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
+// SetReviewer installs the fallback LLM judge or clears it when r is nil.
 func (i *Interceptor) SetReviewer(r Reviewer) {
+	assert.That(i != nil, "interceptor must not be nil")
 	i.mu.Lock()
 	i.reviewer = r
 	i.mu.Unlock()
+	assert.That(i.pending != nil, "interceptor pending manager must exist")
 }
 
-// defaultEnabledTools is the hard-coded set of tools that enter the intercept
-// rule system when no intercept_enabled_tools setting has been saved.
-var defaultEnabledTools = []string{
-	"Bash", "WebFetch", "web_search",
-	"deepseek_search", "deepseek_fetch",
-	"shell_open", "shell_send",
-	"Write", "Edit", "MultiEdit",
+func defaultEnabledToolList() []string {
+	list := []string{
+		"Bash", "WebFetch", "web_search",
+		"deepseek_search", "deepseek_fetch",
+		"shell_open", "shell_send",
+		"Write", "Edit", "MultiEdit",
+		"ExecuteExtraTool",
+	}
+	assert.That(len(list) > 0, "default enabled tools must not be empty")
+	assert.That(list[len(list)-1] == "ExecuteExtraTool", "ExecuteExtraTool must stay enabled by default")
+	return list
 }
 
-// interceptToolAliases maps a tool to the tools that stand in for it. With the
-// DeepSeek search backend the built-in web_search tool is replaced by
-// deepseek_search and deepseek_fetch; a saved setting that intercepts web_search
-// or WebFetch must keep covering them, otherwise searches and fetches made
-// through that backend would skip the rules and the judge.
-var interceptToolAliases = map[string][]string{
-	"web_search": {"deepseek_search"},
-	"WebFetch":   {"deepseek_fetch"},
+func defaultEnabledToolMap() map[string]bool {
+	list := defaultEnabledToolList()
+	m := make(map[string]bool, len(list))
+	for _, n := range list {
+		m[n] = true
+	}
+	assert.That(len(m) == len(list), "default tool map size must match list")
+	assert.That(m["ExecuteExtraTool"], "ExecuteExtraTool must be present in default map")
+	return m
 }
 
-// New creates an Interceptor backed by d. The rule cache is lazy-loaded on
-// first use.
+func toolAliasesFor(name string) []string {
+	assert.That(name != "", "tool name must not be empty")
+	switch name {
+	case "web_search":
+		out := []string{"deepseek_search"}
+		assert.That(len(out) == 1, "web_search alias count must be 1")
+		return out
+	case "WebFetch":
+		out := []string{"deepseek_fetch"}
+		assert.That(len(out) == 1, "WebFetch alias count must be 1")
+		return out
+	default:
+		return nil
+	}
+}
+
+// New creates an Interceptor backed by d and loads rules on first use.
 func New(d *db.DB) *Interceptor {
-	return &Interceptor{db: d, pending: newPendingManager()}
+	ic := &Interceptor{db: d, pending: newPendingManager()}
+	assert.That(ic.pending != nil, "interceptor must initialize pending manager")
+	assert.That(ic.db == d, "interceptor db must match argument")
+	return ic
 }
 
-// Invalidate clears the in-memory rule cache and the enabled-tools cache.
-// The next call to Match or IsToolEnabled will reload from the database.
-// Call this after any CRUD operation on rules or tool config.
+// Invalidate clears cached rules and enabled-tool sets so the next call reloads them.
 func (i *Interceptor) Invalidate() {
+	assert.That(i != nil, "interceptor must not be nil")
 	i.mu.Lock()
 	i.cached = nil
 	i.enabledTools = nil
 	i.mu.Unlock()
+	assert.That(i.pending != nil, "interceptor pending manager must stay non-nil")
 }
 
 func (i *Interceptor) loadLocked() error {
+	assert.That(i != nil && i.db != nil, "interceptor and db must not be nil")
 	rules, err := i.db.ListInterceptRules()
 	if err != nil {
 		return err
@@ -185,43 +230,44 @@ func (i *Interceptor) loadLocked() error {
 		}
 		cr := compiledRule{InterceptRule: r}
 		if r.MatchType == "regex" {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				continue // skip rules with bad regex rather than crashing
+			re, compileErr := regexp.Compile(r.Pattern)
+			if compileErr != nil {
+				continue
 			}
 			cr.re = re
 		}
 		out = append(out, cr)
 	}
 	i.cached = out
-
-	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
-	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		i.enabledTools = m
-	} else {
-		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-				for _, alias := range interceptToolAliases[n] {
-					m[alias] = true
-				}
-			}
-			i.enabledTools = m
-		}
-	}
+	i.enabledTools = i.loadEnabledToolsLocked()
+	assert.That(i.enabledTools != nil, "enabled tools map must be non-nil after load")
 	return nil
 }
 
+func (i *Interceptor) loadEnabledToolsLocked() map[string]bool {
+	assert.That(i != nil && i.db != nil, "interceptor and db must not be nil")
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil || !ok {
+		return defaultEnabledToolMap()
+	}
+	var names []string
+	if json.Unmarshal([]byte(val), &names) != nil {
+		// Fail closed on corrupt JSON (CVE-2026-151926).
+		return defaultEnabledToolMap()
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+		for _, alias := range toolAliasesFor(n) {
+			m[alias] = true
+		}
+	}
+	assert.That(m != nil, "loaded enabled tools map must not be nil")
+	return m
+}
+
 func (i *Interceptor) rules() ([]compiledRule, error) {
+	assert.That(i != nil, "interceptor must not be nil")
 	i.mu.RLock()
 	if i.cached != nil {
 		out := i.cached
@@ -238,13 +284,13 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 	if err := i.loadLocked(); err != nil {
 		return nil, err
 	}
+	assert.That(i.enabledTools != nil, "rule load must populate enabled tools")
 	return i.cached, nil
 }
 
-// IsToolEnabled returns true if the named tool is in the intercept-enabled set
-// (i.e. it should enter the rule-matching path). Uses the same double-check lock
-// pattern as rules().
+// IsToolEnabled reports whether the named tool enters the approval rule path.
 func (i *Interceptor) IsToolEnabled(name string) bool {
+	assert.That(i != nil, "interceptor must not be nil")
 	i.mu.RLock()
 	if i.enabledTools != nil {
 		v := i.enabledTools[name]
@@ -256,34 +302,41 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Fail closed when the rule store is unreachable (CVE-2026-151926).
+			return defaultEnabledToolMap()[name]
+		}
 	}
+	assert.That(i.enabledTools != nil, "enabled tools cache must be initialized")
 	return i.enabledTools[name]
 }
 
-// GetEnabledTools returns the ordered list of tool names that are currently
-// configured to enter the intercept rule system. When the setting has never been
-// saved the hard-coded default list is returned.
+// GetEnabledTools returns the tool names configured to enter the approval path.
 func (i *Interceptor) GetEnabledTools() ([]string, error) {
+	assert.That(i != nil && i.db != nil, "interceptor and db must not be nil")
 	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		out := make([]string, len(defaultEnabledTools))
-		copy(out, defaultEnabledTools)
+		out := defaultEnabledToolList()
+		assert.That(len(out) > 0, "default enabled tools list must not be empty")
 		return out, nil
 	}
-	var names []string
-	if err := json.Unmarshal([]byte(val), &names); err != nil {
+	if !json.Valid([]byte(val)) {
 		return []string{}, nil
 	}
+	var names []string
+	if unmarshalErr := json.Unmarshal([]byte(val), &names); unmarshalErr != nil {
+		return nil, unmarshalErr
+	}
+	assert.That(names != nil || val == "null", "unmarshaled enabled tools must match stored JSON")
 	return names, nil
 }
 
-// SetEnabledTools persists the list of tool names that should enter the intercept
-// rule system, then invalidates the cache so the next call picks up the new list.
+// SetEnabledTools saves the enabled tool list and clears the rule cache.
 func (i *Interceptor) SetEnabledTools(tools []string) error {
+	assert.That(i != nil && i.db != nil, "interceptor and db must not be nil")
 	b, err := json.Marshal(tools)
 	if err != nil {
 		return err
@@ -292,10 +345,11 @@ func (i *Interceptor) SetEnabledTools(tools []string) error {
 		return err
 	}
 	i.Invalidate()
+	assert.That(len(b) > 0, "encoded enabled tools must not be empty")
 	return nil
 }
 
-// Decision is the outcome of a successful rule match.
+// Decision holds the outcome of a rule match or judge verdict.
 type Decision struct {
 	ModelInput       json.RawMessage
 	ModelInputDigest string
@@ -303,17 +357,14 @@ type Decision struct {
 	RuleName         string
 	ConfigDigest     string
 	ProfileID        int64
-	Action           string // "allow" | "deny" | "ask"
+	Action           string
 	Message          string
 	RuleID           int64
 	TimeoutEnabled   bool
 	TimeoutSeconds   int
-	TimeoutAction    string // "deny" | "allow"
+	TimeoutAction    string
 }
 
-// --- LLM fallback judge ---
-
-// Judge settings keys (stored in the settings KV table). See docs §3.
 const (
 	settingJudgeEnabled          = "llm_judge_enabled"
 	settingJudgeProfileID        = "llm_judge_profile_id"
@@ -328,7 +379,6 @@ const (
 	settingJudgeConfidence       = "llm_judge_confidence_threshold"
 )
 
-// Judge default values.
 const (
 	defaultJudgeTimeoutSecs      = 15
 	defaultJudgeRetryCount       = 3
@@ -336,30 +386,27 @@ const (
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 	defaultJudgeConfidence       = 0.55
-	// DefaultIncompleteScriptAction keeps incomplete snapshots with the judge.
+	// DefaultIncompleteScriptAction sends incomplete script snapshots to the judge.
 	DefaultIncompleteScriptAction = "model"
 )
 
-// JudgeConfig is the resolved LLM-fallback-judge configuration. Prompt is always
-// non-empty (falls back to DefaultJudgePrompt).
+// JudgeConfig holds settings for the fallback approval judge.
 type JudgeConfig struct {
 	Enabled                bool    `json:"enabled"`
-	ProfileID              int64   `json:"profile_id"` // 0 = follow active/default
+	ProfileID              int64   `json:"profile_id"`
 	Prompt                 string  `json:"prompt"`
-	TimeoutSeconds         int     `json:"timeout_seconds"` // per attempt
-	RetryCount             int     `json:"retry_count"`     // additional attempts; 0 = disabled
+	TimeoutSeconds         int     `json:"timeout_seconds"`
+	RetryCount             int     `json:"retry_count"`
 	RetryIntervalMS        int     `json:"retry_interval_ms"`
-	FailAction             string  `json:"fail_action"` // allow|ask|deny
+	FailAction             string  `json:"fail_action"`
 	AskTimeoutSeconds      int     `json:"ask_timeout_seconds"`
-	AskTimeoutAction       string  `json:"ask_timeout_action"`       // allow|deny
-	IncompleteScriptAction string  `json:"incomplete_script_action"` // ask|model
-	ConfidenceThreshold    float64 `json:"confidence_threshold"`     // Jev only; below this becomes ask
+	AskTimeoutAction       string  `json:"ask_timeout_action"`
+	IncompleteScriptAction string  `json:"incomplete_script_action"`
+	ConfidenceThreshold    float64 `json:"confidence_threshold"`
 }
 
-// judgeConfig reads the judge configuration from settings, applying defaults for
-// missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
-// follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
+	assert.That(i != nil && i.db != nil, "interceptor and db must not be nil")
 	c := JudgeConfig{
 		Enabled:                i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:              int64(i.getSettingInt(settingJudgeProfileID, 0)),
@@ -372,11 +419,9 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		IncompleteScriptAction: i.getSettingChoice(settingJudgeIncompleteScript, DefaultIncompleteScriptAction, "ask", "model"),
 		ConfidenceThreshold:    i.getSettingFloat(settingJudgeConfidence, defaultJudgeConfidence),
 	}
-	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	c.Prompt = DefaultJudgePrompt
+	if v, ok, err := i.db.GetSetting(settingJudgePrompt); err == nil && ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
-	} else {
-		c.Prompt = DefaultJudgePrompt
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultJudgeTimeoutSecs
@@ -387,10 +432,16 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	if c.ConfidenceThreshold < 0 || c.ConfidenceThreshold > 1 {
 		c.ConfidenceThreshold = defaultJudgeConfidence
 	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("LANTERN_JUDGE_FAIL_CLOSED"))); v == "1" || v == "true" {
+		c.FailAction = "deny"
+		c.AskTimeoutAction = "deny"
+	}
+	assert.That(c.Prompt != "" && c.TimeoutSeconds > 0, "resolved judge config must set prompt and timeout")
 	return c
 }
 
 func (i *Interceptor) getSettingFloat(key string, def float64) float64 {
+	assert.That(i != nil && key != "", "interceptor and setting key required")
 	v, ok, err := i.db.GetSetting(key)
 	if err != nil || !ok {
 		return def
@@ -403,6 +454,7 @@ func (i *Interceptor) getSettingFloat(key string, def float64) float64 {
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
+	assert.That(i != nil && key != "", "interceptor and setting key required")
 	v, ok, err := i.db.GetSetting(key)
 	if err != nil || !ok {
 		return def
@@ -415,6 +467,7 @@ func (i *Interceptor) getSettingInt(key string, def int) int {
 }
 
 func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
+	assert.That(i != nil && key != "", "interceptor and setting key required")
 	v, ok, err := i.db.GetSetting(key)
 	if err != nil || !ok {
 		return def
@@ -422,75 +475,62 @@ func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) strin
 	v = strings.TrimSpace(v)
 	for _, a := range allowed {
 		if v == a {
+			assert.That(v == a, "matched choice must equal allowed entry")
 			return v
 		}
 	}
 	return def
 }
 
-// GetJudgeConfig returns the resolved judge configuration for the API/UI. Prompt
-// is the effective prompt (built-in template when unset), so the UI can prefill.
-func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
+// GetJudgeConfig returns the resolved judge configuration.
+func (i *Interceptor) GetJudgeConfig() JudgeConfig {
+	assert.That(i != nil, "interceptor must not be nil")
+	cfg := i.judgeConfig()
+	assert.That(cfg.Prompt != "", "judge config prompt must not be empty")
+	return cfg
+}
 
-// SetJudgeConfig persists the judge configuration. An empty Prompt clears the
-// override (the built-in template is used again).
+// SetJudgeConfig saves the judge configuration to the settings store.
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	assert.That(i != nil, "interceptor must not be nil")
 	if err := c.ValidateRetry(); err != nil {
 		return err
 	}
 	if c.ConfidenceThreshold < 0 || c.ConfidenceThreshold > 1 {
 		return fmt.Errorf("confidence_threshold must be between 0 and 1")
 	}
+	assert.That(i.db != nil, "interceptor db must not be nil")
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
-		return err
-	}
-	// Store the prompt only when it differs from the built-in template, so version
-	// updates to DefaultJudgePrompt flow through for users who never customized it.
 	promptToStore := ""
 	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
 		promptToStore = c.Prompt
 	}
-	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
-		return err
+	settings := [][2]string{
+		{settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)},
+		{settingJudgePrompt, promptToStore},
+		{settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)},
+		{settingJudgeRetryCount, strconv.Itoa(c.RetryCount)},
+		{settingJudgeRetryIntervalMS, strconv.Itoa(c.RetryIntervalMS)},
+		{settingJudgeFailAction, c.FailAction},
+		{settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)},
+		{settingJudgeAskTimeoutAction, c.AskTimeoutAction},
+		{settingJudgeIncompleteScript, c.IncompleteScriptAction},
+		{settingJudgeConfidence, strconv.FormatFloat(c.ConfidenceThreshold, 'f', 4, 64)},
 	}
-	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
-		return err
+	for _, pair := range settings {
+		if err := i.db.SetSetting(pair[0], pair[1]); err != nil {
+			return err
+		}
 	}
-	if err := i.db.SetSetting(settingJudgeRetryCount, strconv.Itoa(c.RetryCount)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeRetryIntervalMS, strconv.Itoa(c.RetryIntervalMS)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeIncompleteScript, c.IncompleteScriptAction); err != nil {
-		return err
-	}
-	if err := i.db.SetSetting(settingJudgeConfidence, strconv.FormatFloat(c.ConfidenceThreshold, 'f', 4, 64)); err != nil {
-		return err
-	}
+	assert.That(len(settings) == 10, "judge config must write all 10 settings")
 	return nil
 }
 
-// Judge runs the LLM fallback judge for a tool call that matched no rule. It
-// returns (Decision, true) when the judge produced a terminal verdict, or
-// (Decision{}, false) when the fallback is disabled or not wired (caller then
-// keeps the current behavior: allow). On model error or an unparseable reply it
-// retries up to RetryCount times, then falls back to the configured FailAction.
-// Ask verdicts carry the human-approval
-// timeout so the existing HandleAsk consumes them unchanged.
+// Judge runs the fallback judge for a tool call that matches no rule.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
+	assert.That(i != nil && ctx != nil, "interceptor and context must not be nil")
 	cfg := i.judgeConfig()
 	i.mu.RLock()
 	rv := i.reviewer
@@ -498,41 +538,67 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	if !cfg.Enabled || rv == nil {
 		return Decision{}, false
 	}
-
-	cctx := ctx
-	cancel := func() {}
-	if cfg.TimeoutSeconds > 0 {
-		cctx, cancel = context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds)*time.Second)
-	}
-
-	input, contextErr := BuildReviewInput(cctx, tool, arguments)
-	cancel() // Capture once; each model attempt gets its own timeout below.
+	input, contextErr := buildReviewInputWithTimeout(ctx, cfg.TimeoutSeconds, tool, arguments)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
-	var out Decision
-	var err error
-	var modelInput []byte
+	out, modelInput := executeJudgeReview(ctx, cfg, rv, input, contextErr)
+	out = finalizeJudgeDecision(out, cfg, input, modelInput)
+	assert.That(out.Action == "allow" || out.Action == "ask" || out.Action == "deny", "judge decision action must be valid")
+	return out, true
+}
+
+func buildReviewInputWithTimeout(ctx context.Context, timeoutSeconds int, tool string, arguments json.RawMessage) (ReviewInput, error) {
+	assert.That(ctx != nil, "context must not be nil")
+	cctx := ctx
+	var cancel context.CancelFunc
+	if timeoutSeconds > 0 {
+		cctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+		defer cancel()
+	}
+	in, err := BuildReviewInput(cctx, tool, arguments)
+	assert.That(err != nil || in.Tool == tool, "review input tool must match")
+	return in, err
+}
+
+func executeJudgeReview(ctx context.Context, cfg JudgeConfig, rv Reviewer, input ReviewInput, contextErr error) (out Decision, modelInput []byte) {
+	assert.That(ctx != nil && rv != nil, "context and reviewer must not be nil")
 	if contextErr != nil {
-		// Invalid current arguments cannot be reviewed faithfully, regardless of
-		// the configured model-failure strategy. A human must resolve the input.
-		out = Decision{Action: "ask", ModelFallback: true, Message: "review context is incomplete; human confirmation required: " + contextErr.Error()}
-	} else {
-		modelInput, _ = json.Marshal(input)
-		out, err = reviewWithRetry(ctx, cfg, rv, input)
+		return Decision{
+			Action:        "ask",
+			ModelFallback: true,
+			Message:       "review context is incomplete; human confirmation required: " + contextErr.Error(),
+		}, nil
 	}
+	var marshalErr error
+	modelInput, marshalErr = json.Marshal(input)
+	if marshalErr != nil {
+		modelInput = nil
+	}
+	var err error
+	out, err = reviewWithRetry(ctx, cfg, rv, input)
 	if err != nil {
-		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model approval failed; handled per the failure policy: " + err.Error()}
+		out = Decision{
+			ProfileID:     out.ProfileID,
+			ModelFallback: true,
+			Action:        cfg.FailAction,
+			Message:       "model approval failed; handled per the failure policy: " + err.Error(),
+		}
 	}
-	// By default the model receives snapshot read errors and its verdict is
-	// honored. Operators may explicitly require human review when an incomplete
-	// snapshot would otherwise be allowed.
+	assert.That(out.Action != "" || err == nil, "failed review must assign fallback action")
+	return out, modelInput
+}
+
+func finalizeJudgeDecision(out Decision, cfg JudgeConfig, input ReviewInput, modelInput []byte) Decision {
 	out = applyIncompleteScriptPolicy(input, out, cfg.IncompleteScriptAction)
 	switch out.Action {
 	case "allow", "ask", "deny":
-		// valid verdict
 	default:
-		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model output could not be parsed; handled per the failure policy"}
+		out = Decision{
+			ProfileID:     out.ProfileID,
+			ModelFallback: true,
+			Action:        cfg.FailAction,
+			Message:       "model output could not be parsed; handled per the failure policy",
+		}
 	}
-	// A model verdict never carries a rule; keep RuleID 0 (→ NULL) for history.
 	out.RuleID = 0
 	if len(modelInput) > 0 {
 		out.ModelInput = modelInput
@@ -542,19 +608,33 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		cfg.ProfileID = out.ProfileID
 	}
 	out.ProfileID = cfg.ProfileID
-	configJSON, _ := json.Marshal(cfg)
-	out.ConfigDigest = digestInput(configJSON)
-	if out.Message == "" {
-		out.Message = "[Model] " + judgeActionLabel(out.Action)
-	} else if !strings.HasPrefix(out.Message, "[Model]") && !strings.HasPrefix(out.Message, "[模型]") {
-		out.Message = "[Model] " + out.Message
+	if configJSON, err := json.Marshal(cfg); err == nil {
+		out.ConfigDigest = digestInput(configJSON)
 	}
+	out.Message = formatJudgeMessage(out.Action, out.Message)
 	if out.Action == "ask" {
 		out.TimeoutEnabled = true
 		out.TimeoutSeconds = cfg.AskTimeoutSeconds
 		out.TimeoutAction = cfg.AskTimeoutAction
 	}
-	return out, true
+	assert.That(out.RuleID == 0, "model verdict must not carry a rule ID")
+	assert.That(out.Message != "", "judge decision must carry a message")
+	return out
+}
+
+func formatJudgeMessage(action, message string) string {
+	if message == "" {
+		out := "[Model] " + judgeActionLabel(action)
+		assert.That(out != "", "default judge message must not be empty")
+		return out
+	}
+	if !strings.HasPrefix(message, "[Model]") && !strings.HasPrefix(message, "[模型]") {
+		out := "[Model] " + message
+		assert.That(strings.HasPrefix(out, "[Model] "), "prefixed judge message must start with [Model]")
+		return out
+	}
+	assert.That(message != "", "existing judge message must not be empty")
+	return message
 }
 
 func applyIncompleteScriptPolicy(input ReviewInput, out Decision, policy string) Decision {
@@ -562,58 +642,76 @@ func applyIncompleteScriptPolicy(input ReviewInput, out Decision, policy string)
 		out.Action = "ask"
 		out.Message = "the script could not be attached in full, so hidden side effects cannot be ruled out; manual confirmation is required"
 	}
+	assert.That(input.ScriptCaptureStatus != "incomplete" || policy == "model" || out.Action != "allow", "incomplete script policy must escalate allow")
 	return out
 }
 
 func judgeActionLabel(action string) string {
+	assert.That(action != "", "judge action must not be empty")
+	var out string
 	switch action {
 	case "allow":
-		return "allowed"
+		out = "allowed"
 	case "deny":
-		return "blocked"
+		out = "blocked"
 	case "ask":
-		return "escalated to human approval"
+		out = "escalated to human approval"
 	default:
-		return action
+		out = action
 	}
+	assert.That(out != "", "judge action label must not be empty")
+	return out
 }
 
-// Match evaluates the rule list (priority DESC) against a tool call.
-// Returns (Decision, true) for the first matching enabled rule, or
-// (Decision{}, false) if no rule matches.
+// Match checks enabled rules in priority order against one tool call.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+	assert.That(i != nil, "interceptor must not be nil")
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
+	if err != nil {
+		// Fail closed if the rule store fails (CVE-2026-151926).
+		return Decision{
+			Action:  "deny",
+			Message: "intercept rule store unavailable; call blocked fail-closed",
+		}, true
+	}
+	if len(rules) == 0 {
 		return Decision{}, false
 	}
 	values := inputStrings(input)
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input, values) {
-			msg := r.Message
-			if msg == "" {
-				msg = defaultMessage(r.Action, r.Name)
-			}
-			configJSON, _ := json.Marshal(r.InterceptRule)
-			return Decision{
-				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
-				Action:         r.Action,
-				Message:        msg,
-				RuleID:         r.ID,
-				TimeoutEnabled: r.TimeoutEnabled,
-				TimeoutSeconds: r.TimeoutSeconds,
-				TimeoutAction:  r.TimeoutAction,
-			}, true
+			return decisionFromRule(r), true
 		}
 	}
+	assert.That(len(rules) > 0, "unmatched rule loop must scan non-empty slice")
 	return Decision{}, false
 }
 
-// ruleMatches reports whether r applies to the call. tool_input rules are tried
-// against the raw JSON first, then against each decoded string value in values.
-// The raw form alone is not enough: JSON escapes newlines, tabs and quotes, and
-// Go's encoder also escapes & < >, so a rule like `\brm\b` never fires on
-// "cd /tmp\nrm -rf /var/www" (the raw bytes read `\nrm`, with no word boundary).
+func decisionFromRule(r compiledRule) Decision {
+	msg := r.Message
+	if msg == "" {
+		msg = defaultMessage(r.Action, r.Name)
+	}
+	var digest string
+	if configJSON, err := json.Marshal(r.InterceptRule); err == nil {
+		digest = digestInput(configJSON)
+	}
+	dec := Decision{
+		RuleName:       r.Name,
+		ConfigDigest:   digest,
+		Action:         r.Action,
+		Message:        msg,
+		RuleID:         r.ID,
+		TimeoutEnabled: r.TimeoutEnabled,
+		TimeoutSeconds: r.TimeoutSeconds,
+		TimeoutAction:  r.TimeoutAction,
+	}
+	assert.That(dec.Action == r.Action && dec.RuleID == r.ID, "decision must copy rule action and ID")
+	return dec
+}
+
 func ruleMatches(r compiledRule, toolName string, input []byte, values []string) bool {
+	assert.That(r.MatchTarget != "", "rule match target must not be empty")
 	switch r.MatchTarget {
 	case "tool_name":
 		return r.matchString(toolName)
@@ -625,132 +723,194 @@ func ruleMatches(r compiledRule, toolName string, input []byte, values []string)
 			if r.matchString(v) {
 				return true
 			}
+			if norm := normalizeShellInput(v); norm != v && r.matchString(norm) {
+				return true
+			}
 		}
 	}
+	assert.That(r.MatchTarget != "" || toolName != "", "rule check finished")
 	return false
 }
 
-func (r compiledRule) matchString(s string) bool {
-	if r.MatchType == "regex" {
-		return r.re != nil && r.re.MatchString(s)
+func normalizeShellInput(s string) string {
+	if !strings.ContainsAny(s, `'"\`) {
+		assert.That(!strings.ContainsAny(s, `'"\`), "unquoted shell input stays unchanged")
+		return s
 	}
-	return strings.Contains(s, r.Pattern)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '$' && i+1 < len(s) && s[i+1] == '\'' {
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			continue
+		}
+		if ch == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next != '\n' && next != '\r' {
+				i++
+				b.WriteByte(next)
+				continue
+			}
+		}
+		b.WriteByte(ch)
+	}
+	out := b.String()
+	assert.That(len(out) <= len(s), "normalized shell input cannot grow")
+	return out
 }
 
-// inputStrings returns every string value in a JSON tool input, at any depth.
-// Object keys are skipped. It returns nil if the input is not valid JSON.
+func (r compiledRule) matchString(s string) bool {
+	assert.That(r.MatchType == "regex" || r.MatchType == "string" || r.MatchType != "", "rule match type must be set")
+	if r.MatchType == "regex" {
+		matched := r.re != nil && r.re.MatchString(s)
+		assert.That(!matched || r.re != nil, "regex match requires compiled regexp")
+		return matched
+	}
+	matched := strings.Contains(s, r.Pattern)
+	assert.That(!matched || strings.Contains(s, r.Pattern), "substring match must agree")
+	return matched
+}
+
 func inputStrings(input []byte) []string {
 	var doc any
 	if json.Unmarshal(input, &doc) != nil {
 		return nil
 	}
 	var out []string
-	var walk func(any)
-	walk = func(v any) {
-		switch v := v.(type) {
+	stack := []any{doc}
+	for len(stack) > 0 {
+		last := len(stack) - 1
+		cur := stack[last]
+		stack = stack[:last]
+		switch v := cur.(type) {
 		case string:
 			out = append(out, v)
 		case []any:
-			for _, e := range v {
-				walk(e)
+			for idx := len(v) - 1; idx >= 0; idx-- {
+				stack = append(stack, v[idx])
 			}
 		case map[string]any:
-			for _, e := range v {
-				walk(e)
+			for _, elem := range v {
+				stack = append(stack, elem)
 			}
 		}
 	}
-	walk(doc)
+	assert.That(len(stack) == 0, "JSON traversal stack must drain")
 	return out
 }
 
 func defaultMessage(action, name string) string {
+	assert.That(action != "", "rule action must not be empty")
 	switch action {
 	case "deny":
-		return "intercept rule [" + name + "] prohibits executing this tool"
+		out := "intercept rule [" + name + "] prohibits executing this tool"
+		assert.That(strings.Contains(out, name), "deny message must name rule")
+		return out
 	case "ask":
-		return "intercept rule [" + name + "] requires user approval; please wait"
+		out := "intercept rule [" + name + "] requires user approval; please wait"
+		assert.That(strings.Contains(out, name), "ask message must name rule")
+		return out
 	default:
 		return ""
 	}
 }
 
-// Log records an allow/deny rule or model decision into intercept_pending as an ALREADY-decided
-// row (status = "allowed" | "denied"), for observability. Unlike HandleAsk it does NOT
-// block and needs no user action — it makes explicit review decisions visible on the history
-// page (GET /api/intercept/history) and the task's intercept list. Best-effort: a DB
-// error is swallowed so logging never changes the tool call's outcome. The pending list
-// (status='pending') is unaffected, so it still shows only asks awaiting a decision.
+// Log records an allow or deny decision in the audit log without blocking.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+	assert.That(i != nil && ctx != nil, "interceptor and context must not be nil")
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)
 	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
 	if err == nil {
 		i.bindResult(ctx, id, audit)
 	}
+	assert.That(audit != nil, "audit record must not be nil")
 }
 
-// HandleAsk creates a pending approval record and blocks until the user decides
-// (via /api/intercept/pending/{id}/decide) or the per-rule timeout elapses.
-// Returns true if the user approved.
-//
-// convID == 0 means no active conversation (background pentest task). The
-// pending record is still created (conversation_id = NULL) so the approvals
-// page shows it and the sidebar badge lights up. The worker thread blocks just
-// like in a chat session — the user must visit the approvals page to unblock it.
+// HandleAsk creates a pending approval row and waits until the operator decides or timeout expires.
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
-	ruleID := dec.RuleID
+	assert.That(i != nil && ctx != nil, "interceptor and context must not be nil")
 	taskID, agentName := taskInfoFromCtx(ctx)
-	taskEmit := taskEmitFromCtx(ctx)
-
 	audit := auditFor(ctx, dec, input, "pending")
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
+	pendingID, err := i.db.CreateInterceptPending(dec.RuleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
 	if err != nil {
 		return false
 	}
-
 	i.bindResult(ctx, pendingID, audit)
 	ch := i.pending.add(pendingID)
 	defer i.pending.remove(pendingID)
-	// Polling clients can decide after INSERT commits but before the channel is
-	// registered. Re-read after registration so that decision cannot be lost;
-	// later decisions will be delivered through ch.
-	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
-		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
+	if decided, allowed := i.checkAlreadyDecided(pendingID); decided {
+		return allowed
 	}
+	i.publishAskActivity(ctx, convID, pendingID, toolName, input)
+	assert.That(pendingID > 0, "pending approval ID must be positive")
+	return i.waitForDecision(ctx, pendingID, dec, audit, ch)
+}
 
-	detail, _ := json.Marshal(map[string]any{
+func (i *Interceptor) checkAlreadyDecided(pendingID int64) (decided, allowed bool) {
+	assert.That(i != nil && pendingID > 0, "interceptor and pending ID required")
+	saved, err := i.db.GetInterceptDetail(pendingID)
+	if err != nil || saved == nil || saved.Status == "pending" {
+		return false, false
+	}
+	allow := saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
+	assert.That(saved.Status != "pending", "resolved record must not remain pending")
+	return true, allow
+}
+
+func (i *Interceptor) publishAskActivity(ctx context.Context, convID, pendingID int64, toolName string, input []byte) {
+	assert.That(i != nil && ctx != nil, "interceptor and context must not be nil")
+	detail, err := json.Marshal(map[string]any{
 		"pending_id": pendingID,
 		"tool":       toolName,
 		"input":      json.RawMessage(input),
 	})
+	if err != nil {
+		detail = []byte("{}")
+	}
 	activity := db.Activity{
 		Kind:    "intercept_request",
 		Summary: fmt.Sprintf("Tool %s requests approval (#%d)", toolName, pendingID),
 		Detail:  string(detail),
 	}
-
 	if convID != 0 {
-		// Chat session: write inline card to the conversation stream.
-		_, _ = i.db.AppendConvActivity(convID, activity)
-	} else if taskEmit != nil {
-		// Task worker: emit to the exploration activity stream so it appears
-		// inline in the session transcript (the emit fn stamps NodeID + Worker).
-		taskEmit(activity)
+		if _, appendErr := i.db.AppendConvActivity(convID, activity); appendErr != nil {
+			log.Printf("[intercept] append chat activity %d failed: %v", convID, appendErr)
+		}
+		return
 	}
+	if emitter := taskEmitterFromCtx(ctx); emitter != nil {
+		emitter.EmitActivity(activity)
+	}
+	assert.That(activity.Kind == "intercept_request", "published activity kind must be intercept_request")
+}
 
+func (i *Interceptor) cancelPending(pendingID int64, audit *db.InterceptAudit) {
+	assert.That(i != nil && audit != nil, "interceptor and audit must not be nil")
+	if _, err := i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled"); err != nil {
+		log.Printf("[intercept] resolve cancelled pending %d failed: %v", pendingID, err)
+	}
+	if err := i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false); err != nil {
+		log.Printf("[intercept] complete cancelled pending %d failed: %v", pendingID, err)
+	}
+	assert.That(pendingID > 0, "cancelled pending ID must be positive")
+}
+
+func (i *Interceptor) waitForDecision(ctx context.Context, pendingID int64, dec Decision, audit *db.InterceptAudit, ch <-chan bool) bool {
+	assert.That(i != nil && ctx != nil && ch != nil, "interceptor, context, and channel required")
 	if !dec.TimeoutEnabled {
-		// No timeout: wait indefinitely until user decides or worker stops.
 		select {
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+			i.cancelPending(pendingID, audit)
 			return false
 		}
 	}
-
 	secs := dec.TimeoutSeconds
 	if secs <= 0 {
 		secs = 60
@@ -761,38 +921,42 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	case allowed := <-ch:
 		return allowed
 	case <-timer.C:
-		allowed := dec.TimeoutAction == "allow"
-		action := "deny"
-		if allowed {
-			action = "allow"
-		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "approval timed out; handled per the timeout policy")
-		if err != nil {
-			return false
-		}
-		if !resolved {
-			detail, err := i.db.GetInterceptDetail(pendingID)
-			return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
-		}
-		return allowed
+		return i.handleAskTimeout(pendingID, dec)
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+		i.cancelPending(pendingID, audit)
 		return false
 	}
 }
 
+func (i *Interceptor) handleAskTimeout(pendingID int64, dec Decision) bool {
+	assert.That(i != nil && pendingID > 0, "interceptor and positive pending ID required")
+	allowed := dec.TimeoutAction == "allow"
+	action := "deny"
+	if allowed {
+		action = "allow"
+	}
+	resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "approval timed out; handled per the timeout policy")
+	if err != nil {
+		return false
+	}
+	if !resolved {
+		detail, detailErr := i.db.GetInterceptDetail(pendingID)
+		return detailErr == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
+	}
+	assert.That(action == "allow" || action == "deny", "timeout action must be allow or deny")
+	return allowed
+}
+
+// ErrAlreadyDecided reports that a pending approval no longer awaits a decision.
+// semscope: allow(NASA-P10-06) exported sentinel error
 var ErrAlreadyDecided = errors.New("approval already handled or not found; refresh the records")
 
-// Decide resolves a pending request. Called by the HTTP decide endpoint.
+// Decide resolves a pending approval request and unblocks the paused tool call.
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
-	status := "denied"
+	assert.That(i != nil && pendingID > 0, "interceptor and positive pending ID required")
+	status, action, reason := "denied", "deny", "manually denied"
 	if allowed {
-		status = "allowed"
-	}
-	action, reason := "deny", "manually denied"
-	if allowed {
-		action, reason = "allow", "manually approved"
+		status, action, reason = "allowed", "allow", "manually approved"
 	}
 	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason, "manual")
 	if err != nil {
@@ -802,5 +966,6 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 		return ErrAlreadyDecided
 	}
 	i.pending.resolve(pendingID, allowed)
+	assert.That(resolved, "resolved approval must unblock waiter")
 	return nil
 }

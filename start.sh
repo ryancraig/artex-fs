@@ -1,30 +1,21 @@
 #!/bin/sh
-# ARTEX supervisor startup script (Linux / macOS / Docker ENTRYPOINT)
+# Lantern supervisor startup script (Linux / macOS / Docker ENTRYPOINT)
 #
 # Usage:
-#   ./start.sh                        Run in the foreground (Ctrl-C to stop)
-#   nohup ./start.sh >artex.log 2>&1 &    Run in the background
-#   ./start.sh -addr :9000            Extra arguments are passed through to artex
+#   ./start.sh                            Run in the foreground (Ctrl-C to stop)
+#   nohup ./start.sh >lantern.log 2>&1 &  Run in the background
+#   ./start.sh -addr :9000                Extra arguments are passed through to lantern
 #
-# It does one thing only: run artex, then decide from the exit code whether to
-# start it again.
-#
-#   0      User stopped normally  → exit the loop
-#   75     Program requested restart → rerun immediately (page clicked "Update" or "Rollback")
-#   other  Crash                  → back off and rerun (1→2→4… up to 60 seconds)
-#
-# Deliberately no download, SHA256 verification, or binary swap here: those
-# would have to be written twice (sh and bat), and they are exactly the step
-# that must never go wrong—if a broken binary were swapped in, this script would
-# faithfully keep restarting it and the user would have to rescue the machine by
-# hand. So verification/swapping all stays in Go (the selfupdate package), done
-# by artex itself at startup; the script stays simple.
+# Runs lantern and decides from the exit code whether to restart:
+#   0      User stopped normally  -> exit the loop
+#   75     Program requested restart -> rerun immediately (e.g. staged backup restore)
+#   other  Crash                  -> back off and rerun (1->2->4... up to 60 seconds)
 set -u
 
 cd "$(dirname "$0")" || exit 1
 
-BIN=./artex
-[ -x "$BIN" ] || { echo "[artex] executable not found: $BIN" >&2; exit 1; }
+BIN=./lantern
+[ -x "$BIN" ] || { echo "[lantern] executable not found: $BIN" >&2; exit 1; }
 
 RESTART_CODE=75
 MAX_DELAY=60
@@ -32,12 +23,7 @@ MAX_DELAY=60
 child=0
 stopping=0
 
-# Forward the stop signal to artex itself.
-#
-# This is required under Docker: docker stop only sends SIGTERM to PID 1 (this
-# script), not to the child process. Without forwarding, artex never receives
-# the signal and cannot shut down gracefully; it is SIGKILLed after 10 seconds
-# and running tasks are cut off mid-flight.
+# Forward the stop signal to lantern itself (required under Docker PID 1).
 forward() {
 	stopping=1
 	if [ "$child" -ne 0 ]; then
@@ -46,8 +32,6 @@ forward() {
 }
 trap forward INT TERM
 
-# Wait for either the application or its restart delay. A stop that arrived
-# between starting the child and recording its PID must reach that child too.
 wait_for_child() {
 	if [ "$stopping" -eq 1 ]; then
 		kill -TERM "$child" 2>/dev/null || true
@@ -66,28 +50,24 @@ while [ "$stopping" -eq 0 ]; do
 	"$BIN" "$@" &
 	child=$!
 
-	# The signal interrupts wait and makes it return >128. The child is still
-	# shutting down gracefully at that point, so wait once more to get its real
-	# exit code.
 	wait_for_child
 
 	if [ "$stopping" -eq 1 ]; then
-		echo "[artex] stopped"
+		echo "[lantern] stopped"
 		exit 0
 	fi
 
 	case "$code" in
 		0)
-			echo "[artex] exited normally"
+			echo "[lantern] exited normally"
 			exit 0
 			;;
 		"$RESTART_CODE")
-			# Update/rollback is ready: on rerun artex completes the swap at startup (see selfupdate.Bootstrap).
-			echo "[artex] restart requested (applying new version)…"
+			echo "[lantern] restart requested (applying staged restore)..."
 			delay=1
 			;;
 		*)
-			echo "[artex] exited abnormally (code=$code), restarting in ${delay}s" >&2
+			echo "[lantern] exited abnormally (code=$code), restarting in ${delay}s" >&2
 			sleep "$delay" &
 			child=$!
 			wait_for_child
@@ -96,5 +76,5 @@ while [ "$stopping" -eq 0 ]; do
 			;;
 	esac
 done
-echo "[artex] stopped"
+echo "[lantern] stopped"
 exit 0

@@ -3,30 +3,30 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/infrashift/lantern/agent"
+	"github.com/infrashift/lantern/llmrec"
 )
 
-// Full chain against a real PG: Recorder → norma provider → capturing transport
-// → llm_records. The unit tests cover each hop; this proves the raw bodies
-// actually survive all the way into the row an operator opens when debugging.
+// Full chain against a real PG: Recorder → norma provider → capture transport
+// → llm_records. The unit tests cover each hop. This test proves that the raw bodies
+// actually get all the way into the row that an operator opens to debug a problem.
 func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	pg := m.PG()
-	if err := pg.EnsureLLMRecordsTable(); err != nil {
-		t.Fatalf("ensure table: %v", err)
+	if ensureErr := pg.EnsureLLMRecordsTable(); ensureErr != nil {
+		t.Fatalf("ensure table: %v", ensureErr)
 	}
 
 	sse := strings.Join([]string{
@@ -36,8 +36,8 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		`event: content_block_delta`,
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"probing"}}`,
 		``,
-		// A tool_use block: the normalized response body drops these entirely, so
-		// its presence in raw_response is the whole point of the feature.
+		// A tool_use block: the normalized response body drops these entirely.
+		// The feature exists to keep this block in raw_response.
 		`event: content_block_start`,
 		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_raw","name":"bash"}}`,
 		``,
@@ -52,9 +52,9 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		``,
 	}, "\n")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "text/event-stream")
-		_, _ = io.WriteString(w, sse)
+		writeTestBody(t, w, sse)
 	}))
 	defer srv.Close()
 
@@ -64,14 +64,14 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		t.Fatalf("NewProvider: %v", err)
 	}
 	const session = "exp999999-rawtest"
-	rec := llmrec.Wrap(inner, pg, cfg.Model, "raw-test-profile", "", "", func() bool { return true })
+	rec := llmrec.Wrap(inner, pg, cfg.Model, "raw-test-profile", "", "", llmrec.StaticToggle(true))
 
-	// Clean up whatever this test writes, whether or not it passes. Must be a
-	// defer registered after `defer m.Close()` (LIFO puts it first) — a
-	// t.Cleanup would run after the manager already closed the pool.
+	// Clean up whatever this test writes, whether or not it passes. This must be a
+	// defer registered after `defer m.Close()` (LIFO puts it first). A
+	// t.Cleanup runs after the manager closes the pool, which is too late.
 	defer func() {
-		if _, err := pg.Exec(`DELETE FROM llm_records WHERE session_id = $1`, session); err != nil {
-			t.Logf("cleanup: %v", err)
+		if _, delErr := pg.ExecContext(context.Background(), `DELETE FROM llm_records WHERE session_id = $1`, session); delErr != nil {
+			t.Logf("cleanup: %v", delErr)
 		}
 	}()
 
@@ -92,8 +92,8 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	}
 
 	var id int64
-	if err := pg.QueryRow(`SELECT id FROM llm_records WHERE session_id=$1 ORDER BY id DESC LIMIT 1`, session).Scan(&id); err != nil {
-		t.Fatalf("no record written: %v", err)
+	if scanErr := pg.QueryRowContext(t.Context(), `SELECT id FROM llm_records WHERE session_id=$1 ORDER BY id DESC LIMIT 1`, session).Scan(&id); scanErr != nil {
+		t.Fatalf("no record written: %v", scanErr)
 	}
 	got, err := pg.GetLLMRecord(id)
 	if err != nil {
@@ -119,11 +119,11 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	if body["model"] != "claude-raw-test" {
 		t.Errorf("raw_request model=%v", body["model"])
 	}
-	tools, _ := body["tools"].([]any)
-	if len(tools) != 1 {
+	tools, ok := body["tools"].([]any)
+	if !ok || len(tools) != 1 {
 		t.Fatalf("raw_request tools=%v", body["tools"])
 	}
-	if tool, _ := tools[0].(map[string]any); tool["input_schema"] == nil {
+	if tool, isMap := tools[0].(map[string]any); !isMap || tool["input_schema"] == nil {
 		t.Errorf("raw_request lost the tool schema: %v", tool)
 	}
 	// The normalized request keeps tool names only, so the schema is unique to raw.

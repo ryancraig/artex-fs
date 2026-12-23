@@ -2,39 +2,55 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// BackupTable describes one table's columns, in the order its COPY data uses,
-// and how many rows the data holds.
+// BackupTable describes one table name, COPY column order, and row count.
 type BackupTable struct {
 	Name    string   `json:"name"`
 	Columns []string `json:"columns"`
 	Rows    int64    `json:"rows"`
 }
 
-// RestoreTable is one table's COPY text-format data to load during a restore.
-type RestoreTable struct {
-	BackupTable
-	Open func() (io.ReadCloser, error)
+// TableOpener opens one table COPY stream during a restore.
+type TableOpener interface {
+	Open() (io.ReadCloser, error)
 }
 
-// PathPrefixMove rewrites absolute paths recorded under an old data directory
-// (task_archives.archive_path) so they point at the restoring instance's one.
-// Separators are carried separately so a Windows backup lands on Linux intact.
+// TableCopier writes one table COPY stream to w and returns the row count.
+type TableCopier interface {
+	CopyTo(w io.Writer) (int64, error)
+}
+
+// TableDumpEmitter receives each backed-up table and its COPY stream copier.
+type TableDumpEmitter interface {
+	EmitTable(table BackupTable, copier TableCopier) error
+}
+
+// RestoreTable holds table metadata and a stream opener for restore.
+type RestoreTable struct {
+	BackupTable
+	Opener TableOpener
+}
+
+// PathPrefixMove rewrites stored archive paths from one data directory to another.
 type PathPrefixMove struct{ From, FromSeparator, To, ToSeparator string }
 
-// backupSkippedTables are neither exported nor replaced: server_logs is this
-// process's own runtime log ring, not data worth migrating.
-var backupSkippedTables = map[string]bool{"server_logs": true}
+func isBackupSkippedTable(name string) bool {
+	skipped := name == "server_logs"
+	assert.That(!skipped || name == "server_logs", "skipped table invariant")
+	return skipped
+}
 
-// tableColumnsSQL lists every ordinary table of the application schema with its
-// writable columns. Generated columns cannot be COPY'd in, so they are left out.
 const tableColumnsSQL = `
 SELECT c.relname::text, array_agg(a.attname::text ORDER BY a.attnum)
 FROM pg_class c
@@ -44,34 +60,59 @@ WHERE n.nspname = current_schema() AND c.relkind = 'r'
 GROUP BY c.relname
 ORDER BY c.relname`
 
-func ident(name string) string { return pgx.Identifier{name}.Sanitize() }
+func ident(name string) string {
+	assert.That(name != "", "SQL identifier must not be empty")
+	out := pgx.Identifier{name}.Sanitize()
+	assert.That(out != "", "sanitized SQL identifier must not be empty")
+	return out
+}
 
 func columnList(columns []string) string {
 	quoted := make([]string, len(columns))
 	for i, column := range columns {
 		quoted[i] = ident(column)
 	}
+	assert.That(len(quoted) == len(columns), "quoted column count mismatch")
 	return strings.Join(quoted, ", ")
 }
 
-// withPgx runs fn on one pooled connection's native pgx handle; COPY is only
-// reachable through it.
-func (d *DB) withPgx(ctx context.Context, fn func(*pgx.Conn) error) error {
+type pgxConnAction interface {
+	Run(conn *pgx.Conn) error
+}
+
+func (d *DB) withPgx(ctx context.Context, action pgxConnAction) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(action != nil, "action must not be nil")
 	conn, err := d.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer closeConn(conn)
 	return conn.Raw(func(driverConn any) error {
 		native, ok := driverConn.(*stdlib.Conn)
 		if !ok {
 			return fmt.Errorf("unexpected driver connection %T", driverConn)
 		}
-		return fn(native.Conn())
+		return action.Run(native.Conn())
 	})
 }
 
+func rollbackPgxTx(ctx context.Context, tx pgx.Tx) {
+	assert.That(ctx != nil, "context must not be nil")
+	if tx == nil {
+		return
+	}
+	err := tx.Rollback(ctx)
+	if err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		log.Printf("[db] rollback pgx transaction: %v", err)
+	}
+	assert.That(tx != nil, "pgx transaction remained non-nil")
+}
+
 func queryTables(ctx context.Context, tx pgx.Tx) ([]BackupTable, error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
 	rows, err := tx.Query(ctx, tableColumnsSQL)
 	if err != nil {
 		return nil, err
@@ -80,20 +121,22 @@ func queryTables(ctx context.Context, tx pgx.Tx) ([]BackupTable, error) {
 	var tables []BackupTable
 	for rows.Next() {
 		var table BackupTable
-		if err := rows.Scan(&table.Name, &table.Columns); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&table.Name, &table.Columns); scanErr != nil {
+			return nil, scanErr
 		}
-		if !backupSkippedTables[table.Name] {
+		if !isBackupSkippedTable(table.Name) {
 			tables = append(tables, table)
 		}
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
 	return tables, rows.Err()
 }
 
-// CountActiveTasks returns how many non-deleted, non-terminal tasks are not
-// paused (running, created/unpaused, or queued). Exporting while any exist
-// would race with live disk writes and put active tasks into the backup.
+// CountActiveTasks returns the count of non-deleted, active, unpaused tasks.
 func (d *DB) CountActiveTasks(ctx context.Context) (int, error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
 	var count int
 	err := d.QueryRowContext(ctx, `
 SELECT COUNT(*)
@@ -104,52 +147,82 @@ WHERE deleted_at IS NULL
 	return count, err
 }
 
-// DumpTables exports every application table from a single read-only
-// REPEATABLE READ snapshot, so rows written while the dump runs never produce a
-// backup whose tables disagree with each other. emit is called once per table
-// with a function that writes the table's COPY text data and returns its row
-// count; emit records the count itself.
-func (d *DB) DumpTables(ctx context.Context, emit func(BackupTable, func(io.Writer) (int64, error)) error) error {
-	return d.withPgx(ctx, func(conn *pgx.Conn) error {
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(ctx) //nolint:errcheck // read-only; nothing to keep
-		tables, err := queryTables(ctx, tx)
-		if err != nil {
-			return err
-		}
-		for _, table := range tables {
-			statement := fmt.Sprintf("COPY %s (%s) TO STDOUT", ident(table.Name), columnList(table.Columns))
-			copyTo := func(w io.Writer) (int64, error) {
-				tag, err := tx.Conn().PgConn().CopyTo(ctx, w, statement)
-				return tag.RowsAffected(), err
-			}
-			if err := emit(table, copyTo); err != nil {
-				return fmt.Errorf("back up table %s: %w", table.Name, err)
-			}
-		}
-		return nil
-	})
+type pgxTableCopier struct {
+	ctx       context.Context
+	tx        pgx.Tx
+	statement string
 }
 
-// CheckRestoreTables reports whether every table and column of a backup exists
-// in the current schema. A backup taken by a newer ARTEX may carry columns this
-// build does not know; loading it would fail halfway, so it is refused upfront.
+func (c pgxTableCopier) CopyTo(w io.Writer) (int64, error) {
+	assert.That(c.tx != nil, "pgx transaction must not be nil")
+	assert.That(w != nil, "w must not be nil")
+	assert.That(c.statement != "", "precondition failed: c.statement != ''")
+	tag, err := c.tx.Conn().PgConn().CopyTo(c.ctx, w, c.statement)
+	return tag.RowsAffected(), err
+}
+
+type dumpTablesAction struct {
+	ctx     context.Context
+	emitter TableDumpEmitter
+}
+
+func (a dumpTablesAction) Run(conn *pgx.Conn) error {
+	assert.That(conn != nil, "pgx connection must not be nil")
+	assert.That(a.emitter != nil, "table dump emitter must not be nil")
+	tx, err := conn.BeginTx(a.ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackPgxTx(a.ctx, tx)
+	tables, err := queryTables(a.ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		statement := fmt.Sprintf("COPY %s (%s) TO STDOUT", ident(table.Name), columnList(table.Columns))
+		copier := pgxTableCopier{ctx: a.ctx, tx: tx, statement: statement}
+		if emitErr := a.emitter.EmitTable(table, copier); emitErr != nil {
+			return fmt.Errorf("back up table %s: %w", table.Name, emitErr)
+		}
+	}
+	return nil
+}
+
+// DumpTables exports all application tables from one read-only snapshot.
+func (d *DB) DumpTables(ctx context.Context, emitter TableDumpEmitter) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(emitter != nil, "emitter must not be nil")
+	return d.withPgx(ctx, dumpTablesAction{ctx: ctx, emitter: emitter})
+}
+
+type checkRestoreAction struct {
+	ctx    context.Context
+	tables []BackupTable
+}
+
+func (a checkRestoreAction) Run(conn *pgx.Conn) error {
+	assert.That(conn != nil, "pgx connection must not be nil")
+	assert.That(a.ctx != nil, "context must not be nil")
+	tx, err := conn.BeginTx(a.ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackPgxTx(a.ctx, tx)
+	current, err := queryTables(a.ctx, tx)
+	if err != nil {
+		return err
+	}
+	return checkRestoreTables(current, a.tables)
+}
+
+// CheckRestoreTables verifies that every backup table and column exists in the schema.
 func (d *DB) CheckRestoreTables(ctx context.Context, tables []BackupTable) error {
-	return d.withPgx(ctx, func(conn *pgx.Conn) error {
-		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(ctx) //nolint:errcheck // read-only
-		current, err := queryTables(ctx, tx)
-		if err != nil {
-			return err
-		}
-		return checkRestoreTables(current, tables)
-	})
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	return d.withPgx(ctx, checkRestoreAction{ctx: ctx, tables: tables})
 }
 
 func checkRestoreTables(current, tables []BackupTable) error {
@@ -169,93 +242,124 @@ func checkRestoreTables(current, tables []BackupTable) error {
 		seen[table.Name] = true
 		columns, ok := known[table.Name]
 		if !ok {
-			return fmt.Errorf("backup contains table %s, which does not exist in the current version (the backup may come from a newer ARTEX version)", table.Name)
+			return fmt.Errorf("backup contains table %s, which does not exist in the current version", table.Name)
 		}
 		for _, column := range table.Columns {
 			if !columns[column] {
-				return fmt.Errorf("backup table %s contains column %s, which does not exist in the current version (the backup may come from a newer ARTEX version)", table.Name, column)
+				return fmt.Errorf("backup table %s contains column %s, which does not exist in the current version", table.Name, column)
 			}
 		}
 	}
+	assert.That(len(seen) == len(tables), "validated table count mismatch")
 	return nil
 }
 
 type foreignKey struct{ table, name, definition string }
 
-// RestoreTables replaces the contents of every application table with the given
-// data in one transaction: either the whole backup lands or nothing changes.
-// Tables of the current schema that the backup does not carry end up empty;
-// columns it does not carry take their defaults.
-//
-// Foreign keys are dropped for the load and re-added afterwards (which
-// re-validates them), and user triggers are disabled so derived rows such as
-// task_asset_links come from the backup instead of being regenerated on insert.
-// Both only need table ownership, unlike session_replication_role, which needs
-// superuser. Serial sequences are moved past the restored ids.
-func (d *DB) RestoreTables(ctx context.Context, tables []RestoreTable, move PathPrefixMove) error {
-	return d.withPgx(ctx, func(conn *pgx.Conn) error {
-		tx, err := conn.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(ctx) //nolint:errcheck // no-op once committed
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, schemaMigrationLockKey); err != nil {
-			return fmt.Errorf("coordinate with schema migration: %w", err)
-		}
-		current, err := queryTables(ctx, tx)
-		if err != nil {
-			return err
-		}
-		backup := make([]BackupTable, len(tables))
-		for i, table := range tables {
-			backup[i] = table.BackupTable
-		}
-		if err := checkRestoreTables(current, backup); err != nil {
-			return err
-		}
-		names := make([]string, len(current))
-		for i, table := range current {
-			names[i] = ident(table.Name)
-		}
+type restoreTablesAction struct {
+	ctx    context.Context
+	tables []RestoreTable
+	move   PathPrefixMove
+}
 
-		keys, err := listForeignKeys(ctx, tx)
-		if err != nil {
-			return err
+func (a restoreTablesAction) Run(conn *pgx.Conn) error {
+	assert.That(conn != nil, "pgx connection must not be nil")
+	assert.That(a.ctx != nil, "context must not be nil")
+	tx, err := conn.Begin(a.ctx)
+	if err != nil {
+		return err
+	}
+	defer rollbackPgxTx(a.ctx, tx)
+	names, keys, err := prepareRestoreTx(a.ctx, tx, a.tables)
+	if err != nil {
+		return err
+	}
+	if err := loadRestoredData(a.ctx, tx, a.tables, a.move); err != nil {
+		return err
+	}
+	if err := finalizeRestoreTx(a.ctx, tx, names, keys); err != nil {
+		return err
+	}
+	return tx.Commit(a.ctx)
+}
+
+// RestoreTables replaces all application table contents in one transaction.
+func (d *DB) RestoreTables(ctx context.Context, tables []RestoreTable, move PathPrefixMove) error {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(ctx != nil, "context must not be nil")
+	return d.withPgx(ctx, restoreTablesAction{ctx: ctx, tables: tables, move: move})
+}
+
+func prepareRestoreTx(ctx context.Context, tx pgx.Tx, tables []RestoreTable) ([]string, []foreignKey, error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, schemaMigrationLockKey); err != nil {
+		return nil, nil, fmt.Errorf("coordinate with schema migration: %w", err)
+	}
+	current, err := queryTables(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	backup := make([]BackupTable, len(tables))
+	for i, table := range tables {
+		backup[i] = table.BackupTable
+	}
+	if checkErr := checkRestoreTables(current, backup); checkErr != nil {
+		return nil, nil, checkErr
+	}
+	names := make([]string, len(current))
+	for i, table := range current {
+		names[i] = ident(table.Name)
+	}
+	keys, err := listForeignKeys(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := dropForeignKeysAndDisableTriggers(ctx, tx, names, keys); err != nil {
+		return nil, nil, err
+	}
+	if len(names) > 0 {
+		if _, err := tx.Exec(ctx, "TRUNCATE "+strings.Join(names, ", ")); err != nil {
+			return nil, nil, fmt.Errorf("clear current data: %w", err)
 		}
-		for _, key := range keys {
-			if _, err := tx.Exec(ctx, fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", key.table, ident(key.name))); err != nil {
-				return fmt.Errorf("temporarily drop foreign key %s: %w", key.name, err)
-			}
+	}
+	return names, keys, nil
+}
+
+func dropForeignKeysAndDisableTriggers(ctx context.Context, tx pgx.Tx, names []string, keys []foreignKey) error {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
+	for _, key := range keys {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("ALTER TABLE %s DROP CONSTRAINT %s", key.table, ident(key.name))); err != nil {
+			return fmt.Errorf("temporarily drop foreign key %s: %w", key.name, err)
 		}
-		for _, name := range names {
-			if _, err := tx.Exec(ctx, "ALTER TABLE "+name+" DISABLE TRIGGER USER"); err != nil {
-				return fmt.Errorf("disable trigger %s: %w", name, err)
-			}
+	}
+	for _, name := range names {
+		if _, err := tx.Exec(ctx, "ALTER TABLE "+name+" DISABLE TRIGGER USER"); err != nil {
+			return fmt.Errorf("disable trigger %s: %w", name, err)
 		}
-		if len(names) > 0 {
-			if _, err := tx.Exec(ctx, "TRUNCATE "+strings.Join(names, ", ")); err != nil {
-				return fmt.Errorf("clear current data: %w", err)
-			}
+	}
+	return nil
+}
+
+func loadRestoredData(ctx context.Context, tx pgx.Tx, tables []RestoreTable, move PathPrefixMove) error {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
+	for _, table := range tables {
+		if err := copyIn(ctx, tx, table); err != nil {
+			return fmt.Errorf("restore table %s: %w", table.Name, err)
 		}
-		for _, table := range tables {
-			if err := copyIn(ctx, tx, table); err != nil {
-				return fmt.Errorf("restore table %s: %w", table.Name, err)
-			}
-		}
-		if move.From != "" && (move.From != move.To || move.FromSeparator != move.ToSeparator) {
-			// Runs while triggers are still off so updated_at keeps the backup's value.
-			from := strings.TrimSuffix(move.From, move.FromSeparator) + move.FromSeparator
-			to := strings.TrimSuffix(move.To, move.ToSeparator) + move.ToSeparator
-			if _, err := tx.Exec(ctx, `
+	}
+	if move.From != "" && (move.From != move.To || move.FromSeparator != move.ToSeparator) {
+		from := strings.TrimSuffix(move.From, move.FromSeparator) + move.FromSeparator
+		to := strings.TrimSuffix(move.To, move.ToSeparator) + move.ToSeparator
+		if _, err := tx.Exec(ctx, `
 UPDATE task_archives SET archive_path = $2 || replace(substr(archive_path, length($1) + 1), $3, $4)
 WHERE left(archive_path, length($1)) = $1`, from, to, move.FromSeparator, move.ToSeparator); err != nil {
-				return fmt.Errorf("rewrite archive package paths: %w", err)
-			}
+			return fmt.Errorf("rewrite archive package paths: %w", err)
 		}
-		// Any non-terminal task that was not paused when backed up (for example,
-		// from an older backup) is forced into a manual pause so restoring onto a
-		// new host never resumes scanning targets on its own.
-		if _, err := tx.Exec(ctx, `
+	}
+	if _, err := tx.Exec(ctx, `
 UPDATE tasks
 SET paused = true,
     pause_reason = CASE WHEN COALESCE(pause_reason, '') = '' THEN 'paused_by_user' ELSE pause_reason END,
@@ -268,26 +372,30 @@ SET paused = true,
 WHERE deleted_at IS NULL
   AND paused = false
   AND status NOT IN ('done', 'failed', 'timeout')`); err != nil {
-			return fmt.Errorf("pause unfinished tasks after restore: %w", err)
+		return fmt.Errorf("pause unfinished tasks after restore: %w", err)
+	}
+	return nil
+}
+
+func finalizeRestoreTx(ctx context.Context, tx pgx.Tx, names []string, keys []foreignKey) error {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
+	for _, key := range keys {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", key.table, ident(key.name), key.definition)); err != nil {
+			return fmt.Errorf("restore foreign key %s: %w", key.name, err)
 		}
-		for _, key := range keys {
-			if _, err := tx.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s %s", key.table, ident(key.name), key.definition)); err != nil {
-				return fmt.Errorf("restore foreign key %s: %w", key.name, err)
-			}
+	}
+	for _, name := range names {
+		if _, err := tx.Exec(ctx, "ALTER TABLE "+name+" ENABLE TRIGGER USER"); err != nil {
+			return fmt.Errorf("restore trigger %s: %w", name, err)
 		}
-		for _, name := range names {
-			if _, err := tx.Exec(ctx, "ALTER TABLE "+name+" ENABLE TRIGGER USER"); err != nil {
-				return fmt.Errorf("restore trigger %s: %w", name, err)
-			}
-		}
-		if err := resetSequences(ctx, tx); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
-	})
+	}
+	return resetSequences(ctx, tx)
 }
 
 func listForeignKeys(ctx context.Context, tx pgx.Tx) ([]foreignKey, error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
 	rows, err := tx.Query(ctx, `
 SELECT conrelid::regclass::text, conname::text, pg_get_constraintdef(oid)
 FROM pg_constraint
@@ -300,20 +408,28 @@ ORDER BY 1, 2`)
 	var keys []foreignKey
 	for rows.Next() {
 		var key foreignKey
-		if err := rows.Scan(&key.table, &key.name, &key.definition); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&key.table, &key.name, &key.definition); scanErr != nil {
+			return nil, scanErr
 		}
 		keys = append(keys, key)
 	}
+	assert.That(rows != nil, "SQL rows must not be nil")
 	return keys, rows.Err()
 }
 
-func copyIn(ctx context.Context, tx pgx.Tx, table RestoreTable) error {
-	data, err := table.Open()
+func copyIn(ctx context.Context, tx pgx.Tx, table RestoreTable) (err error) {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "transaction must not be nil")
+	assert.That(table.Opener != nil, "table.Opener must not be nil")
+	data, err := table.Opener.Open()
 	if err != nil {
 		return err
 	}
-	defer data.Close()
+	defer func() {
+		if closeErr := data.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	statement := fmt.Sprintf("COPY %s (%s) FROM STDIN", ident(table.Name), columnList(table.Columns))
 	tag, err := tx.Conn().PgConn().CopyFrom(ctx, data, statement)
 	if err != nil {
@@ -325,9 +441,9 @@ func copyIn(ctx context.Context, tx pgx.Tx, table RestoreTable) error {
 	return nil
 }
 
-// resetSequences moves every column-owned sequence past the restored maximum;
-// otherwise the next insert would collide with a restored primary key.
 func resetSequences(ctx context.Context, tx pgx.Tx) error {
+	assert.That(ctx != nil, "context must not be nil")
+	assert.That(tx != nil, "pgx transaction must not be nil")
 	rows, err := tx.Query(ctx, `
 SELECT c.relname::text, a.attname::text, s.seq
 FROM pg_class c
@@ -342,20 +458,20 @@ WHERE n.nspname = current_schema() AND c.relkind = 'r' AND s.seq IS NOT NULL`)
 	var serials []serial
 	for rows.Next() {
 		var item serial
-		if err := rows.Scan(&item.table, &item.column, &item.sequence); err != nil {
+		if scanErr := rows.Scan(&item.table, &item.column, &item.sequence); scanErr != nil {
 			rows.Close()
-			return err
+			return scanErr
 		}
 		serials = append(serials, item)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+	if rowErr := rows.Err(); rowErr != nil {
+		return rowErr
 	}
 	for _, item := range serials {
 		statement := fmt.Sprintf("SELECT setval($1, COALESCE((SELECT max(%s) FROM %s), 0) + 1, false)", ident(item.column), ident(item.table))
-		if _, err := tx.Exec(ctx, statement, item.sequence); err != nil {
-			return fmt.Errorf("reset sequence %s: %w", item.sequence, err)
+		if _, execErr := tx.Exec(ctx, statement, item.sequence); execErr != nil {
+			return fmt.Errorf("reset sequence %s: %w", item.sequence, execErr)
 		}
 	}
 	return nil

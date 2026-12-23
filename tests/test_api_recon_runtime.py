@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(os.environ.get('ARTEX_TEST_SOURCE', str(Path(__file__).resolve().parents[1])))
+ROOT = Path(os.environ.get('LANTERN_TEST_SOURCE', str(Path(__file__).resolve().parents[1])))
 NODE = shutil.which('node')
 HELPER = ROOT / 'skills/api-recon/scripts/ensure-runtime.sh'
 
@@ -15,7 +15,7 @@ HELPER = ROOT / 'skills/api-recon/scripts/ensure-runtime.sh'
 @unittest.skipUnless(NODE, 'Node is required for runtime resolution tests')
 class RuntimePreflightTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix='artex-runtime-preflight-')
+        self.tmp = tempfile.TemporaryDirectory(prefix='lantern-runtime-preflight-')
         self.root = Path(self.tmp.name)
         self.trusted = self.root / 'trusted/puppeteer-core'
         self.trusted.mkdir(parents=True)
@@ -39,7 +39,7 @@ printf '%s\\n' 'module.exports={fixture:true}' > node_modules/puppeteer-core/ind
     def run_helper(self, module=None, install_fail=False):
         env = self.env.copy()
         if module is not None:
-            env['ARTEX_PUPPETEER_PATH'] = str(module)
+            env['LANTERN_PUPPETEER_PATH'] = str(module)
         if install_fail:
             env['FAIL_INSTALL'] = '1'
         return subprocess.run(['/bin/sh', 'ensure-runtime.sh'], cwd=self.root, env=env, capture_output=True, text=True)

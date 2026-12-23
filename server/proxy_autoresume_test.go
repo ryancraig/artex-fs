@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/infrashift/lantern/agent"
 )
 
 func proxyTestManager(t *testing.T) *Manager {
@@ -16,7 +16,7 @@ func proxyTestManager(t *testing.T) *Manager {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
+	t.Cleanup(func() { closeManagerForTest(t, m) })
 	return m
 }
 
@@ -81,19 +81,19 @@ func TestProxyAdmissionRechecksReasonAfterSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	if err := m.ApplyProxyPause(task.ID); err != nil {
 		t.Fatal(err)
 	}
 	s := newAdmissionTestServer(m, nil)
 	s.engine.Pause(task.ID, agent.AbortPausedByProxy)
-	// Simulate a user re-pause winning after proxyReconnectSuccess took its
-	// snapshot but before the admission lock was acquired.
-	if _, err := m.pg.Exec(`UPDATE tasks SET pause_reason='paused_by_user' WHERE id=$1`, task.ID); err != nil {
+	// Simulate a user re-pause that wins the race: it occurs after proxyReconnectSuccess
+	// took its snapshot, but before proxyReconnectSuccess got the lock to admit the task.
+	if _, err := m.pg.ExecContext(t.Context(), `UPDATE tasks SET pause_reason='paused_by_user' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	task.updateLifecycle(func(v *taskLifecycleState) { v.PauseReason = "paused_by_user" })
-	if _, err := s.admitTaskWhenScheduledWithReason(task, "resume", true, false, "paused_by_proxy", true); err == nil {
+	if _, err := s.admitTaskWhenScheduledWithReason(context.Background(), task, "resume", true, false, "paused_by_proxy", true); err == nil {
 		t.Fatal("proxy admission passed after user changed pause reason")
 	}
 	if !s.engine.IsPaused(task.ID) {
@@ -115,16 +115,16 @@ func TestProxyQueuedAdmissionDoesNotResumeEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(holder.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(proxyTask.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, holder.ID)
+		deleteTaskForTest(t, m, proxyTask.ID)
 	}()
-	if err := m.ApplyProxyPause(proxyTask.ID); err != nil {
-		t.Fatal(err)
+	if applyErr := m.ApplyProxyPause(proxyTask.ID); applyErr != nil {
+		t.Fatal(applyErr)
 	}
 	s := newAdmissionTestServer(m, nil)
 	s.engine.started.Store(holder.ID, true)
 	s.engine.Pause(proxyTask.ID, agent.AbortPausedByProxy)
-	queued, err := s.admitTaskWhenScheduledWithReason(proxyTask, "resume", true, false, "paused_by_proxy", true)
+	queued, err := s.admitTaskWhenScheduledWithReason(context.Background(), proxyTask, "resume", true, false, "paused_by_proxy", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,16 +142,16 @@ func TestTerminalStatusClearsProxyReconnectState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	if err := m.ApplyProxyPause(task.ID); err != nil {
-		t.Fatal(err)
+	defer deleteTaskForTest(t, m, task.ID)
+	if applyErr := m.ApplyProxyPause(task.ID); applyErr != nil {
+		t.Fatal(applyErr)
 	}
 	task.updateLifecycle(func(v *taskLifecycleState) {
 		v.ReconnectAttempt, v.ReconnectMax, v.ReconnectNextAt = 2, 5, 123
 		v.ReconnectExhausted, v.ReconnectLastError = true, "proxy down"
 	})
-	if err := m.SetTaskStatus(task.ID, "timeout"); err != nil {
-		t.Fatal(err)
+	if setErr := m.SetTaskStatus(task.ID, "timeout"); setErr != nil {
+		t.Fatal(setErr)
 	}
 	stored, err := m.pg.GetTask(mustTaskID(t, task.ID))
 	if err != nil {
@@ -172,8 +172,8 @@ func TestProxyAdmissionPreservesCalendarOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-	if _, err := m.pg.Exec(`UPDATE tasks SET schedule_paused=true, schedule_manual_until='2099-01-01 00:00:00+00' WHERE id=$1`, task.ID); err != nil {
+	defer deleteTaskForTest(t, m, task.ID)
+	if _, err := m.pg.ExecContext(t.Context(), `UPDATE tasks SET schedule_paused=true, schedule_manual_until='2099-01-01 00:00:00+00' WHERE id=$1`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ApplyProxyPause(task.ID); err != nil {
@@ -181,12 +181,12 @@ func TestProxyAdmissionPreservesCalendarOverride(t *testing.T) {
 	}
 	s := newAdmissionTestServer(m, nil)
 	s.engine.Pause(task.ID, agent.AbortPausedByProxy)
-	if queued, err := s.admitTaskWhenScheduledWithReason(task, "resume", true, false, "paused_by_proxy", true); err != nil || queued {
+	if queued, err := s.admitTaskWhenScheduledWithReason(context.Background(), task, "resume", true, false, "paused_by_proxy", true); err != nil || queued {
 		t.Fatalf("proxy admission queued=%v err=%v", queued, err)
 	}
 	var schedulePaused bool
 	var manualUntil time.Time
-	if err := m.pg.QueryRow(`SELECT schedule_paused, schedule_manual_until FROM tasks WHERE id=$1`, task.ID).Scan(&schedulePaused, &manualUntil); err != nil {
+	if err := m.pg.QueryRowContext(t.Context(), `SELECT schedule_paused, schedule_manual_until FROM tasks WHERE id=$1`, task.ID).Scan(&schedulePaused, &manualUntil); err != nil {
 		t.Fatal(err)
 	}
 	if !schedulePaused || !manualUntil.Equal(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)) {
@@ -200,17 +200,17 @@ func TestProxyReconnectSuccessKeepsCompetingUserPauseBarrier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
-	if _, err := m.ApplyProxyPauseWithCallback(task.ID, func() { s.engine.Pause(task.ID, agent.AbortPausedByProxy) }); err != nil {
+	if _, err := m.ApplyProxyPauseWithCallback(context.Background(), task.ID, func() { s.engine.Pause(task.ID, agent.AbortPausedByProxy) }); err != nil {
 		t.Fatal(err)
 	}
 
 	var pauseErr error
-	s.proxyReconnectSuccessWithHook(func() {
-		_, pauseErr = s.applyTaskControl(task, "pause")
+	s.proxyReconnectSuccessWithHook(context.Background(), func() {
+		_, pauseErr = s.applyTaskControl(context.Background(), task, "pause")
 	})
 	if pauseErr != nil {
 		t.Fatalf("competing user pause failed: %v", pauseErr)
@@ -230,24 +230,24 @@ func TestProxyPauseBarrierInstalledBeforeControlUnlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
 
 	userDone := make(chan error, 1)
-	transitioned, err := m.ApplyProxyPauseWithCallback(task.ID, func() {
+	transitioned, err := m.ApplyProxyPauseWithCallback(context.Background(), task.ID, func() {
 		s.engine.Pause(task.ID, agent.AbortPausedByProxy)
 		if !s.engine.IsPaused(task.ID) {
 			t.Fatal("proxy barrier was not installed in the locked callback")
 		}
 		go func() {
-			_, pauseErr := s.applyTaskControl(task, "pause")
+			_, pauseErr := s.applyTaskControl(context.Background(), task, "pause")
 			userDone <- pauseErr
 		}()
 		select {
-		case <-userDone:
-			t.Fatal("user pause acquired concMu before proxy callback returned")
+		case pauseErr := <-userDone:
+			t.Fatalf("user pause acquired concMu before proxy callback returned (err=%v)", pauseErr)
 		case <-time.After(20 * time.Millisecond):
 		}
 	})
@@ -280,9 +280,9 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.DeleteTask(exhausted.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(userPaused.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(other.ID, DeleteTaskOptions{})
+		deleteTaskForTest(t, m, exhausted.ID)
+		deleteTaskForTest(t, m, userPaused.ID)
+		deleteTaskForTest(t, m, other.ID)
 	}()
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
@@ -290,7 +290,7 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 	if err := m.ApplyProxyPause(exhausted.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ApplyTaskPauseOriginReason(userPaused.ID, "paused_by_user", false); err != nil {
+	if err := m.ApplyTaskPauseOriginReason(context.Background(), userPaused.ID, "paused_by_user", false); err != nil {
 		t.Fatal(err)
 	}
 	exhausted.updateLifecycle(func(v *taskLifecycleState) {
@@ -305,8 +305,8 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 	userBefore := userPaused.lifecycleSnapshot()
 
 	// A no-op proxy pause on an already paused task must not reset either state.
-	s.pauseProxyTask(exhausted.ID, errors.New("another proxy failure"))
-	s.pauseProxyTask(userPaused.ID, errors.New("proxy failure while user paused"))
+	s.pauseProxyTask(context.Background(), exhausted.ID, errors.New("another proxy failure"))
+	s.pauseProxyTask(context.Background(), userPaused.ID, errors.New("proxy failure while user paused"))
 	if got := exhausted.lifecycleSnapshot(); got.ReconnectNextAt != exhaustedBefore.ReconnectNextAt || !got.ReconnectExhausted || got.ReconnectLastError != exhaustedBefore.ReconnectLastError {
 		t.Fatalf("exhausted task was revived: before=%+v after=%+v", exhaustedBefore, got)
 	}
@@ -316,7 +316,7 @@ func TestProxyPauseDoesNotReviveExhaustedOrNonProxyTasks(t *testing.T) {
 
 	// A genuinely new proxy pause of another running task initializes only that
 	// task's reconnect round.
-	s.pauseProxyTask(other.ID, errors.New("new proxy failure"))
+	s.pauseProxyTask(context.Background(), other.ID, errors.New("new proxy failure"))
 	if got := exhausted.lifecycleSnapshot(); got.ReconnectNextAt != exhaustedBefore.ReconnectNextAt || !got.ReconnectExhausted {
 		t.Fatalf("subsequent proxy pause revived exhausted task: %+v", got)
 	}
@@ -331,7 +331,7 @@ func TestProxyReconnectRoundResetsAfterManualResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
@@ -343,14 +343,14 @@ func TestProxyReconnectRoundResetsAfterManualResume(t *testing.T) {
 		v.ReconnectAttempt, v.ReconnectMax, v.ReconnectNextAt = 5, 5, 12345
 		v.ReconnectExhausted, v.ReconnectLastError = true, "proxy exhausted"
 	})
-	if _, err := s.applyTaskControl(task, "resume"); err != nil {
+	if _, err := s.applyTaskControl(context.Background(), task, "resume"); err != nil {
 		t.Fatal(err)
 	}
 	resumed := task.lifecycleSnapshot()
 	if resumed.PauseReason != "" || resumed.ReconnectAttempt != 0 || resumed.ReconnectMax != 0 || resumed.ReconnectNextAt != 0 || resumed.ReconnectExhausted || resumed.ReconnectLastError != "" {
 		t.Fatalf("manual resume retained reconnect state: %+v", resumed)
 	}
-	s.pauseProxyTask(task.ID, errors.New("proxy failed again"))
+	s.pauseProxyTask(context.Background(), task.ID, errors.New("proxy failed again"))
 	paused := task.lifecycleSnapshot()
 	if paused.PauseReason != "paused_by_proxy" || paused.ReconnectAttempt != 0 || paused.ReconnectExhausted {
 		t.Fatalf("new proxy round was not reset: %+v", paused)
@@ -366,11 +366,11 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
-	// Keep the canceled test server from starting its supervisor. The test owns
+	// Do not let the canceled test server start its supervisor. The test owns
 	// the reconnect tick and injects a blocking probe below.
 	s.proxyReconnect.mu.Lock()
 	s.proxyReconnect.wake = make(chan struct{}, 1)
@@ -381,9 +381,9 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	}
 	defer func() {
 		if hadMax {
-			_ = m.pg.SetSetting(settingProxyReconnectMax, oldMax)
+			checkCleanup(t, "restore proxy reconnect setting", m.pg.SetSetting(settingProxyReconnectMax, oldMax))
 		} else {
-			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingProxyReconnectMax)
+			g1CleanupExec(t, m.pg, `DELETE FROM settings WHERE key=$1`, settingProxyReconnectMax)
 		}
 	}()
 	if err := m.pg.SetSetting(settingProxyReconnectMax, "1"); err != nil {
@@ -392,7 +392,7 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	s.proxyProbe = func(context.Context, string, string, []string, time.Duration) egressProbeResult {
 		return egressProbeResult{Error: "initial probe failure"}
 	}
-	s.pauseProxyTask(task.ID, errors.New("initial proxy failure"))
+	s.pauseProxyTask(context.Background(), task.ID, errors.New("initial proxy failure"))
 	task.updateLifecycle(func(v *taskLifecycleState) { v.ReconnectNextAt = 0 })
 	oldRound := task.lifecycleSnapshot().ReconnectGeneration
 	probeStarted := make(chan struct{})
@@ -405,7 +405,7 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	}
 	tickDone := make(chan struct{})
 	go func() {
-		s.proxyReconnectTick()
+		s.proxyReconnectTick(context.Background())
 		close(tickDone)
 	}()
 	select {
@@ -413,10 +413,10 @@ func TestProxyReconnectDropsStaleProbeFailureAfterNewRound(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("reconnect tick did not start its probe")
 	}
-	if _, err := s.applyTaskControl(task, "resume"); err != nil {
+	if _, err := s.applyTaskControl(context.Background(), task, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	s.pauseProxyTask(task.ID, errors.New("new proxy failure"))
+	s.pauseProxyTask(context.Background(), task.ID, errors.New("new proxy failure"))
 	newRound := task.lifecycleSnapshot()
 	if newRound.ReconnectGeneration == oldRound || newRound.ReconnectAttempt != 0 || newRound.ReconnectExhausted {
 		t.Fatalf("new proxy round was not established: old=%d new=%+v", oldRound, newRound)
@@ -439,7 +439,7 @@ func TestProxyReconnectManualSuccessDoesNotAdmitNewRound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
@@ -454,7 +454,7 @@ func TestProxyReconnectManualSuccessDoesNotAdmitNewRound(t *testing.T) {
 		v.ReconnectLastError = "new round still failing"
 	})
 	before := task.lifecycleSnapshot()
-	s.proxyReconnectSuccessWithGuards(guards, nil)
+	s.proxyReconnectSuccessWithGuards(context.Background(), guards, nil)
 	after := task.lifecycleSnapshot()
 	if after.PauseReason != "paused_by_proxy" || !s.engine.IsPaused(task.ID) {
 		t.Fatalf("stale manual success admitted new round: %+v", after)
@@ -470,7 +470,7 @@ func TestProxyReconnectSettingsSuccessGuardsGenerationZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	defer deleteTaskForTest(t, m, task.ID)
 	s := newAdmissionTestServer(m, nil)
 	m.SetTaskControlMutex(&s.concMu)
 	m.globalProxy = "http://proxy.invalid"
@@ -489,7 +489,7 @@ func TestProxyReconnectSettingsSuccessGuardsGenerationZero(t *testing.T) {
 		v.ReconnectLastError = "generation one failure"
 	})
 	before := task.lifecycleSnapshot()
-	s.proxyReconnectSuccessWithGuards(guards, nil)
+	s.proxyReconnectSuccessWithGuards(context.Background(), guards, nil)
 	after := task.lifecycleSnapshot()
 	if after.PauseReason != "paused_by_proxy" || !s.engine.IsPaused(task.ID) {
 		t.Fatalf("generation-zero stale settings success admitted new round: %+v", after)

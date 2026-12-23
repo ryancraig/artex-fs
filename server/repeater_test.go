@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,20 +20,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/infrashift/lantern/traffic"
 )
 
-func repeaterTestSend(t *testing.T, s *Server, payload any) (int, repeaterSendResponse, string) {
+// repeaterTestSend sends payload to the repeater of s. A body that is not
+// JSON gives an empty out; the caller checks the status code and the raw body.
+func repeaterTestSend(t *testing.T, s *Server, payload any) (code int, out repeaterSendResponse, raw string) {
 	t.Helper()
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := httptest.NewRequest(http.MethodPost, "/api/repeater/send", bytes.NewReader(raw))
+	r := newTestRequest(t, http.MethodPost, "/api/repeater/send", bytes.NewReader(mustMarshal(t, payload)))
 	w := httptest.NewRecorder()
 	s.sendRepeater(w, r)
-	var out repeaterSendResponse
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Logf("repeater response is not JSON: %v", err)
+	}
 	return w.Code, out, w.Body.String()
 }
 
@@ -50,7 +50,7 @@ func TestRepeaterRejectsInvalidInput(t *testing.T) {
 		{"unknown method", `{"method":"TRACE","url":"http://example.test/"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodPost, "/api/repeater/send", strings.NewReader(tc.body))
+			r := newTestRequest(t, http.MethodPost, "/api/repeater/send", strings.NewReader(tc.body))
 			w := httptest.NewRecorder()
 			s.sendRepeater(w, r)
 			if w.Code != http.StatusBadRequest {
@@ -90,7 +90,7 @@ func TestRepeaterRejectsLegacyNumericHostsIncludingProxyPath(t *testing.T) {
 		"http://0177.0.0.1/", // octal 127.0.0.1
 		"http://127.1/",      // two-part inet_aton form
 		"http://0x7f000001/", // hexadecimal 127.0.0.1
-		"http://9999999999/", // numeric-looking but invalid
+		"http://9999999999/", // looks numeric but is invalid
 	} {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -102,7 +102,7 @@ func TestRepeaterRejectsLegacyNumericHostsIncludingProxyPath(t *testing.T) {
 	}
 
 	// The check must run before a configured proxy gets a chance to interpret
-	// the legacy spelling and connect to loopback remotely.
+	// the legacy form of the address and connect to loopback remotely.
 	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("proxy received a blocked numeric target")
 	}))
@@ -125,7 +125,7 @@ func TestRepeaterBlockSensitiveDial(t *testing.T) {
 
 func TestRepeaterTransportBlocksSensitiveDial(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "")
-	tr := (&Server{}).repeaterTransport(false, false).(*http.Transport)
+	tr := (&Server{}).repeaterTransport(false, false)
 	defer tr.CloseIdleConnections()
 	if tr.DialContext == nil {
 		t.Fatal("direct transport has no guarded DialContext")
@@ -134,7 +134,7 @@ func TestRepeaterTransportBlocksSensitiveDial(t *testing.T) {
 	defer cancel()
 	conn, err := tr.DialContext(ctx, "tcp", "127.0.0.1:1")
 	if conn != nil {
-		conn.Close()
+		checkCleanup(t, "close connection", conn.Close())
 	}
 	if err == nil || !strings.Contains(err.Error(), "refusing to access local/link-local address 127.0.0.1") {
 		t.Fatalf("dial should fail at the sensitive-address guard, got %v", err)
@@ -147,7 +147,7 @@ func TestRepeaterDirectHTTP2(t *testing.T) {
 		if r.ProtoMajor != 2 {
 			t.Errorf("request protocol=%s, want HTTP/2", r.Proto)
 		}
-		_, _ = io.WriteString(w, "h2 response")
+		writeTestBody(t, w, "h2 response")
 	}))
 	srv.EnableHTTP2 = true
 	srv.TLS = &tls.Config{NextProtos: []string{"h2"}}
@@ -164,17 +164,17 @@ func TestRepeaterDirectHTTP2(t *testing.T) {
 
 func TestRepeaterTLSHandshakeUsesRequestTimeout(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
-	// Scale down the inherited timeout so a slow handshake can be tested
-	// without waiting for the default transport's ten-second deadline.
+	// Scale down the inherited timeout, so the test can use a slow handshake
+	// and does not wait for the ten-second deadline of the default transport.
 	base := http.DefaultTransport
-	short := base.(*http.Transport).Clone()
+	short := g3As[*http.Transport](t, base, "default transport").Clone()
 	short.TLSHandshakeTimeout = 10 * time.Millisecond
 	http.DefaultTransport = short
 	defer func() { http.DefaultTransport = base }()
 	defer short.CloseIdleConnections()
 
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "handshake completed")
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, "handshake completed")
 	}))
 	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 		time.Sleep(100 * time.Millisecond)
@@ -195,42 +195,50 @@ func TestRepeaterClosesIdleConnections(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
 	for _, mode := range []string{"direct", "http2", "global proxy", "recording proxy fallback"} {
 		t.Run(mode, func(t *testing.T) {
-			closed := make(chan struct{}, 1)
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, "response")
-			}))
-			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-				if state == http.StateClosed {
-					closed <- struct{}{}
-				}
-			}
-			if mode == "http2" {
-				srv.EnableHTTP2 = true
-				srv.StartTLS()
-			} else {
-				srv.Start()
-			}
-			defer srv.Close()
-
-			s := &Server{}
-			payload := map[string]any{"url": srv.URL, "use_recording_proxy": false, "insecure_skip_verify": true}
-			if mode == "global proxy" || mode == "recording proxy fallback" {
-				s.m = &Manager{globalProxy: srv.URL}
-				payload["url"] = "http://target.example/"
-				if mode == "recording proxy fallback" {
-					delete(payload, "use_recording_proxy")
-				}
-			}
-			code, out, raw := repeaterTestSend(t, s, payload)
-			if code != http.StatusOK || out.Error != "" || out.Status != http.StatusOK || out.Body != "response" {
-				t.Fatalf("status=%d raw=%s", code, raw)
-			}
-			select {
-			case <-closed:
-			case <-time.After(time.Second):
-				t.Fatal("connection still open after sendRepeater returned")
-			}
+			checkRepeaterClosesIdleConnection(t, mode)
 		})
+	}
+}
+
+// checkRepeaterClosesIdleConnection sends one repeater request in mode and
+// checks that the connection closes after sendRepeater returns.
+func checkRepeaterClosesIdleConnection(t *testing.T, mode string) {
+	t.Helper()
+	closed := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeTestBody(t, w, "response")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	if mode == "http2" {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
+	defer srv.Close()
+
+	s := &Server{}
+	payload := map[string]any{"url": srv.URL, "use_recording_proxy": false, "insecure_skip_verify": true}
+	if mode == "global proxy" || mode == "recording proxy fallback" {
+		s.m = &Manager{globalProxy: srv.URL}
+		s.m.loadFileScope()
+		payload["url"] = "http://target.example/"
+		if mode == "recording proxy fallback" {
+			delete(payload, "use_recording_proxy")
+		}
+	}
+	code, out, raw := repeaterTestSend(t, s, payload)
+	if code != http.StatusOK || out.Error != "" || out.Status != http.StatusOK || out.Body != "response" {
+		t.Fatalf("status=%d raw=%s", code, raw)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("connection still open after sendRepeater returned")
 	}
 }
 
@@ -240,11 +248,14 @@ func TestRepeaterRoundTripHeadersAndBody(t *testing.T) {
 	var gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = *r
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
 		gotBody = string(b)
 		w.Header().Set("X-Echo", "ok")
 		w.WriteHeader(http.StatusCreated)
-		_, _ = io.WriteString(w, "hello")
+		writeTestBody(t, w, "hello")
 	}))
 	defer srv.Close()
 
@@ -278,10 +289,10 @@ func TestRepeaterTruncatesAndHonoursHEAD(t *testing.T) {
 	large := strings.Repeat("x", repeaterMaxBody+1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
-			_, _ = io.WriteString(w, "should-not-be-read")
+			writeTestBody(t, w, "should-not-be-read")
 			return
 		}
-		_, _ = io.WriteString(w, large)
+		writeTestBody(t, w, large)
 	}))
 	defer srv.Close()
 	_, out, _ := repeaterTestSend(t, &Server{}, map[string]any{"url": srv.URL, "use_recording_proxy": false})
@@ -302,7 +313,7 @@ func TestRepeaterBodyTextReplacesBinaryControls(t *testing.T) {
 
 func TestRepeaterRejectsCrossHostRedirect(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "target") }))
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeTestBody(t, w, "target") }))
 	defer target.Close()
 	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
@@ -317,50 +328,64 @@ func TestRepeaterRejectsCrossHostRedirect(t *testing.T) {
 func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	s := &Server{m: &Manager{}}
 	for _, scheme := range []string{"http", "https", "socks5", "socks5h"} {
-		tr := s.httpProxyTransport(httpExec{Proxy: scheme + "://user:pass@127.0.0.1:1080"})
-		if tr == nil || tr.Proxy == nil {
-			t.Fatalf("%s proxy transport not configured: %#v", scheme, tr)
-		}
-		proxyURL, err := tr.Proxy(httptest.NewRequest(http.MethodGet, "https://target.example/", nil))
-		if err != nil || proxyURL == nil || proxyURL.Scheme != scheme || proxyURL.Host != "127.0.0.1:1080" {
-			t.Fatalf("%s proxy URL = %#v, err=%v", scheme, proxyURL, err)
-		}
-		if user := proxyURL.User; user == nil || user.Username() != "user" {
-			t.Fatalf("%s proxy credentials missing: %v", scheme, proxyURL.User)
-		}
-		password, ok := proxyURL.User.Password()
-		if !ok || password != "pass" {
-			t.Fatalf("%s proxy password missing: %q (ok=%v)", scheme, password, ok)
-		}
+		checkRepeaterProxyScheme(t, s, scheme)
 	}
 
 	// With capture disabled, the recording-proxy option must preserve the
-	// configured global proxy URL instead of treating it as a host:port.
+	// configured global proxy URL. It must not use the URL as a host:port.
 	s.m.globalProxy = "socks5://user:pass@127.0.0.1:1080"
 	tr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 	if tr == nil || tr.Proxy == nil {
 		t.Fatal("global SOCKS5 proxy was not configured")
 	}
-	proxyURL, err := tr.Proxy(httptest.NewRequest(http.MethodGet, "https://target.example/", nil))
+	proxyURL, err := tr.Proxy(newTestRequest(t, http.MethodGet, "https://target.example/", http.NoBody))
 	if err != nil || proxyURL == nil || proxyURL.Scheme != "socks5" {
 		t.Fatalf("global proxy URL = %#v, err=%v", proxyURL, err)
 	}
 
+	checkRepeaterRecordingProxyTransport(t, s)
+}
+
+// checkRepeaterProxyScheme checks the proxy transport of s for a proxy URL
+// with scheme and with credentials.
+func checkRepeaterProxyScheme(t *testing.T, s *Server, scheme string) {
+	t.Helper()
+	tr := s.httpProxyTransport(httpExec{Proxy: scheme + "://user:pass@127.0.0.1:1080"})
+	if tr == nil || tr.Proxy == nil {
+		t.Fatalf("%s proxy transport not configured: %#v", scheme, tr)
+	}
+	proxyURL, err := tr.Proxy(newTestRequest(t, http.MethodGet, "https://target.example/", http.NoBody))
+	if err != nil || proxyURL == nil || proxyURL.Scheme != scheme || proxyURL.Host != "127.0.0.1:1080" {
+		t.Fatalf("%s proxy URL = %#v, err=%v", scheme, proxyURL, err)
+	}
+	if user := proxyURL.User; user == nil || user.Username() != "user" {
+		t.Fatalf("%s proxy credentials missing: %v", scheme, proxyURL.User)
+	}
+	password, ok := proxyURL.User.Password()
+	if !ok || password != "pass" {
+		t.Fatalf("%s proxy password missing: %q (ok=%v)", scheme, password, ok)
+	}
+}
+
+// checkRepeaterRecordingProxyTransport turns on capture for s and checks the
+// proxy URL and the CA of the recording proxy transport.
+func checkRepeaterRecordingProxyTransport(t *testing.T, s *Server) {
+	t.Helper()
 	// Capture mode supplies a complete HTTP URL from Traffic.ProxyAddr. The
-	// helper must preserve that scheme and host rather than prefixing http:// a
+	// helper must keep that scheme and host. It must not add http:// a
 	// second time.
 	captured, err := traffic.Open(t.TempDir(), "127.0.0.1:18788")
 	if err != nil {
 		t.Fatalf("traffic.Open: %v", err)
 	}
-	defer captured.Close()
+	defer func() { checkCleanup(t, "close traffic", captured.Close()) }()
 	s.m.traffic = captured
 	s.m.trafficOn = true
-	tr = s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	tr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 	if tr == nil || tr.Proxy == nil {
 		t.Fatal("recording proxy was not configured")
 	}
-	proxyURL, err = tr.Proxy(httptest.NewRequest(http.MethodGet, "https://target.example/", nil))
+	proxyURL, err := tr.Proxy(newTestRequest(t, http.MethodGet, "https://target.example/", http.NoBody))
 	if err != nil || proxyURL == nil || proxyURL.Scheme != "http" || proxyURL.Host != "127.0.0.1:18788" {
 		t.Fatalf("recording proxy URL = %#v, err=%v", proxyURL, err)
 	}
@@ -368,7 +393,7 @@ func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	if caFile == "" {
 		t.Fatal("recording proxy CA path is empty")
 	}
-	caPEM, err := os.ReadFile(caFile)
+	caPEM, err := os.ReadFile(caFile) //nolint:gosec // traffic.Open wrote this CA file under t.TempDir().
 	if err != nil {
 		t.Fatalf("read recording proxy CA: %v", err)
 	}
@@ -379,7 +404,7 @@ func TestRepeaterProxyTransportConstruction(t *testing.T) {
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil || !tr.TLSClientConfig.RootCAs.Equal(wantRoots) {
 		t.Fatal("recording proxy CA was not loaded into transport RootCAs")
 	}
-	if s.repeaterTransport(true, false).(*http.Transport).ForceAttemptHTTP2 {
+	if s.repeaterTransport(true, false).ForceAttemptHTTP2 {
 		t.Fatal("recording proxy transport must not force HTTP/2")
 	}
 }
@@ -407,7 +432,7 @@ func TestRepeaterRedactProxyCredentials(t *testing.T) {
 func TestRepeaterHonorsExplicitHTTPVersion(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, r.Proto)
+		writeTestBody(t, w, r.Proto)
 	}))
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
@@ -429,9 +454,9 @@ func TestRepeaterHonorsExplicitHTTPVersion(t *testing.T) {
 	}
 }
 
-func TestRepeaterExplicitHTTP2Cleartext(t *testing.T) {
+func TestRepeaterExplicitHTTP2Clelanternt(t *testing.T) {
 	t.Setenv(repeaterAllowLocalEnv, "1")
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Proto) }))
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeTestBody(t, w, r.Proto) }))
 	srv.Config.Protocols = new(http.Protocols)
 	srv.Config.Protocols.SetUnencryptedHTTP2(true)
 	srv.Start()
@@ -442,39 +467,52 @@ func TestRepeaterExplicitHTTP2Cleartext(t *testing.T) {
 	}
 }
 
-func startRawWireCaptureServer(t *testing.T) (string, <-chan string) {
+// startRawWireCaptureServer starts a TCP server that sends the request line
+// of each HTTP request to lines and answers "ok".
+func startRawWireCaptureServer(t *testing.T) (addr string, lines <-chan string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
-	lines := make(chan string, 16)
+	t.Cleanup(func() { checkCleanup(t, "close listener", ln.Close()) })
+	out := make(chan string, 16)
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				r := bufio.NewReader(c)
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return
-				}
-				for {
-					h, err := r.ReadString('\n')
-					if err != nil || h == "\r\n" || h == "\n" {
-						break
-					}
-				}
-				lines <- strings.TrimRight(line, "\r\n")
-				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
-			}(conn)
+			go serveRawWireCapture(conn, out)
 		}
 	}()
-	return ln.Addr().String(), lines
+	return ln.Addr().String(), out
+}
+
+// serveRawWireCapture reads one request from c, sends its request line to
+// lines and answers "ok". It can run after the test ends, so it writes its
+// errors to the standard log and not to the test log.
+func serveRawWireCapture(c net.Conn, lines chan<- string) {
+	defer func() {
+		if err := c.Close(); err != nil {
+			log.Printf("raw wire capture: close: %v", err)
+		}
+	}()
+	r := bufio.NewReader(c)
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return
+	}
+	for {
+		h, err := r.ReadString('\n')
+		if err != nil || h == "\r\n" || h == "\n" {
+			break
+		}
+	}
+	lines <- strings.TrimRight(line, "\r\n")
+	if _, err := c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")); err != nil {
+		log.Printf("raw wire capture: write: %v", err)
+	}
 }
 
 func TestRepeaterPreservesRawRequestTarget(t *testing.T) {
@@ -494,54 +532,27 @@ func TestRepeaterPreservesRawRequestTarget(t *testing.T) {
 	for _, target := range cases {
 		t.Run("h1-direct/"+target, func(t *testing.T) {
 			rawURL := "http://" + addr + target
-			code, out, body := repeaterTestSend(t, &Server{}, map[string]any{
-				"method": "GET", "url": rawURL, "use_recording_proxy": false,
-			})
-			if code != http.StatusOK || out.Error != "" || out.Status != http.StatusOK {
-				t.Fatalf("status=%d out=%+v body=%s", code, out, body)
-			}
+			out := checkRepeaterRawTarget(t, &Server{}, rawURL, wireLines, "GET "+target+" HTTP/1.1", "wire")
 			if out.URL != rawURL {
 				t.Fatalf("response url=%q want %q", out.URL, rawURL)
-			}
-			select {
-			case got := <-wireLines:
-				want := "GET " + target + " HTTP/1.1"
-				if got != want {
-					t.Fatalf("wire request line=%q want %q", got, want)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for wire request line")
 			}
 		})
 	}
 
-	// Plain HTTP through an HTTP proxy must retain proxy-form absolute URI for both normal and opaque raw paths.
+	// Plain HTTP through an HTTP proxy must keep proxy-form absolute URI for both normal and opaque raw paths.
 	proxyAddr, proxyLines := startRawWireCaptureServer(t)
 	proxiedServer := &Server{m: &Manager{globalProxy: "http://" + proxyAddr}}
+	proxiedServer.m.loadFileScope()
 	for _, target := range []string{"/item?id=1'", "/a\\b?id=1'"} {
 		t.Run("h1-proxy/"+target, func(t *testing.T) {
 			rawURL := "http://target.example" + target
-			code, out, body := repeaterTestSend(t, proxiedServer, map[string]any{
-				"method": "GET", "url": rawURL, "use_recording_proxy": false,
-			})
-			if code != http.StatusOK || out.Error != "" || out.Status != http.StatusOK {
-				t.Fatalf("status=%d out=%+v body=%s", code, out, body)
-			}
-			select {
-			case got := <-proxyLines:
-				want := "GET " + rawURL + " HTTP/1.1"
-				if got != want {
-					t.Fatalf("proxy request line=%q want %q", got, want)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("timed out waiting for proxy request line")
-			}
+			checkRepeaterRawTarget(t, proxiedServer, rawURL, proxyLines, "GET "+rawURL+" HTTP/1.1", "proxy")
 		})
 	}
 
 	// HTTP/2 must also preserve raw query and path targets verbatim.
 	h2srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, r.RequestURI)
+		writeTestBody(t, w, r.RequestURI)
 	}))
 	h2srv.EnableHTTP2 = true
 	h2srv.TLS = &tls.Config{NextProtos: []string{"h2"}}
@@ -559,6 +570,27 @@ func TestRepeaterPreservesRawRequestTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// checkRepeaterRawTarget sends a GET of rawURL through s and checks that the
+// next line on lines is want. kind names the line in the failure messages.
+func checkRepeaterRawTarget(t *testing.T, s *Server, rawURL string, lines <-chan string, want, kind string) repeaterSendResponse {
+	t.Helper()
+	code, out, body := repeaterTestSend(t, s, map[string]any{
+		"method": "GET", "url": rawURL, "use_recording_proxy": false,
+	})
+	if code != http.StatusOK || out.Error != "" || out.Status != http.StatusOK {
+		t.Fatalf("status=%d out=%+v body=%s", code, out, body)
+	}
+	select {
+	case got := <-lines:
+		if got != want {
+			t.Fatalf("%s request line=%q want %q", kind, got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for %s request line", kind)
+	}
+	return out
 }
 
 func TestRepeaterRawURLValidationAndSSRFGuard(t *testing.T) {

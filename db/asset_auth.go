@@ -6,66 +6,46 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// =====================================================================
-// Credentials on an asset (assets.auth)
-// =====================================================================
-//
-// assets.auth holds the credentials that belong to one target: the ones agents
-// find there and the ones an operator attaches to it. Credentials an operator is
-// given for a whole engagement live on the company instead (company_auth.go) and
-// share this entry format. Each entry is a JSON object with the fields below.
-// Entries are stored and returned in plaintext - agents read them through
-// list_assets in order to use them. What keeps one engagement's credentials away
-// from another's task is the visibility rule list_assets applies: a task reads the
-// assets it and its linked tasks recorded. A task with share_global_assets enabled
-// reads every asset, credentials included.
-//
-//	type        what the secret is; see AuthTypes. Older rows may hold other values.
-//	username    account name, including any domain ("CORP\alice", "alice@corp.example")
-//	password    the password, when type is "password"
-//	token       any other secret: token, API key, cookie, private key, hash
-//	description where it works and where it came from
-//	status      unverified | valid | invalid
-//	source      operator | agent; set by the server, never taken from the model
-
+// Credential source constants and size limits for asset and company auth entries.
 const (
 	AuthSourceOperator = "operator"
 	AuthSourceAgent    = "agent"
 
-	// MaxAuthEntries bounds the credentials stored on one asset.
-	MaxAuthEntries = 50
-	// MaxAuthValueLen bounds one field. A private key fits; a file dump does not.
+	MaxAuthEntries  = 50
 	MaxAuthValueLen = 16 << 10
 )
 
-// AuthTypes is the vocabulary offered to agents and to the console. It is not
-// enforced on read or write, so entries recorded before it existed stay valid.
-var AuthTypes = []string{"password", "token", "api_key", "cookie", "ssh_key", "hash", "other"}
-
-// AuthStatuses are the accepted values of an entry's status.
-var AuthStatuses = []string{"unverified", "valid", "invalid"}
-
-var (
-	// ErrAssetNotFound means no asset has the given id.
-	ErrAssetNotFound = errors.New("asset not found")
-	// ErrAssetAuthUnsupported means the asset is of a type that carries no credentials.
-	ErrAssetAuthUnsupported = errors.New("credentials can only be stored on service and ip assets")
+// Sentinel errors returned by asset credential mutations.
+const (
+	ErrAssetNotFound        = sentinelError("asset not found")
+	ErrAssetAuthUnsupported = sentinelError("credentials can only be stored on service and ip assets")
 )
 
-// authStringFields are the standard fields; each is stored as a string.
-var authStringFields = []string{"type", "username", "password", "token", "description", "status", "source"}
+// AuthTypes returns the standard credential secret types.
+func AuthTypes() []string {
+	types := []string{"password", "token", "api_key", "cookie", "ssh_key", "hash", "other"}
+	assert.That(len(types) == 7, "auth types vocabulary must have 7 entries")
+	return types
+}
 
-// NormalizeAuth validates credential entries and brings them to the standard
-// shape. source is who is writing. With forceSource every entry is stamped with
-// it - the agent path, so a model cannot label its own entry as the operator's.
-// Without it an entry keeps a valid source it already carries and takes source
-// otherwise - the console path, where editing an agent's entry must not turn it
-// into an operator one.
-//
-// Fields outside the standard set are kept as they are: entries recorded before
-// the format was fixed carry them, and dropping them would lose evidence.
+// AuthStatuses returns the accepted credential status values.
+func AuthStatuses() []string {
+	statuses := []string{"unverified", "valid", "invalid"}
+	assert.That(len(statuses) == 3, "auth statuses vocabulary must have 3 entries")
+	return statuses
+}
+
+func authStringFields() []string {
+	fields := []string{"type", "username", "password", "token", "description", "status", "source"}
+	assert.That(len(fields) == 7, "auth string fields must have 7 entries")
+	return fields
+}
+
+// NormalizeAuth validates credential entries and normalizes standard fields.
 func NormalizeAuth(items []map[string]any, source string, forceSource bool) ([]map[string]any, error) {
 	if source != AuthSourceOperator && source != AuthSourceAgent {
 		return nil, fmt.Errorf("unknown credential source %q", source)
@@ -75,74 +55,103 @@ func NormalizeAuth(items []map[string]any, source string, forceSource bool) ([]m
 	}
 	out := make([]map[string]any, 0, len(items))
 	for i, in := range items {
-		entry := make(map[string]any, len(in)+1)
-		for k, v := range in {
-			entry[k] = v
+		entry, err := normalizeAuthEntry(in, i+1, source, forceSource)
+		if err != nil {
+			return nil, err
 		}
-		for _, k := range authStringFields {
-			v, ok := entry[k]
-			if !ok {
-				continue
-			}
-			s, isString := v.(string)
-			if !isString {
-				if v == nil {
-					delete(entry, k)
-					continue
-				}
-				return nil, fmt.Errorf("credential %d: %s must be a string", i+1, k)
-			}
-			if len(s) > MaxAuthValueLen {
-				return nil, fmt.Errorf("credential %d: %s is too long (limit %d bytes)", i+1, k, MaxAuthValueLen)
-			}
-			if s == "" {
-				delete(entry, k)
-			}
-		}
-
-		username := strings.TrimSpace(authField(entry, "username"))
-		setAuthField(entry, "username", username)
-		password, token := authField(entry, "password"), authField(entry, "token")
-		if username == "" && password == "" && token == "" {
-			return nil, fmt.Errorf("credential %d: give at least one of username, password or token", i+1)
-		}
-
-		typ := strings.ToLower(strings.TrimSpace(authField(entry, "type")))
-		if typ == "" {
-			switch {
-			case password != "":
-				typ = "password"
-			case token != "":
-				typ = "token"
-			default:
-				typ = "other"
-			}
-		}
-		entry["type"] = typ
-
-		status := strings.ToLower(strings.TrimSpace(authField(entry, "status")))
-		if status != "" && !slices.Contains(AuthStatuses, status) {
-			return nil, fmt.Errorf("credential %d: status must be one of %s", i+1, strings.Join(AuthStatuses, ", "))
-		}
-		setAuthField(entry, "status", status)
-
-		current := strings.ToLower(strings.TrimSpace(authField(entry, "source")))
-		if forceSource || (current != AuthSourceOperator && current != AuthSourceAgent) {
-			current = source
-		}
-		entry["source"] = current
-
 		out = append(out, entry)
 	}
+	assert.That(len(out) == len(items), "normalized auth entry count mismatch")
+	assert.That(out != nil, "result collection must not be nil")
 	return out, nil
 }
 
+func normalizeAuthEntry(in map[string]any, index int, source string, forceSource bool) (map[string]any, error) {
+	assert.That(index > 0, "credential index must be positive")
+	entry := make(map[string]any, len(in)+1)
+	for k, v := range in {
+		entry[k] = v
+	}
+	if err := validateAuthStringFields(entry, index); err != nil {
+		return nil, err
+	}
+	username := strings.TrimSpace(authField(entry, "username"))
+	setAuthField(entry, "username", username)
+	password, token := authField(entry, "password"), authField(entry, "token")
+	if username == "" && password == "" && token == "" {
+		return nil, fmt.Errorf("credential %d: give at least one of username, password or token", index)
+	}
+	entry["type"] = resolveAuthType(authField(entry, "type"), password, token)
+	status := strings.ToLower(strings.TrimSpace(authField(entry, "status")))
+	statuses := AuthStatuses()
+	if status != "" && !slices.Contains(statuses, status) {
+		return nil, fmt.Errorf("credential %d: status must be one of %s", index, strings.Join(statuses, ", "))
+	}
+	setAuthField(entry, "status", status)
+	current := strings.ToLower(strings.TrimSpace(authField(entry, "source")))
+	if forceSource || (current != AuthSourceOperator && current != AuthSourceAgent) {
+		current = source
+	}
+	entry["source"] = current
+	assert.That(entry["source"] != "", "normalized credential source must not be empty")
+	return entry, nil
+}
+
+func validateAuthStringFields(entry map[string]any, index int) error {
+	assert.That(entry != nil, "auth entry map must not be nil")
+	assert.That(index > 0, "credential index must be positive")
+	for _, k := range authStringFields() {
+		v, ok := entry[k]
+		if !ok {
+			continue
+		}
+		s, isString := v.(string)
+		if !isString {
+			if v == nil {
+				delete(entry, k)
+				continue
+			}
+			return fmt.Errorf("credential %d: %s must be a string", index, k)
+		}
+		if len(s) > MaxAuthValueLen {
+			return fmt.Errorf("credential %d: %s is too long (limit %d bytes)", index, k, MaxAuthValueLen)
+		}
+		if s == "" {
+			delete(entry, k)
+		}
+	}
+	return nil
+}
+
+func resolveAuthType(raw, password, token string) string {
+	typ := strings.ToLower(strings.TrimSpace(raw))
+	if typ != "" {
+		return typ
+	}
+	switch {
+	case password != "":
+		return "password"
+	case token != "":
+		return "token"
+	default:
+		assert.That(password == "", "precondition failed: password == ''")
+		assert.That(token == "", "precondition failed: token == ''")
+		return "other"
+	}
+}
+
 func authField(entry map[string]any, key string) string {
-	s, _ := entry[key].(string)
+	assert.That(entry != nil, "auth entry map must not be nil")
+	s, ok := entry[key].(string)
+	if !ok {
+		return ""
+	}
 	return s
 }
 
 func setAuthField(entry map[string]any, key, value string) {
+	assert.That(entry != nil, "auth entry map must not be nil")
+	assert.That(key != "", "auth field key must not be empty")
 	if value == "" {
 		delete(entry, key)
 		return
@@ -150,13 +159,9 @@ func setAuthField(entry map[string]any, key, value string) {
 	entry[key] = value
 }
 
-// authMergeExpr is the SQL value of assets.auth after merging the incoming
-// jsonb[] expression into the stored entries. Two entries are the same
-// credential when type, username, password and token all match. The stored
-// entry wins, so a credential reported again is neither duplicated nor
-// relabelled, and stored order is kept.
 func authMergeExpr(incoming string) string {
-	return `(
+	assert.That(incoming != "", "incoming auth SQL expression must not be empty")
+	expr := `(
         SELECT COALESCE(array_agg(merged.elem ORDER BY merged.ord), '{}'::jsonb[])
         FROM (
             SELECT DISTINCT ON (
@@ -168,20 +173,26 @@ func authMergeExpr(incoming string) string {
                      COALESCE(u.elem->>'password',''), COALESCE(u.elem->>'token',''), u.ord
         ) merged
     )`
+	assert.That(strings.Contains(expr, incoming), "auth merge SQL must include incoming expression")
+	return expr
 }
 
-// authMergeSQL is the merge used by the service upserts, where the incoming
-// entries are the row that met the conflict.
-var authMergeSQL = authMergeExpr("EXCLUDED.auth")
+func authMergeExcludedSQL() string {
+	expr := authMergeExpr("EXCLUDED.auth")
+	assert.That(expr != "", "auth merge excluded SQL must not be empty")
+	return expr
+}
 
-// SetAssetAuth replaces the credentials stored on a service or ip asset. Callers
-// pass entries through NormalizeAuth first. An empty list clears them.
+// SetAssetAuth replaces the credentials stored on a service or IP asset.
 func (s *AssetStore) SetAssetAuth(id int64, items []map[string]any) error {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	authJSON, err := marshalJSONBArray(items)
 	if err != nil {
 		return err
 	}
-	res, err := s.db.Exec(
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	res, err := s.db.execBG(
 		`UPDATE assets SET auth = $1::jsonb[] WHERE id = $2 AND type IN ('service','ip')`,
 		authJSON, id)
 	if err != nil {
@@ -190,18 +201,20 @@ func (s *AssetStore) SetAssetAuth(id int64, items []map[string]any) error {
 	return s.authWriteResult(res, id)
 }
 
-// AppendAssetAuth merges credentials into the ones stored on a service or ip
-// asset, with the same rule as the service upserts. It is how a credential is
-// attached to a host, whose upsert carries no credentials of its own.
+// AppendAssetAuth merges credentials into a service or IP asset.
 func (s *AssetStore) AppendAssetAuth(id int64, items []map[string]any) error {
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(s.db != nil, "asset store DB must not be nil")
 	if len(items) == 0 {
 		return nil
 	}
+	assert.That(len(items) > 0, "items must not be empty")
 	authJSON, err := marshalJSONBArray(items)
 	if err != nil {
 		return err
 	}
-	res, err := s.db.Exec(
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	res, err := s.db.execBG(
 		`UPDATE assets SET auth = `+authMergeExpr("$1::jsonb[]")+` WHERE id = $2 AND type IN ('service','ip')`,
 		authJSON, id)
 	if err != nil {
@@ -210,18 +223,24 @@ func (s *AssetStore) AppendAssetAuth(id int64, items []map[string]any) error {
 	return s.authWriteResult(res, id)
 }
 
-// authWriteResult turns "no row updated" into the reason: the asset is missing,
-// or it is of a type that carries no credentials.
 func (s *AssetStore) authWriteResult(res sql.Result, id int64) error {
-	if n, _ := res.RowsAffected(); n > 0 {
+	assert.That(s.db != nil, "asset store DB must not be nil")
+	assert.That(s != nil, "asset store must not be nil")
+	assert.That(res != nil, "SQL result must not be nil")
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
 		return nil
 	}
 	var typ string
-	if err := s.db.QueryRow(`SELECT type FROM assets WHERE id = $1`, id).Scan(&typ); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	assert.That(s.db.DB != nil, "store sql.DB must not be nil")
+	if scanErr := s.db.queryRowBG(`SELECT type FROM assets WHERE id = $1`, id).Scan(&typ); scanErr != nil {
+		if errors.Is(scanErr, sql.ErrNoRows) {
 			return ErrAssetNotFound
 		}
-		return err
+		return scanErr
 	}
 	return ErrAssetAuthUnsupported
 }

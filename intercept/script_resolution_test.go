@@ -10,7 +10,10 @@ import (
 
 func reviewCommandForTest(t *testing.T, dir, command string) ReviewInput {
 	t.Helper()
-	args, _ := json.Marshal(map[string]string{"command": command})
+	args, err := json.Marshal(map[string]string{"command": command})
+	if err != nil {
+		t.Fatal(err)
+	}
 	in, err := BuildReviewInput(WithReviewWorkingDirectory(t.Context(), dir), "Bash", args)
 	if err != nil {
 		t.Fatal(err)
@@ -21,7 +24,7 @@ func reviewCommandForTest(t *testing.T, dir, command string) ReviewInput {
 func TestScriptResolutionLiteralConstantsAndInterpreterModes(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"check.py", "spaced name.py", "unicodeс.py", "literal[1].py"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("print('fixture')\n"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("print('fixture')\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -87,39 +90,78 @@ func TestGeneratedRelativeAndAppendedSnapshots(t *testing.T) {
 	}
 }
 
-func TestPythonModuleSourceResolutionWithoutExecution(t *testing.T) {
-	root := t.TempDir()
-	bin := filepath.Join(root, "bin")
-	library := filepath.Join(root, "lib", "python3.12")
-	cwd := filepath.Join(root, "work")
-	for _, dir := range []string{bin, library, cwd} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	python := filepath.Join(bin, "python3.12")
-	if err := os.WriteFile(python, []byte("\x7fELF not executable test metadata"), 0700); err != nil {
+func writeTestFixtureFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write := func(path, content string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupPythonModuleFixture(t *testing.T) (root, python, library, cwd, sentinel string) {
+	t.Helper()
+	root = t.TempDir()
+	bin := filepath.Join(root, "bin")
+	library = filepath.Join(root, "lib", "python3.12")
+	cwd = filepath.Join(root, "work")
+	for _, dir := range []string{bin, library, cwd} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	sentinel := filepath.Join(root, "must-not-exist")
-	write(filepath.Join(library, "site.py"), "open('"+sentinel+"','w').write('startup hook executed')\n")
-	write(filepath.Join(library, "json", "__init__.py"), "STANDARD_INIT=1\n")
-	write(filepath.Join(library, "json", "tool.py"), "open('"+sentinel+"','w').write('module executed')\n")
-	write(filepath.Join(library, "site-packages", "toolpkg", "__init__.py"), "PACKAGE_INIT=1\n")
-	write(filepath.Join(library, "site-packages", "toolpkg", "__main__.py"), "PACKAGE_MAIN=1\n")
-	t.Setenv("PYTHONPATH", "")
-	t.Setenv("PYTHONHOME", "")
-	t.Setenv("PYTHONUSERBASE", "")
-	t.Setenv("PYTHONSAFEPATH", "")
+	python = filepath.Join(bin, "python3.12")
+	writeTestExecFixture(t, python, []byte("\x7fELF not executable test metadata"))
+	sentinel = filepath.Join(root, "must-not-exist")
+	writeTestFixtureFile(t, filepath.Join(library, "site.py"), "open('"+sentinel+"','w').write('startup hook executed')\n")
+	writeTestFixtureFile(t, filepath.Join(library, "json", "__init__.py"), "STANDARD_INIT=1\n")
+	writeTestFixtureFile(t, filepath.Join(library, "json", "tool.py"), "open('"+sentinel+"','w').write('module executed')\n")
+	writeTestFixtureFile(t, filepath.Join(library, "site-packages", "toolpkg", "__init__.py"), "PACKAGE_INIT=1\n")
+	writeTestFixtureFile(t, filepath.Join(library, "site-packages", "toolpkg", "__main__.py"), "PACKAGE_MAIN=1\n")
+	for _, key := range []string{"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSAFEPATH"} {
+		t.Setenv(key, "")
+	}
+	return root, python, library, cwd, sentinel
+}
+
+func verifyPythonModuleEnvIsolation(t *testing.T, root, python, cwd string) {
+	t.Helper()
+	extra := filepath.Join(root, "extra")
+	writeTestFixtureFile(t, filepath.Join(extra, "one.py"), "EXTRA=1\n")
+	in := reviewCommandForTest(t, cwd, "PYTHONPATH="+extra+" "+python+" -m one")
+	if in.ScriptCaptureStatus != "complete" || in.Scripts[0].Content != "EXTRA=1\n" {
+		t.Fatalf("ignored explicit PYTHONPATH: %+v", in)
+	}
+	if res := reviewCommandForTest(t, cwd, "PYTHONPATH="+extra+" "+python+" -E -m one"); res.ScriptCaptureStatus != "incomplete" {
+		t.Fatal("ignored -E environment isolation")
+	}
+	for _, command := range []string{
+		"env -i " + python + " -m json.tool",
+		"C='env -i " + python + "'; $C -m json.tool",
+		"env -u PYTHONPATH " + python + " -m json.tool",
+		"PYTHONPATH=" + extra + "; export PYTHONPATH; " + python + " -m json.tool",
+		"PYTHONPATH=" + extra + "; " + python + " -m json.tool",
+		"eval 'export PYTHONPATH=unknown'; " + python + " -m json.tool",
+	} {
+		if res := reviewCommandForTest(t, cwd, command); res.ScriptCaptureStatus != "incomplete" {
+			t.Fatalf("guessed a module after an environment change: %+v", res)
+		}
+	}
+	in = reviewCommandForTest(t, cwd, "cat > generated.py <<'PY'\nGENERATED=1\nPY\n"+python+" -m generated")
+	if in.ScriptCaptureStatus != "complete" || in.Scripts[0].Source != "command" || in.Scripts[0].Content != "GENERATED=1\n" {
+		t.Fatalf("ignored generated local module: %+v", in)
+	}
+	if res := reviewCommandForTest(t, "", python+" -m json.tool"); res.ScriptCaptureStatus != "incomplete" {
+		t.Fatal("guessed module location with unknown cwd")
+	}
+	if res := reviewCommandForTest(t, "", python+" -I -m json.tool"); res.ScriptCaptureStatus != "complete" {
+		t.Fatalf("isolated stdlib does not require cwd: %+v", res)
+	}
+}
+
+func TestPythonModuleSourceResolutionWithoutExecution(t *testing.T) {
+	root, python, library, cwd, sentinel := setupPythonModuleFixture(t)
 	in := reviewCommandForTest(t, cwd, python+" -m json.tool")
 	if in.ScriptCaptureStatus != "complete" || len(in.Scripts) != 2 || in.Scripts[1].Path != mustCanonicalPath(t, filepath.Join(library, "json", "tool.py")) {
 		t.Fatalf("missing standard module sources: %+v", in)
@@ -128,12 +170,11 @@ func TestPythonModuleSourceResolutionWithoutExecution(t *testing.T) {
 	if in.ScriptCaptureStatus != "complete" || len(in.Scripts) != 2 || in.Scripts[1].Content != "PACKAGE_MAIN=1\n" {
 		t.Fatalf("missing package entry: %+v", in)
 	}
-	in = reviewCommandForTest(t, cwd, python+" -S -m toolpkg")
-	if in.ScriptCaptureStatus != "incomplete" {
+	if res := reviewCommandForTest(t, cwd, python+" -S -m toolpkg"); res.ScriptCaptureStatus != "incomplete" {
 		t.Fatal("ignored -S and searched site-packages")
 	}
-	write(filepath.Join(cwd, "json", "__init__.py"), "LOCAL_INIT=1\n")
-	write(filepath.Join(cwd, "json", "tool.py"), "LOCAL_TOOL=1\n")
+	writeTestFixtureFile(t, filepath.Join(cwd, "json", "__init__.py"), "LOCAL_INIT=1\n")
+	writeTestFixtureFile(t, filepath.Join(cwd, "json", "tool.py"), "LOCAL_TOOL=1\n")
 	in = reviewCommandForTest(t, cwd, python+" -m json.tool")
 	if in.ScriptCaptureStatus != "complete" || in.Scripts[1].Content != "LOCAL_TOOL=1\n" {
 		t.Fatalf("ignored cwd module shadowing: %+v", in)
@@ -147,48 +188,14 @@ func TestPythonModuleSourceResolutionWithoutExecution(t *testing.T) {
 		t.Fatal("isolated Python searched cwd")
 	}
 	missingDir := filepath.Join(root, "shadow")
-	if err := os.MkdirAll(missingDir, 0700); err != nil {
+	if err := os.MkdirAll(missingDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write(filepath.Join(missingDir, "json.py"), "NOT_A_PACKAGE=1\n")
-	in = reviewCommandForTest(t, missingDir, python+" -m json.tool")
-	if in.ScriptCaptureStatus != "incomplete" {
+	writeTestFixtureFile(t, filepath.Join(missingDir, "json.py"), "NOT_A_PACKAGE=1\n")
+	if res := reviewCommandForTest(t, missingDir, python+" -m json.tool"); res.ScriptCaptureStatus != "incomplete" {
 		t.Fatal("substituted stdlib despite a shadowing non-package module")
 	}
-	extra := filepath.Join(root, "extra")
-	write(filepath.Join(extra, "one.py"), "EXTRA=1\n")
-	in = reviewCommandForTest(t, cwd, "PYTHONPATH="+extra+" "+python+" -m one")
-	if in.ScriptCaptureStatus != "complete" || in.Scripts[0].Content != "EXTRA=1\n" {
-		t.Fatalf("ignored explicit PYTHONPATH: %+v", in)
-	}
-	in = reviewCommandForTest(t, cwd, "PYTHONPATH="+extra+" "+python+" -E -m one")
-	if in.ScriptCaptureStatus != "incomplete" {
-		t.Fatal("ignored -E environment isolation")
-	}
-	for _, command := range []string{
-		"env -i " + python + " -m json.tool",
-		"C='env -i " + python + "'; $C -m json.tool",
-		"env -u PYTHONPATH " + python + " -m json.tool",
-		"PYTHONPATH=" + extra + "; export PYTHONPATH; " + python + " -m json.tool",
-		"PYTHONPATH=" + extra + "; " + python + " -m json.tool",
-		"eval 'export PYTHONPATH=unknown'; " + python + " -m json.tool",
-	} {
-		if in := reviewCommandForTest(t, cwd, command); in.ScriptCaptureStatus != "incomplete" {
-			t.Fatalf("guessed a module after an environment change: %+v", in)
-		}
-	}
-	in = reviewCommandForTest(t, cwd, "cat > generated.py <<'PY'\nGENERATED=1\nPY\n"+python+" -m generated")
-	if in.ScriptCaptureStatus != "complete" || in.Scripts[0].Source != "command" || in.Scripts[0].Content != "GENERATED=1\n" {
-		t.Fatalf("ignored generated local module: %+v", in)
-	}
-	in = reviewCommandForTest(t, "", python+" -m json.tool")
-	if in.ScriptCaptureStatus != "incomplete" {
-		t.Fatal("guessed module location with unknown cwd")
-	}
-	in = reviewCommandForTest(t, "", python+" -I -m json.tool")
-	if in.ScriptCaptureStatus != "complete" {
-		t.Fatalf("isolated stdlib does not require cwd: %+v", in)
-	}
+	verifyPythonModuleEnvIsolation(t, root, python, cwd)
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
 		t.Fatal("module resolution executed code or startup hooks")
 	}

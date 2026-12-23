@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -17,21 +16,21 @@ func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("metadata patch", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-	defer func() { _ = m.pg.DeleteTask(taskID) }()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	taskID := mustParseID(t, task.ID)
+	defer func() { checkCleanup(t, "delete task", m.pg.DeleteTask(taskID)) }()
+	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	body, _ := json.Marshal(map[string]any{"name": "  renamed task  ", "pinned": true})
-	req := httptest.NewRequest(http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
+	body := mustMarshal(t, map[string]any{"name": "  renamed task  ", "pinned": true})
+	req := newTestRequest(t, http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -50,8 +49,8 @@ func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 		t.Fatalf("unexpected task patch response: %+v", updated)
 	}
 
-	body, _ = json.Marshal(map[string]any{"name": strings.Repeat("任", maxTaskNameRunes+1)})
-	req = httptest.NewRequest(http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
+	body = mustMarshal(t, map[string]any{"name": strings.Repeat("任", maxTaskNameRunes+1)})
+	req = newTestRequest(t, http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -65,23 +64,23 @@ func TestTaskMetadataPatchGlobalAssetSharing(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("sharing patch", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := strconv.ParseInt(task.ID, 10, 64)
-	defer m.pg.DeleteTask(id)
+	id := mustParseID(t, task.ID)
+	defer func() { checkCleanup(t, "delete task", m.pg.DeleteTask(id)) }()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
 	defer func() { cancel(); s.Close() }()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, enabled := range []bool{true, false} {
-		body, _ := json.Marshal(map[string]any{"share_global_assets": enabled})
-		req := httptest.NewRequest(http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
+		body := mustMarshal(t, map[string]any{"share_global_assets": enabled})
+		req := newTestRequest(t, http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)
@@ -99,7 +98,7 @@ func TestTaskMetadataPatchGlobalAssetSharing(t *testing.T) {
 			t.Fatalf("sharing not propagated: %s %+v %v", rec.Body.String(), saved, err)
 		}
 	}
-	req := httptest.NewRequest(http.MethodPatch, "/api/tasks/"+task.ID, strings.NewReader(`{"share_global_assets":"true"}`))
+	req := newTestRequest(t, http.MethodPatch, "/api/tasks/"+task.ID, strings.NewReader(`{"share_global_assets":"true"}`))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -113,28 +112,28 @@ func TestConversationBatchDeleteReportsMissing(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer closeManagerForTest(t, m)
+	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir(), BuildInfo{})
 	first, err := m.pg.CreateConversation("mainagent", "batch-http-first", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, err := m.pg.CreateConversation("mainagent", "batch-http-second", nil)
 	if err != nil {
-		_ = m.pg.DeleteConversation(first.ID)
+		checkCleanup(t, "delete first conversation", m.pg.DeleteConversation(first.ID))
 		t.Fatal(err)
 	}
 	defer func() {
-		_ = m.pg.DeleteConversation(first.ID)
-		_ = m.pg.DeleteConversation(second.ID)
+		checkCleanup(t, "delete first conversation", m.pg.DeleteConversation(first.ID))
+		checkCleanup(t, "delete second conversation", m.pg.DeleteConversation(second.ID))
 	}()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	missing := int64(1<<62 - 1)
-	body, _ := json.Marshal(map[string]any{"ids": []int64{first.ID, missing, second.ID}})
-	req := httptest.NewRequest(http.MethodPost, "/api/conversations/delete/batch", bytes.NewReader(body))
+	body := mustMarshal(t, map[string]any{"ids": []int64{first.ID, missing, second.ID}})
+	req := newTestRequest(t, http.MethodPost, "/api/conversations/delete/batch", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -165,13 +164,13 @@ func TestTaskMetadataPatchWorkerCount(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("worker count patch", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-	defer func() { _ = m.pg.DeleteTask(taskID) }()
+	taskID := mustParseID(t, task.ID)
+	defer func() { checkCleanup(t, "delete task", m.pg.DeleteTask(taskID)) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx}
@@ -181,50 +180,29 @@ func TestTaskMetadataPatchWorkerCount(t *testing.T) {
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req := newTestRequest(t, method, path, strings.NewReader(body))
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		return rec
-	}
-	assertCounts := func(body []byte, want int) {
-		t.Helper()
-		var dto struct {
-			WorkerCount       int  `json:"worker_count"`
-			WorkerActualCount *int `json:"worker_actual_count"`
-			WorkerTargetCount *int `json:"worker_target_count"`
-		}
-		if err := json.Unmarshal(body, &dto); err != nil {
-			t.Fatal(err)
-		}
-		actual, target := s.engine.WorkerCounts(task)
-		if dto.WorkerCount != want || dto.WorkerActualCount == nil || dto.WorkerTargetCount == nil {
-			t.Fatalf("missing or incorrect worker counts: %s", body)
-		}
-		if *dto.WorkerActualCount != actual || *dto.WorkerTargetCount != target {
-			t.Fatalf("worker counts=%d/%d, engine=%d/%d", *dto.WorkerActualCount, *dto.WorkerTargetCount, actual, target)
-		}
-		if actual != 0 || (want > 0 && target != want) {
-			t.Fatalf("inactive task worker counts=%d/%d, want actual=0 and configured target=%d", actual, target, want)
-		}
 	}
 	for _, count := range []int{1, 50, 0} {
 		rec := request(http.MethodPatch, "/api/tasks/"+task.ID, fmt.Sprintf(`{"worker_count":%d}`, count))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("patch worker_count=%d status=%d body=%s", count, rec.Code, rec.Body.String())
 		}
-		assertCounts(rec.Body.Bytes(), count)
+		assertTaskWorkerCounts(t, s, task, rec.Body.Bytes(), count)
 		if got := task.lifecycleSnapshot().WorkerCount; got != count {
 			t.Fatalf("in-memory worker count=%d, want %d", got, count)
 		}
-		persisted, err := m.pg.GetTask(taskID)
-		if err != nil || persisted == nil || persisted.WorkerCount != count {
-			t.Fatalf("persisted task=%+v err=%v, want worker_count=%d", persisted, err, count)
+		persisted, getErr := m.pg.GetTask(taskID)
+		if getErr != nil || persisted == nil || persisted.WorkerCount != count {
+			t.Fatalf("persisted task=%+v err=%v, want worker_count=%d", persisted, getErr, count)
 		}
 		rec = request(http.MethodGet, "/api/tasks/"+task.ID, "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("get task status=%d body=%s", rec.Code, rec.Body.String())
 		}
-		assertCounts(rec.Body.Bytes(), count)
+		assertTaskWorkerCounts(t, s, task, rec.Body.Bytes(), count)
 	}
 	for _, body := range []string{
 		`{"worker_count":-1,"name":"must not commit"}`,
@@ -247,10 +225,41 @@ func TestTaskMetadataPatchWorkerCount(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list tasks status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	checkTaskWorkerCountsInList(t, s, task, rec.Body.Bytes())
+}
+
+// assertTaskWorkerCounts checks the worker counts in the task DTO body against
+// the engine and against want.
+func assertTaskWorkerCounts(t *testing.T, s *Server, task *Task, body []byte, want int) {
+	t.Helper()
+	var dto struct {
+		WorkerCount       int  `json:"worker_count"`
+		WorkerActualCount *int `json:"worker_actual_count"`
+		WorkerTargetCount *int `json:"worker_target_count"`
+	}
+	if err := json.Unmarshal(body, &dto); err != nil {
+		t.Fatal(err)
+	}
+	actual, target := s.engine.WorkerCounts(task)
+	if dto.WorkerCount != want || dto.WorkerActualCount == nil || dto.WorkerTargetCount == nil {
+		t.Fatalf("missing or incorrect worker counts: %s", body)
+	}
+	if *dto.WorkerActualCount != actual || *dto.WorkerTargetCount != target {
+		t.Fatalf("worker counts=%d/%d, engine=%d/%d", *dto.WorkerActualCount, *dto.WorkerTargetCount, actual, target)
+	}
+	if actual != 0 || (want > 0 && target != want) {
+		t.Fatalf("inactive task worker counts=%d/%d, want actual=0 and configured target=%d", actual, target, want)
+	}
+}
+
+// checkTaskWorkerCountsInList finds task in the task list body and checks
+// that its worker count is zero.
+func checkTaskWorkerCountsInList(t *testing.T, s *Server, task *Task, body []byte) {
+	t.Helper()
 	var list struct {
 		Tasks []json.RawMessage `json:"tasks"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+	if err := json.Unmarshal(body, &list); err != nil {
 		t.Fatal(err)
 	}
 	for _, raw := range list.Tasks {
@@ -261,7 +270,7 @@ func TestTaskMetadataPatchWorkerCount(t *testing.T) {
 			t.Fatal(err)
 		}
 		if dto.ID == task.ID {
-			assertCounts(raw, 0)
+			assertTaskWorkerCounts(t, s, task, raw, 0)
 			return
 		}
 	}

@@ -1,17 +1,16 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
-var benchmarkSystem []string
-var benchmarkBoundary int
-
 func BenchmarkWorkerPromptAssembly(b *testing.B) {
+	ctx := context.Background()
 	for _, count := range []int{0, 64} {
 		b.Run(fmt.Sprintf("deferred_%d", count), func(b *testing.B) {
 			def := DeferredInfo{FindingGuidance: "\nEvidence must come from the current intent."}
@@ -22,9 +21,9 @@ func BenchmarkWorkerPromptAssembly(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				base := workerSystem("127.0.0.1:8788", "/fixture/ca.pem", "/data")
+				base := workerSystem(ctx, "127.0.0.1:8788", "/fixture/ca.pem", "/data")
 				tail := workerArtifactSpec("/data/tasks/1/i11") + renderIntentTask(intent) + "\nOnly execute this intent."
-				benchmarkSystem, benchmarkBoundary = deferredSystemWithTail(base, tail, def)
+				_, _ = deferredSystemWithTail(base, tail, def)
 			}
 		})
 	}

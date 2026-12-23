@@ -8,7 +8,7 @@ import (
 // A configured soft-trip threshold replaces the default: two transient failures
 // are enough, and the fixed cooldown replaces the 1/5/30min ladder.
 func TestSetPolicyOverridesThresholdAndCooldown(t *testing.T) {
-	reg := NewRegistry(nil, nil)
+	reg := NewRegistry(nil)
 	reg.SetPolicy(2, 90*time.Second)
 	if reg.Trip(1, "429", false) {
 		t.Fatal("tripped on the first transient failure, want the second")
@@ -20,7 +20,7 @@ func TestSetPolicyOverridesThresholdAndCooldown(t *testing.T) {
 	if d := time.Until(st.OpenUntil); d < 80*time.Second || d > 90*time.Second {
 		t.Fatalf("cooldown=%v, want ~90s", d)
 	}
-	// Every later trip keeps the same fixed window instead of climbing the ladder.
+	// Later trips keep the fixed window instead of the default ladder.
 	reg.Trip(1, "429", true)
 	st = reg.Get(1)
 	if d := time.Until(st.OpenUntil); d < 80*time.Second || d > 90*time.Second {
@@ -28,10 +28,9 @@ func TestSetPolicyOverridesThresholdAndCooldown(t *testing.T) {
 	}
 }
 
-// A negative threshold turns off soft tripping entirely: transient failures never
-// open the breaker, deterministic ones still do immediately.
+// A negative threshold disables soft trips for transient failures while hard failures still trip.
 func TestSetPolicyDisablesSoftTrip(t *testing.T) {
-	reg := NewRegistry(nil, nil)
+	reg := NewRegistry(nil)
 	reg.SetPolicy(-1, 0)
 	for i := range 10 {
 		if reg.Trip(1, "429", false) {
@@ -51,7 +50,7 @@ func TestSetPolicyDisablesSoftTrip(t *testing.T) {
 
 // The zero policy is the historical behaviour: 3 transient failures, ladder cooldown.
 func TestZeroPolicyKeepsDefaults(t *testing.T) {
-	reg := NewRegistry(nil, nil)
+	reg := NewRegistry(nil)
 	reg.SetPolicy(0, 0)
 	for i := 1; i < softTripAfter; i++ {
 		if reg.Trip(1, "429", false) {

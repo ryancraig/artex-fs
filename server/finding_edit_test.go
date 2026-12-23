@@ -11,13 +11,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/report"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/report"
 )
 
 func TestReportExportsIncludeFindingRemark(t *testing.T) {
 	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
-	f := &db.DBFinding{
+	f := &db.Finding{
 		ID:        42,
 		Name:      "Admin export IDOR",
 		VulnClass: "IDOR",
@@ -29,7 +29,7 @@ func TestReportExportsIncludeFindingRemark(t *testing.T) {
 		CreatedAt: now,
 	}
 
-	combined := report.FindingsMarkdown([]*db.DBFinding{f}, now)
+	combined := report.FindingsMarkdown([]*db.Finding{f}, now)
 	if !strings.Contains(combined, "**Notes:**\n\nConfirmed with the business team; fix due by Friday") {
 		t.Fatalf("combined markdown missing remark:\n%s", combined)
 	}
@@ -37,7 +37,7 @@ func TestReportExportsIncludeFindingRemark(t *testing.T) {
 	if !strings.Contains(single, "## Notes\n\nConfirmed with the business team; fix due by Friday") {
 		t.Fatalf("single markdown missing remark:\n%s", single)
 	}
-	csvOut := string(report.FindingsCSV([]*db.DBFinding{f}))
+	csvOut := string(report.FindingsCSV([]*db.Finding{f}))
 	if !strings.Contains(csvOut, "Notes") || !strings.Contains(csvOut, "Confirmed with the business team; fix due by Friday") {
 		t.Fatalf("csv missing remark:\n%s", csvOut)
 	}
@@ -52,7 +52,7 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	t.Cleanup(func() { pg.Close() })
+	t.Cleanup(func() { checkCleanup(t, "close database", pg.Close()) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -66,10 +66,10 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AddFinding: %v", err)
 	}
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM findings WHERE id=$1`, fid) })
+	t.Cleanup(func() { g3Exec(t, pg, `DELETE FROM findings WHERE id=$1`, fid) })
 
 	patch := func(id string, payload string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPatch, "/api/exploration/findings/"+id, bytes.NewBufferString(payload))
+		req := newTestRequest(t, http.MethodPatch, "/api/exploration/findings/"+id, bytes.NewBufferString(payload))
 		req.SetPathValue("id", id)
 		rec := httptest.NewRecorder()
 		s.patchFinding(rec, req)
@@ -84,17 +84,20 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 
 	// Over-limit remark must return 400 and must NOT partially mutate name.
 	tooLong := strings.Repeat("注", db.MaxFindingRemarkRunes+1)
-	badBody, _ := json.Marshal(map[string]string{"name": "must not apply", "remark": tooLong})
+	badBody := mustMarshal(t, map[string]string{"name": "must not apply", "remark": tooLong})
 	if w := patch(idStr, string(badBody)); w.Code != http.StatusBadRequest {
 		t.Fatalf("over-limit remark: want 400 got %d %s", w.Code, w.Body.String())
 	}
-	before, _ := pg.GetFinding(fid)
+	before, err := pg.GetFinding(fid)
+	if err != nil {
+		t.Fatalf("GetFinding: %v", err)
+	}
 	if before.Name != "original title" || before.Remark != "" {
 		t.Fatalf("validation failure mutated row: %+v", before)
 	}
 
 	// Edit all fields at once.
-	fullBody, _ := json.Marshal(map[string]string{
+	fullBody := mustMarshal(t, map[string]string{
 		"name":      "manually edited title",
 		"vulnclass": vc + "_edited",
 		"severity":  db.SeverityCritical,
@@ -119,7 +122,7 @@ func TestPatchFindingManualEditAndRemark(t *testing.T) {
 		t.Fatalf("unexpected patched dto: %+v", dto)
 	}
 
-	// Clearing remark to empty string persists cleanly.
+	// A patch that sets a blank remark clears it and persists cleanly.
 	w = patch(idStr, `{"remark":"   "}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("clear remark: want 200 got %d %s", w.Code, w.Body.String())

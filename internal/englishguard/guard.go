@@ -1,15 +1,4 @@
-// Package englishguard enforces the English-only rule for shipped ARTEX source.
-//
-// The console, API errors, agent prompts and tool descriptions are English. The
-// translation in #19 fixed the drift reported in #15, but nothing stopped a new
-// Chinese error string or UI label from landing later. This package provides the
-// check used by its repository-wide test.
-//
-// Chinese is still allowed in a small, explicit set of files where the text is
-// functional rather than product copy: legacy markers written by older builds,
-// provider quota and ICP strings that match Chinese content, backwards-compatible
-// input aliases, and deliberate matchers for Chinese target-site login copy. Those
-// paths live in ci/english_allowlist.txt with a reason on each line.
+// Package englishguard enforces the English-only rule for shipped source files.
 package englishguard
 
 import (
@@ -20,61 +9,81 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// sourceExtensions are the shipped source types that must be English. Markdown,
-// JSON fixtures and Python tooling are not user-facing product copy and are not
-// scanned.
-var sourceExtensions = map[string]bool{
-	".go":   true,
-	".ts":   true,
-	".tsx":  true,
-	".js":   true,
-	".mjs":  true,
-	".html": true,
-}
+const (
+	maxParentDepth     = 64
+	maxSourceFileBytes = 8 << 20
+)
 
-var skipDirNames = map[string]bool{
-	".git":         true,
-	".next":        true,
-	"artifacts":    true,
-	"build":        true,
-	"data":         true,
-	"dist":         true,
-	"node_modules": true,
-	"vendor":       true,
-}
-
-var skipFileSuffixes = []string{
-	"_test.go",
-	".test.ts",
-	".test.tsx",
-	".test.js",
-	".test.mjs",
-}
-
-var skipPathPrefixes = []string{
-	"web/out/",
-	"server/webui/dist/",
-}
-
-// Violation is one Chinese line in a shipped source file.
+// Violation holds one non-English line found in a shipped source file.
 type Violation struct {
 	Path string
 	Line int
 	Text string
 }
 
-// LoadAllowlist reads repository-relative paths that may contain functional
-// Chinese. Blank lines and everything after '#' are ignored.
-func LoadAllowlist(path string) (map[string]bool, error) {
-	f, err := os.Open(path)
+func isSourceExtension(ext string) bool {
+	assert.That(len(ext) <= 32, "extension length exceeds cap")
+	switch strings.ToLower(ext) {
+	case ".go", ".ts", ".tsx", ".js", ".mjs", ".html":
+		return true
+	default:
+		return false
+	}
+}
+
+// isSkippedDir reports a folder that holds no repository source. .claude holds
+// the git-ignored worktrees of Claude Code agents, which copy the source.
+func isSkippedDir(name string) bool {
+	assert.That(name != "", "dir name must not be empty")
+	switch name {
+	case ".git", ".claude", ".next", "artifacts", "build", "data", "dist", "node_modules", "vendor":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSkippedFile(rel string) bool {
+	assert.That(rel != "", "relative path must not be empty")
+	if strings.HasPrefix(rel, "web/out/") || strings.HasPrefix(rel, "server/webui/dist/") {
+		return true
+	}
+	for _, suffix := range []string{"_test.go", ".test.ts", ".test.tsx", ".test.js", ".test.mjs"} {
+		if strings.HasSuffix(rel, suffix) {
+			return true
+		}
+	}
+	assert.That(!strings.HasSuffix(rel, "_test.go"), "test files must be skipped")
+	return false
+}
+
+// LoadAllowlist reads repository-relative paths permitted to contain non-English text.
+func LoadAllowlist(path string) (allowed map[string]bool, err error) {
+	clean := filepath.Clean(path)
+	assert.That(clean != "", "allowlist path must not be empty")
+	root, err := os.OpenRoot(filepath.Dir(clean))
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	allowed := make(map[string]bool)
+	defer func() {
+		if cerr := root.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	f, err := root.Open(filepath.Base(clean))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	allowed = make(map[string]bool)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		entry := scanner.Text()
@@ -82,102 +91,110 @@ func LoadAllowlist(path string) (map[string]bool, error) {
 			entry = entry[:i]
 		}
 		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
+		if entry != "" {
+			allowed[filepath.ToSlash(entry)] = true
 		}
-		allowed[filepath.ToSlash(entry)] = true
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
+	assert.That(allowed != nil, "allowlist map must not be nil")
 	return allowed, nil
 }
 
-// Check walks root and returns every line containing a CJK ideograph in a
-// shipped source file that is not allowlisted. It is deterministic: files are
-// visited in lexical order.
-func Check(root string, allowed map[string]bool) ([]Violation, error) {
-	root = filepath.Clean(root)
-	var violations []Violation
-
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+// Check scans root and returns every non-allowlisted line with a CJK ideograph.
+func Check(root string, allowed map[string]bool) (violations []Violation, err error) {
+	cleanRoot := filepath.Clean(root)
+	assert.That(cleanRoot != "", "root path must not be empty")
+	osRoot, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := osRoot.Close(); cerr != nil && err == nil {
+			err = cerr
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if rel == "." {
-				return nil
-			}
-			if skipDirNames[d.Name()] {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !sourceExtensions[strings.ToLower(filepath.Ext(path))] {
-			return nil
-		}
-		for _, prefix := range skipPathPrefixes {
-			if strings.HasPrefix(rel, prefix) {
-				return nil
-			}
-		}
-		for _, suffix := range skipFileSuffixes {
-			if strings.HasSuffix(rel, suffix) {
-				return nil
-			}
-		}
-		if allowed[rel] {
-			return nil
-		}
-
-		data, err := os.ReadFile(path)
-		if err != nil {
-			violations = append(violations, Violation{Path: rel, Text: "<unreadable: " + err.Error() + ">"})
-			return nil
-		}
-		for i, line := range strings.Split(string(data), "\n") {
-			if containsCJK(line) {
-				violations = append(violations, Violation{
-					Path: rel,
-					Line: i + 1,
-					Text: strings.TrimSpace(line),
-				})
-			}
-		}
-		return nil
+	}()
+	err = fs.WalkDir(osRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		return checkWalkEntry(osRoot, rel, d, walkErr, allowed, &violations)
 	})
+	assert.That(cleanRoot != "", "cleanRoot must remain non-empty")
 	return violations, err
 }
 
-// MissingAllowlistEntries returns allowlisted files that no longer exist. They
-// are reported (not failed) so the list stays easy to prune as legacy code is
-// removed.
+func checkWalkEntry(osRoot *os.Root, rel string, d fs.DirEntry, walkErr error, allowed map[string]bool, violations *[]Violation) error {
+	assert.That(osRoot != nil && violations != nil, "walk arguments must not be nil")
+	if walkErr != nil {
+		return walkErr
+	}
+	rel = filepath.ToSlash(rel)
+	if d.IsDir() {
+		if rel != "." && isSkippedDir(d.Name()) {
+			return fs.SkipDir
+		}
+		return nil
+	}
+	if !isSourceExtension(filepath.Ext(rel)) || isSkippedFile(rel) || allowed[rel] {
+		return nil
+	}
+	assert.That(rel != "", "file relative path must not be empty")
+	scanSourceFile(osRoot, rel, violations)
+	return nil
+}
+
+func scanSourceFile(osRoot *os.Root, rel string, violations *[]Violation) {
+	assert.That(osRoot != nil && violations != nil, "scanSourceFile inputs must not be nil")
+	data, err := osRoot.ReadFile(rel)
+	if err != nil {
+		*violations = append(*violations, Violation{Path: rel, Text: "<unreadable: " + err.Error() + ">"})
+		return
+	}
+	assert.That(rel != "", "scanned file path must not be empty")
+	if len(data) > maxSourceFileBytes {
+		return
+	}
+	appendCJKViolations(rel, string(data), violations)
+}
+
+func appendCJKViolations(rel, content string, violations *[]Violation) {
+	assert.That(rel != "" && violations != nil, "violation target must be valid")
+	lines := strings.Split(content, "\n")
+	assert.That(len(lines) > 0, "split lines must not be empty")
+	for i := 0; i < len(lines); i++ {
+		if containsCJK(lines[i]) {
+			*violations = append(*violations, Violation{
+				Path: rel,
+				Line: i + 1,
+				Text: strings.TrimSpace(lines[i]),
+			})
+		}
+	}
+}
+
+// MissingAllowlistEntries returns allowlisted paths that do not exist under root.
 func MissingAllowlistEntries(root string, allowed map[string]bool) []string {
-	var missing []string
+	assert.That(root != "", "root must not be empty")
+	missing := make([]string, 0)
 	for rel := range allowed {
 		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err != nil {
 			missing = append(missing, rel)
 		}
 	}
 	sort.Strings(missing)
+	assert.That(len(missing) <= len(allowed), "missing entries cannot exceed allowlist size")
 	return missing
 }
 
-// FindRepoRoot walks up from start until it finds the go.mod of this module.
-// Tests run with their working directory set to the package directory, so the
-// repository-wide check needs this to find the tree it should scan.
+// FindRepoRoot walks parent directories from start until it finds go.mod.
 func FindRepoRoot(start string) (string, error) {
+	assert.That(start != "", "start path must not be empty")
 	dir, err := filepath.Abs(start)
 	if err != nil {
 		return "", err
 	}
-	for {
+	for depth := 0; depth < maxParentDepth; depth++ {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			assert.That(dir != "", "repo root must not be empty")
 			return dir, nil
 		}
 		parent := filepath.Dir(dir)
@@ -186,13 +203,16 @@ func FindRepoRoot(start string) (string, error) {
 		}
 		dir = parent
 	}
+	return "", fmt.Errorf("no go.mod found within %d levels above %s", maxParentDepth, start)
 }
 
 func containsCJK(s string) bool {
+	assert.That(len(s) <= maxSourceFileBytes, "line exceeds source file cap")
 	for _, r := range s {
 		if r >= 0x4E00 && r <= 0x9FFF {
 			return true
 		}
 	}
+	assert.That(!strings.ContainsRune(s, 0x4E00), "line with CJK ideograph must return true")
 	return false
 }

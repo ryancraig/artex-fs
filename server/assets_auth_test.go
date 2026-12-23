@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
 )
 
 func TestSetAssetAuthEndpoint(t *testing.T) {
@@ -16,9 +16,9 @@ func TestSetAssetAuthEndpoint(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	as := m.pg.Assets()
-	defer m.pg.Exec(`DELETE FROM assets WHERE ip = '10.61.9.10' OR domain = 'authapi.example.org' OR root_domain = 'authapi.example.org'`)
+	defer g3Exec(t, m.pg, `DELETE FROM assets WHERE ip = '10.61.9.10' OR domain = 'authapi.example.org' OR root_domain = 'authapi.example.org'`)
 
 	svc, err := as.UpsertOtherService(db.UpsertOtherServiceReq{IP: "10.61.9.10", Port: 445, ServiceName: "smb",
 		Auth: []map[string]any{{"type": "hash", "username": "administrator", "token": "found-hash", "source": "agent"}}})
@@ -33,11 +33,7 @@ func TestSetAssetAuthEndpoint(t *testing.T) {
 	s := &Server{m: m}
 	put := func(id string, body any) *httptest.ResponseRecorder {
 		t.Helper()
-		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequest(http.MethodPut, "/api/assets/"+id+"/auth", bytes.NewReader(raw))
+		req := newTestRequest(t, http.MethodPut, "/api/assets/"+id+"/auth", bytes.NewReader(mustMarshal(t, body)))
 		req.SetPathValue("id", id)
 		rec := httptest.NewRecorder()
 		s.setAssetAuth(rec, req)
@@ -82,40 +78,37 @@ func TestSetAssetAuthEndpoint(t *testing.T) {
 		}
 	}
 
-	// A refused request leaves what was stored.
-	if assets, _ := as.GetByIDs([]int64{svc}); len(assets) != 1 || len(assets[0].Auth) != 2 {
-		t.Errorf("stored credentials changed by a refused request: %v", assets)
+	// A refused request does not change the stored credentials.
+	if assets, getErr := as.GetByIDs([]int64{svc}); getErr != nil || len(assets) != 1 || len(assets[0].Auth) != 2 {
+		t.Errorf("stored credentials changed by a refused request: %v %v", assets, getErr)
 	}
 
 	// An empty list clears.
 	if rec := put(strconv.FormatInt(svc, 10), map[string]any{"auth": []map[string]any{}}); rec.Code != http.StatusOK {
 		t.Fatalf("clear status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if assets, _ := as.GetByIDs([]int64{svc}); len(assets) != 1 || len(assets[0].Auth) != 0 {
-		t.Errorf("credentials not cleared: %v", assets)
+	if assets, getErr := as.GetByIDs([]int64{svc}); getErr != nil || len(assets) != 1 || len(assets[0].Auth) != 0 {
+		t.Errorf("credentials not cleared: %v %v", assets, getErr)
 	}
 }
 
-// The console's "Add credential" posts the target together with the entry, so a
-// credential can be stored before any scan has found the service or the host.
+// The console's "Add credential" posts the target together with the entry. So the
+// operator can store a credential before a scan finds the service or the host.
 func TestInsertAssetsCreatesTargetWithCredentials(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	as := m.pg.Assets()
-	defer m.pg.Exec(`DELETE FROM assets WHERE ip IN ('10.61.9.20', '10.61.9.21', '10.61.9.22')`)
+	defer g3Exec(t, m.pg, `DELETE FROM assets WHERE ip IN ('10.61.9.20', '10.61.9.21', '10.61.9.22')`)
 
 	s := &Server{m: m}
 	post := func(assets ...map[string]any) map[string]any {
 		t.Helper()
-		raw, err := json.Marshal(map[string]any{"assets": assets})
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := mustMarshal(t, map[string]any{"assets": assets})
 		rec := httptest.NewRecorder()
-		s.insertAssets(rec, httptest.NewRequest(http.MethodPost, "/api/assets", bytes.NewReader(raw)))
+		s.insertAssets(rec, newTestRequest(t, http.MethodPost, "/api/assets", bytes.NewReader(raw)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 		}
@@ -127,11 +120,12 @@ func TestInsertAssetsCreatesTargetWithCredentials(t *testing.T) {
 	}
 	authOf := func(out map[string]any, index int) []map[string]any {
 		t.Helper()
-		results, _ := out["results"].([]any)
-		if len(results) <= index {
+		results, ok := out["results"].([]any)
+		if !ok || len(results) <= index {
 			t.Fatalf("results=%v errors=%v", out["results"], out["errors"])
 		}
-		id := int64(results[index].(map[string]any)["id"].(float64))
+		result := g3As[map[string]any](t, results[index], "result")
+		id := int64(g3As[float64](t, result["id"], "result id"))
 		assets, err := as.GetByIDs([]int64{id})
 		if err != nil || len(assets) != 1 {
 			t.Fatalf("GetByIDs: %v %v", assets, err)
@@ -152,20 +146,20 @@ func TestInsertAssetsCreatesTargetWithCredentials(t *testing.T) {
 		}
 	}
 
-	// Adding to a host that already has a credential keeps the first one.
+	// A host that already has a credential keeps the first one when the request adds another.
 	again := post(map[string]any{"type": "ip", "ip": "10.61.9.20",
 		"auth": []map[string]any{{"type": "hash", "username": "administrator", "token": "nt-hash"}}})
 	if auth := authOf(again, 0); len(auth) != 2 {
 		t.Errorf("second credential not appended: %v", auth)
 	}
 
-	// An invalid entry is refused and the host is not created for it.
+	// The server refuses an invalid entry and does not create the host for it.
 	bad := post(map[string]any{"type": "ip", "ip": "10.61.9.22", "auth": []map[string]any{{"description": "empty"}}})
-	if errs, _ := bad["errors"].([]any); len(errs) != 1 {
+	if errs, ok := bad["errors"].([]any); !ok || len(errs) != 1 {
 		t.Errorf("want one error, got %v", bad)
 	}
 	var created int
-	if err := m.pg.QueryRow(`SELECT count(*) FROM assets WHERE ip = '10.61.9.22'`).Scan(&created); err != nil {
+	if err := m.pg.QueryRowContext(t.Context(), `SELECT count(*) FROM assets WHERE ip = '10.61.9.22'`).Scan(&created); err != nil {
 		t.Fatal(err)
 	}
 	if created != 0 {

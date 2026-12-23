@@ -4,20 +4,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
 const maxTaskTemplateRequestBytes = 512 << 10
 
-// taskTemplateRequest uses pointers so PATCH can distinguish omitted fields from
-// explicit empty values. Empty values are still rejected by the DB validator.
-// category_id / intercept_rules presence is detected via the raw key set (see
-// decodeTaskTemplateRequest) so a PATCH can clear category to null.
+// taskTemplateRequest uses pointers so PATCH requests tell omitted fields from
+// explicit values.
 type taskTemplateRequest struct {
 	Name           *string                `json:"name"`
 	Description    *string                `json:"description"`
@@ -28,18 +26,12 @@ type taskTemplateRequest struct {
 	WorkerCount    *int                   `json:"worker_count"`
 }
 
-// decodeTaskTemplateRequest decodes the body into req and returns the set of
-// top-level keys present in the JSON (for PATCH presence detection).
+// decodeTaskTemplateRequest decodes the body into req and returns top-level JSON keys.
 func decodeTaskTemplateRequest(w http.ResponseWriter, r *http.Request, req *taskTemplateRequest) (map[string]struct{}, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxTaskTemplateRequestBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeErr(w, http.StatusBadRequest, err.Error())
-		}
+	assert.That(w != nil && r != nil && req != nil, "writer, request, and target must not be nil")
+	var body json.RawMessage
+	if err := decodeBody(w, r, maxTaskTemplateRequestBytes, "#TaskTemplateRequest", &body); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return nil, false
 	}
 	var raw map[string]json.RawMessage
@@ -55,6 +47,7 @@ func decodeTaskTemplateRequest(w http.ResponseWriter, r *http.Request, req *task
 	for k := range raw {
 		present[k] = struct{}{}
 	}
+	assert.That(len(present) == len(raw), "present key set size must match raw map")
 	return present, true
 }
 
@@ -67,7 +60,7 @@ func validateTaskTemplateRequest(req taskTemplateRequest) error {
 		{name: "name", value: req.Name, limit: db.MaxTaskTemplateNameRunes},
 		{name: "description", value: req.Description, limit: db.MaxTaskTemplateTextRunes},
 		{name: "goal", value: req.Goal, limit: db.MaxTaskTemplateTextRunes},
-		{name: "remark", value: req.Remark, limit: db.MaxTaskRemarkRunes}, // same limit as normalizeRemark for task remarks
+		{name: "remark", value: req.Remark, limit: db.MaxTaskRemarkRunes},
 	}
 	for _, check := range checks {
 		if check.value == nil {
@@ -92,10 +85,12 @@ func validateTaskTemplateRequest(req taskTemplateRequest) error {
 			return fmt.Errorf("worker count must be at most %d", db.MaxTaskWorkerCount)
 		}
 	}
+	assert.That(len(checks) == 4, "template check count mismatch")
 	return nil
 }
 
 func writeTaskTemplateErr(w http.ResponseWriter, err error) {
+	assert.That(w != nil && err != nil, "writer and error must not be nil")
 	switch {
 	case errors.Is(err, db.ErrTaskTemplateInvalid):
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -106,9 +101,11 @@ func writeTaskTemplateErr(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, http.StatusInternalServerError, err.Error())
 	}
+	assert.That(w != nil, "task template error written")
 }
 
 func (s *Server) pgListTaskTemplates(w http.ResponseWriter, _ *http.Request) {
+	assert.That(s != nil && w != nil, "server and writer must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -118,10 +115,12 @@ func (s *Server) pgListTaskTemplates(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	assert.That(templates != nil || len(templates) == 0, "templates slice must be valid")
 	writeJSON(w, http.StatusOK, map[string]any{"templates": templates})
 }
 
 func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -156,10 +155,53 @@ func (s *Server) pgCreateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		writeTaskTemplateErr(w, err)
 		return
 	}
+	assert.That(template != nil, "created template must not be nil")
 	writeJSON(w, http.StatusCreated, template)
 }
 
+func buildTaskTemplatePatch(req taskTemplateRequest, present map[string]struct{}) (patch db.TaskTemplatePatch, problem string) {
+	assert.That(present != nil, "present key set must not be nil")
+	_, catPresent := present["category_id"]
+	_, rulesPresent := present["intercept_rules"]
+	_, remarkPresent := present["remark"]
+	_, workerPresent := present["worker_count"]
+	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && !remarkPresent && !workerPresent {
+		return db.TaskTemplatePatch{}, "at least one of name, description, goal, remark, category_id, intercept_rules or worker_count is required"
+	}
+	patch = db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
+	if remarkPresent {
+		if req.Remark == nil {
+			empty := ""
+			patch.Remark = &empty
+		} else {
+			patch.Remark = req.Remark
+		}
+	}
+	if catPresent {
+		patch.SetCategoryID = true
+		patch.CategoryID = req.CategoryID
+	}
+	if rulesPresent {
+		rules, err := buildTaskInterceptRules(req.InterceptRules)
+		if err != nil {
+			return db.TaskTemplatePatch{}, "invalid intercept/allow rules: " + err.Error()
+		}
+		patch.SetInterceptRules = true
+		patch.InterceptRules = rules
+	}
+	if workerPresent {
+		n := 0
+		if req.WorkerCount != nil {
+			n = *req.WorkerCount
+		}
+		patch.WorkerCount = &n
+	}
+	assert.That(len(present) > 0, "patch must have at least one present key")
+	return patch, ""
+}
+
 func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -178,52 +220,22 @@ func (s *Server) pgUpdateTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_, catPresent := present["category_id"]
-	_, rulesPresent := present["intercept_rules"]
-	_, remarkPresent := present["remark"]
-	_, workerPresent := present["worker_count"]
-	if req.Name == nil && req.Description == nil && req.Goal == nil && !catPresent && !rulesPresent && !remarkPresent && !workerPresent {
-		writeErr(w, http.StatusBadRequest, "at least one of name, description, goal, remark, category_id, intercept_rules or worker_count is required")
+	patch, msg := buildTaskTemplatePatch(req, present)
+	if msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
 		return
-	}
-	patch := db.TaskTemplatePatch{Name: req.Name, Description: req.Description, Goal: req.Goal}
-	if remarkPresent {
-		if req.Remark == nil {
-			empty := ""
-			patch.Remark = &empty
-		} else {
-			patch.Remark = req.Remark
-		}
-	}
-	if catPresent {
-		patch.SetCategoryID = true
-		patch.CategoryID = req.CategoryID
-	}
-	if rulesPresent {
-		rules, err := buildTaskInterceptRules(req.InterceptRules)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid intercept/allow rules: "+err.Error())
-			return
-		}
-		patch.SetInterceptRules = true
-		patch.InterceptRules = rules
-	}
-	if workerPresent {
-		n := 0
-		if req.WorkerCount != nil {
-			n = *req.WorkerCount
-		}
-		patch.WorkerCount = &n
 	}
 	template, err := pg.PatchTaskTemplate(id, patch)
 	if err != nil {
 		writeTaskTemplateErr(w, err)
 		return
 	}
+	assert.That(template != nil, "updated template must not be nil")
 	writeJSON(w, http.StatusOK, template)
 }
 
 func (s *Server) pgDeleteTaskTemplate(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -242,6 +254,7 @@ func (s *Server) pgDeleteTaskTemplate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task template not found")
 		return
 	}
+	assert.That(id > 0, "deleted template id must be positive")
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }
 

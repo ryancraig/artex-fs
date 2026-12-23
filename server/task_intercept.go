@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// CRUD for task-level asset intercept/allow rules. Rules belong to a task_id and apply only to that task:
-// action=block intercepts (testing forbidden), action=allow permits (allowlist). For the enforcement decision see db.EvaluateAssetGate.
+// Task-level asset intercept and allow rule CRUD handlers.
 
 type taskInterceptRuleReq struct {
 	Enabled bool   `json:"enabled"`
@@ -18,8 +18,9 @@ type taskInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateTaskInterceptRuleReq normalizes and validates; it reuses the global rules' kind/pattern validator.
+// validateTaskInterceptRuleReq trims and checks a task intercept rule request.
 func validateTaskInterceptRuleReq(req *taskInterceptRuleReq) error {
+	assert.That(req != nil, "task intercept rule request must not be nil")
 	if req.Action == "" {
 		req.Action = "block"
 	}
@@ -30,11 +31,12 @@ func validateTaskInterceptRuleReq(req *taskInterceptRuleReq) error {
 	if err := validateAssetInterceptRuleReq(&v); err != nil {
 		return err
 	}
-	req.Pattern = v.Pattern // already trimmed
+	req.Pattern = v.Pattern
+	assert.That(req.Pattern != "", "validated pattern must not be empty")
 	return nil
 }
 
-// buildTaskInterceptRules validates the task-level rules entered at task creation and converts them to the db input shape.
+// buildTaskInterceptRules checks task rules sent with a new task request.
 func buildTaskInterceptRules(reqs []taskInterceptRuleReq) ([]db.TaskInterceptRuleInput, error) {
 	if len(reqs) == 0 {
 		return nil, nil
@@ -53,10 +55,12 @@ func buildTaskInterceptRules(reqs []taskInterceptRuleReq) ([]db.TaskInterceptRul
 			Note:    rq.Note,
 		})
 	}
+	assert.That(len(out) == len(reqs), "rule output count must match input")
 	return out, nil
 }
 
 func (s *Server) taskInterceptListRules(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -74,10 +78,12 @@ func (s *Server) taskInterceptListRules(w http.ResponseWriter, r *http.Request) 
 	if rules == nil {
 		rules = []db.AssetInterceptRule{}
 	}
+	assert.That(rules != nil, "rules slice must not be nil")
 	writeJSON(w, 200, map[string]any{"rules": rules})
 }
 
 func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -88,8 +94,8 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req taskInterceptRuleReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TaskInterceptRuleRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if err := validateTaskInterceptRuleReq(&req); err != nil {
@@ -101,10 +107,12 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(rule.ID > 0, "created rule id must be positive")
 	writeJSON(w, 200, rule)
 }
 
 func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -120,8 +128,8 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req taskInterceptRuleReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TaskInterceptRuleRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if err := validateTaskInterceptRuleReq(&req); err != nil {
@@ -133,10 +141,12 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(rule.ID == ruleID, "updated rule id mismatch")
 	writeJSON(w, 200, rule)
 }
 
 func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -156,10 +166,12 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(ruleID > 0, "deleted rule id must be positive")
 	writeJSON(w, 200, map[string]any{"deleted": deleted})
 }
 
 func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -177,13 +189,14 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#ToggleRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(ruleID > 0, "toggled rule id must be positive")
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

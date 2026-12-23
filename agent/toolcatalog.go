@@ -5,77 +5,45 @@ import (
 	"encoding/json"
 
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// This file turns the "built-in tools" from pure code into an enumerable catalog that
-// the DB can override:
-//   - BuiltinToolSeeds(): expands the built-in tool sets of the three execution agents
-//     into seed records (key + description + parameter schema + default agent bindings)
-//     that the server idempotently seeds into the tools table at startup.
-//   - ToolResolve hook: at runtime, applies the tools rows in the DB to the assembled
-//     tools: "filter by agent + override description/schema + inject parameter defaults".
-//     key/handler stay in code; the DB only changes "prose and defaults".
-// The handler (Call behaviour) always comes from code - the DB cannot change it, only
-// the description the model sees and the default arguments.
-
-// ToolSeed is a seedable snapshot of one built-in tool: key is CoreTool.Name() (tied to
-// the handler, read-only in the UI), Desc/Schema come from the tool definition in code,
-// and Agents lists which agents the code gives it to by default.
+// ToolSeed describes one built-in tool for database catalog seed writes.
+// Key matches CoreTool.Name, Desc and Schema describe the tool, and Agents lists default bindings.
 type ToolSeed struct {
-	Key    string         // = CoreTool.Name(), primary key, immutable
-	Desc   string         // top-level description (can be overridden in the UI)
-	Schema map[string]any // parameter JSON-Schema (structure read-only; description/default editable in the UI)
-	Agents []string       // agent keys bound by default (worker/planner/mainagent)
+	Key    string
+	Desc   string
+	Schema map[string]any
+	Agents []string
 }
 
-// builtinToolsByAgent builds each execution agent's domain tool set from a "read-only
-// shell" ToolSet (nil stores). Tool constructors only put closures into the Spec and
-// never dereference a store at construction time, so nil is safe - here the tools are
-// only used to read Name()/Description()/InputSchema(), never Call.
-//
-// It deliberately does NOT include the SDK's generic tools actool.DefaultTools() (Read/
-// Write/Edit/MultiEdit/LS/Glob/Grep/Bash): every agent always has them, there is no
-// "bound to whom" choice to make, and most of their documentation lives in Prompt()
-// (this table only overrides Description(), which would be a misleading half-override).
-// Not seeded → no DB row → ToolResolve passes them through unchanged with no override,
-// so behaviour is the same as before. Only artex's own domain tools are managed here.
+// builtinToolsByAgent builds each agent's domain tools from a nil-store ToolSet.
+// Constructors do not access stores at build time, so callers read metadata safely.
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
-	return map[string][]actool.CoreTool{
-		"mainagent": ts.MainAgentTools(),
-		"planner":   ts.PlannerTools(),
-		"worker":    ts.WorkerTools(),
-		// goals (the goal decomposer) binds set_goals + set_constraints by default: they are
-		// how it writes the decomposed goals and extracted operating constraints to the DB.
-		// It shares the same managed tools with mainagent; the web UI can edit the description/schema and toggle them per agent.
-		"goals": {ts.setGoals(), ts.setConstraints()},
-		// auto binds finding reporting + asset management tools by default; other domain tools can be enabled in the UI as needed.
-		// New databases get this from the seed; old databases are migrated by seedAutoDefaultBindings.
-		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
-		// asset_mapper reads the asset store read-only, for asset mapping and topology explanation.
+	out := map[string][]actool.CoreTool{
+		"mainagent":    ts.MainAgentTools(),
+		"planner":      ts.PlannerTools(),
+		"worker":       ts.WorkerTools(),
+		"goals":        {ts.setGoals(), ts.setConstraints()},
+		"auto":         {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
 		"asset_mapper": {ts.listAssets(), ts.listCompanies()},
-		// pentest (the standalone pentest agent) binds by default: list assets / insert assets / report findings / list findings / list companies.
-		// New databases get this from the seed; old databases are migrated by seedPentestDefaultBindings.
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies()},
+		"pentest":      {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies()},
 	}
+	assert.That(len(out) == 7, "builtin tool map must cover all 7 catalog agents")
+	assert.That(ts != nil, "seed tool set must not be nil")
+	return out
 }
 
-// defaultUnbound: these system tools still enter the catalog as usual (visible in the web
-// UI, can be enabled per agent by hand), but by default are bound to NO agent - ToolResolve
-// drops a tool with empty bindings for every agent, so it requires an explicit opt-in.
-// They still stay in some agent's base tool set (e.g. goal_met in PlannerTools) for two
-// reasons: so the seed can construct the tool and read its desc/schema, and so that once the
-// user binds it back by hand it is present in the runtime base set for ToolResolve to keep.
-//
-// goal_met: bypasses the per-goal prove_goal and declares the WHOLE task complete from a
-// global view; it carries a lot of weight and a risk of misjudgement, and it duplicates
-// "prove_goal marks the last goal → automatic completion", so by default no agent gets it;
-// bind it by hand when needed.
-var defaultUnbound = map[string]bool{"goal_met": true}
+// isDefaultUnbound reports whether a tool enters the catalog with empty default bindings.
+func isDefaultUnbound(key string) bool {
+	unbound := key == "goal_met"
+	assert.That(key != "" || !unbound, "empty tool key cannot be default-unbound")
+	return unbound
+}
 
-// BuiltinToolSeeds deduplicates and merges every agent's built-in tool set into a seed list:
-// tools with the same name (e.g. list_assets, which several agents have) become one entry whose
-// Agents is the union; tools in defaultUnbound are forced to have empty bindings.
+// BuiltinToolSeeds merges all built-in agent tool sets into a deduplicated seed list.
 func BuiltinToolSeeds() []ToolSeed {
 	byAgent := builtinToolsByAgent()
 	order := []string{"mainagent", "goals", "planner", "worker", "auto", "asset_mapper", "pentest"}
@@ -102,8 +70,8 @@ func BuiltinToolSeeds() []ToolSeed {
 	for _, k := range keys {
 		a := m[k]
 		agents := a.agents
-		if defaultUnbound[k] {
-			agents = []string{} // in the catalog and bindable by hand, but given to no agent by default (stored as [] rather than null, consistent with other tools)
+		if isDefaultUnbound(k) {
+			agents = []string{}
 		}
 		out = append(out, ToolSeed{
 			Key:    k,
@@ -112,49 +80,51 @@ func BuiltinToolSeeds() []ToolSeed {
 			Agents: agents,
 		})
 	}
+	assert.That(len(out) == len(keys), "seed count must match unique tool key count")
+	assert.That(len(out) > 0, "builtin tool seeds must not be empty")
 	return out
 }
 
-// ToolResolve, if set, post-processes an agent's fully-assembled tool list against
-// the DB tools table: it drops tools not bound to this agent (or globally disabled)
-// and wraps the rest so the model sees the DB-overridden description/schema and
-// default arguments get injected. Tools with no matching DB row (MCP/skill/host tools like
-// traffic) pass through untouched. nil = tools unchanged. Wired in server/assembly.go.
-var ToolResolve func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool
-
-// DecorateTool wraps t so Description()/InputSchema() report the DB overrides and
-// Call() injects scalar parameter defaults (from schema's "default" props) whenever
-// the model omitted them. Name/Prompt/permission/scheduler flags delegate to t, so
-// the tool's identity and handler are unchanged. Empty desc/schema fall back to t's.
+// DecorateTool wraps t with overridden description, schema, and scalar parameter defaults.
+// Empty desc or schema falls back to the wrapped tool values.
 func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.CoreTool {
+	assert.That(t != nil, "decorated tool must not be nil")
 	if desc == "" {
 		desc = t.Description()
 	}
 	if len(schema) == 0 {
 		schema = t.InputSchema()
 	}
-	return &overriddenTool{CoreTool: t, desc: desc, schema: schema}
+	out := &overriddenTool{CoreTool: t, desc: desc, schema: schema}
+	assert.That(out.CoreTool != nil, "overridden tool must preserve inner tool")
+	return out
 }
 
-// overriddenTool is a CoreTool decorator: it embeds the original (so all behavioral
-// methods — Prompt/IsReadOnly/IsConcurrencySafe/CheckPermissions/Name — delegate)
-// and overrides only the model-facing description/schema plus default injection.
 type overriddenTool struct {
 	actool.CoreTool
 	desc   string
 	schema map[string]any
 }
 
-func (o *overriddenTool) Description() string         { return o.desc }
-func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
+func (o *overriddenTool) Description() string {
+	assert.That(o != nil, "overridden tool must not be nil")
+	out := o.desc
+	assert.That(out == o.desc, "overridden description mismatch")
+	return out
+}
+
+func (o *overriddenTool) InputSchema() map[string]any {
+	assert.That(o != nil, "overridden tool must not be nil")
+	return o.schema
+}
 
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	assert.That(o != nil && o.CoreTool != nil, "overridden tool must wrap a tool")
+	assert.That(ctx != nil, "tool call context must not be nil")
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
 }
 
-// injectDefaults fills scalar parameter defaults declared in the (possibly edited)
-// schema into the input JSON whenever the model omitted the field or left it empty/
-// null. Structure (names/types/required) is untouched — only default values are merged in.
+// injectDefaults fills absent or empty scalar defaults declared in schema into in.
 func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 	defs := scalarDefaults(schema)
 	if len(defs) == 0 {
@@ -163,7 +133,7 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 	m := map[string]json.RawMessage{}
 	if len(in) > 0 {
 		if err := json.Unmarshal(in, &m); err != nil {
-			return in // non-object input: don't touch it
+			return in
 		}
 	}
 	changed := false
@@ -180,25 +150,25 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 	if err != nil {
 		return in
 	}
+	assert.That(len(b) > 0, "marshaled default-injected JSON must not be empty")
+	assert.That(changed, "marshal path runs only when input changed")
 	return b
 }
 
-// scalarDefaults extracts properties[k]["default"] for scalar params (string/
-// integer/number/boolean). Array/object defaults are skipped: merging them is
-// ambiguous and not worth the surprise.
+// scalarDefaults extracts scalar default values from schema properties.
 func scalarDefaults(schema map[string]any) map[string]json.RawMessage {
-	props, _ := schema["properties"].(map[string]any)
-	if len(props) == 0 {
+	props, ok := schema["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
 		return nil
 	}
 	out := map[string]json.RawMessage{}
 	for name, raw := range props {
-		p, ok := raw.(map[string]any)
-		if !ok {
+		p, pOK := raw.(map[string]any)
+		if !pOK {
 			continue
 		}
-		dv, ok := p["default"]
-		if !ok || dv == nil {
+		dv, dvOK := p["default"]
+		if !dvOK || dv == nil {
 			continue
 		}
 		switch p["type"] {
@@ -208,10 +178,14 @@ func scalarDefaults(schema map[string]any) map[string]json.RawMessage {
 			}
 		}
 	}
+	assert.That(len(out) <= len(props), "scalar defaults cannot exceed property count")
+	assert.That(out != nil, "scalar defaults map must not be nil")
 	return out
 }
 
 func isEmptyJSON(raw json.RawMessage) bool {
 	s := string(raw)
-	return s == "null" || s == `""`
+	empty := s == "null" || s == `""`
+	assert.That(!empty || len(s) >= 2, "empty JSON literal has at least two bytes")
+	return empty
 }

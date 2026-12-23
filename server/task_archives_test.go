@@ -16,7 +16,7 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	defer closeManagerForTest(t, m)
 	task, err := m.CreateTask("archive api", "verify 202", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -26,8 +26,8 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, _ = m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, taskID)
-		_ = m.pg.DeleteTask(taskID)
+		g2CleanupExec(t, m.pg, `DELETE FROM task_archives WHERE task_id=$1`, taskID)
+		g2CleanupDBTask(t, m.pg, taskID)
 	}()
 
 	// Start with an already-cancelled context so the background archive worker
@@ -35,14 +35,14 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dataDir := t.TempDir()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
+	s := New(ctx, m, dataDir, dataDir, dataDir, BuildInfo{})
 	s.archiveWG.Wait()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := func(method, path, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req := newTestRequest(t, method, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
@@ -80,7 +80,7 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	for index := range ids {
 		ids[index] = strconv.Itoa(index + 1)
 	}
-	body, _ := json.Marshal(map[string]any{"task_ids": ids})
+	body := mustMarshal(t, map[string]any{"task_ids": ids})
 	recorder = request(http.MethodPost, "/api/tasks/archive/batch", string(body))
 	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "100") {
 		t.Fatalf("oversized batch status=%d body=%s", recorder.Code, recorder.Body.String())

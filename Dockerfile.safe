@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1.7
 #
-# FailSafe ARTEX full build.
+# Lantern full build.
 #
-# Builds ARTEX v0.3.32 from source with the upstream runtime capabilities:
-# Node 22, Playwright MCP/CLI, Chromium, and the usual recon tools. It does not
-# pull a prebuilt ARTEX image. The runtime runs as root, as upstream does, so
-# nmap raw scans and runtime tool installation work; the compose file still
-# binds the console to localhost and adds no-new-privileges.
+# Builds Lantern from source with the runtime capabilities:
+# Node 22, Playwright MCP/CLI, Chromium, openssh-client, openssl, and recon tools.
+# It does not pull a prebuilt image. The runtime runs as root so nmap raw scans
+# work; the compose file binds the API to localhost and adds no-new-privileges.
 #
 # Base images and Playwright packages are pinned. Update them deliberately,
 # then re-audit.
@@ -19,29 +18,24 @@ ARG PLAYWRIGHT_MCP_VERSION=0.0.85
 ARG PLAYWRIGHT_CLI_VERSION=0.1.24
 ARG PLAYWRIGHT_VERSION=1.65.0
 
-FROM ${NODE_IMAGE} AS web-builder
-WORKDIR /src/web
-COPY web/package.json web/package-lock.json ./
-# --ignore-scripts avoids lifecycle hooks such as husky's prepare script.
-RUN npm ci --ignore-scripts
-COPY web/ ./
-ENV NEXT_TELEMETRY_DISABLED=1
-RUN npm run build:static
+FROM ${NODE_IMAGE} AS node-runtime
 
 FROM ${GO_IMAGE} AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
 COPY . .
-COPY --from=web-builder /src/web/out /src/server/webui/dist
 # Keep symbols for auditability; disable build IDs for reproducibility.
-# The version suffix disables the upstream one-click updater.
 RUN CGO_ENABLED=0 go build \
       -trimpath \
       -buildvcs=false \
-      -tags embedui \
-      -ldflags="-buildid= -X main.version=v0.3.32-failsafe.3" \
-      -o /out/artex ./cmd/artex
+      -ldflags="-buildid= -X main.version=v0.1.0-dev" \
+      -o /out/lantern ./cmd/lantern \
+    && CGO_ENABLED=0 go build \
+      -trimpath \
+      -buildvcs=false \
+      -ldflags="-buildid=" \
+      -o /out/lantern-gate ./cmd/lantern-gate
 
 FROM ${PYTHON_IMAGE} AS runtime
 ARG PLAYWRIGHT_MCP_VERSION
@@ -51,12 +45,13 @@ ARG PLAYWRIGHT_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip tzdata binutils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      openssh-client openssl \
     && rm -rf /var/lib/apt/lists/*
 
-# Bring Node 22 in from the pinned builder stage. COPY dereferences the npm/npx
+# Bring Node 22 in from the pinned runtime stage. COPY dereferences the npm/npx
 # symlinks, so recreate them against the copied node_modules tree.
-COPY --from=web-builder /usr/local/bin/node /usr/local/bin/node
-COPY --from=web-builder /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && node --version && npm --version
@@ -89,7 +84,7 @@ RUN set -eux; \
 # Preinstall the api-recon skill's Node runtime from its lockfile (official
 # registry, integrity-checked, no lifecycle scripts) so the agent never has to
 # run `npm install` at runtime. runtime_harvest.js resolves it by the absolute
-# ARTEX_PUPPETEER_PATH below, so a node_modules/ in a scanned workspace cannot
+# LANTERN_PUPPETEER_PATH below, so a node_modules/ in a scanned workspace cannot
 # shadow it.
 COPY skills/api-recon/scripts/package.json skills/api-recon/scripts/package-lock.json skills/api-recon/scripts/.npmrc /opt/api-recon-runtime/
 # jq guard: every resolved URL in the lockfile must be the official registry.
@@ -102,12 +97,15 @@ RUN cd /opt/api-recon-runtime \
     && rm -rf /root/.npm
 
 WORKDIR /app
-COPY --from=go-builder /out/artex /app/artex
+COPY --from=go-builder /out/lantern /app/lantern
+COPY --from=go-builder /out/lantern-gate /app/lantern-gate
 COPY start.sh /app/start.sh
 COPY skills/ /app/skills/
-RUN chmod +x /app/artex /app/start.sh \
+# The JWT key link is relative: Lantern opens it through os.Root, which
+# refuses each absolute link.
+RUN chmod +x /app/lantern /app/lantern-gate /app/start.sh \
     && mkdir -p /app/data /app/keys /app/.playwright \
-    && ln -sfn /app/keys/jwt.key /app/jwt.key \
+    && ln -sfn keys/jwt.key /app/jwt.key \
     && printf '%s\n' '{"browser":{"browserName":"chromium","launchOptions":{"args":["--no-sandbox"]}}}' > /app/.playwright/cli.config.json
 
 # Upstream runs as root; keep that for tool parity. compose adds
@@ -115,7 +113,7 @@ RUN chmod +x /app/artex /app/start.sh \
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PLAYWRIGHT_MCP_EXECUTABLE_PATH=/usr/bin/chromium \
     NODE_PATH=/usr/local/lib/node_modules \
-    ARTEX_PUPPETEER_PATH=/opt/api-recon-runtime/node_modules/puppeteer-core \
+    LANTERN_PUPPETEER_PATH=/opt/api-recon-runtime/node_modules/puppeteer-core \
     TMPDIR=/tmp \
     NORMA_RIPGREP_NO_INSTALL=1 \
     NEXT_TELEMETRY_DISABLED=1

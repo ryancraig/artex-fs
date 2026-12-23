@@ -6,19 +6,18 @@ import (
 	"time"
 )
 
-// InsertSettingIfAbsent is the backstop for auth.password_hash: the caller's GetSetting check may
-// be defeated by a database error, or be overtaken by a concurrent request (bcrypt takes tens of milliseconds), so the "settable
-// only the first time" guarantee must rest on the primary-key constraint, not on an if check in the upper layer.
+// InsertSettingIfAbsent enforces first-write-wins for auth.password_hash via the primary key.
+// Concurrent requests cannot race past the database constraint.
 func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	defer closeDBForTest(d)
 
 	// Use a test-only key; never touch the real auth.password_hash in the dev database.
 	key := fmt.Sprintf("test.insert_if_absent.%d", time.Now().UnixNano())
-	defer func() { _, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, key) }()
+	defer func() { cleanupExec(d, `DELETE FROM settings WHERE key=$1`, key) }()
 
 	inserted, err := d.InsertSettingIfAbsent(key, "first")
 	if err != nil {

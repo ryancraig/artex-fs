@@ -3,12 +3,14 @@ package server
 import (
 	"net/http"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/infrashift/lantern/db"
+	"github.com/infrashift/lantern/internal/assert"
 )
 
-// ---------- P3 agent triggers (custom agents only) ----------
+// Custom agent trigger HTTP handlers.
 
 func (s *Server) pgListTriggers(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
 		return
@@ -18,6 +20,7 @@ func (s *Server) pgListTriggers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(a.Key != "", "agent key must not be empty")
 	writeJSON(w, 200, map[string]any{"triggers": trs})
 }
 
@@ -38,19 +41,21 @@ type triggerReq struct {
 	ToolNames          []string `json:"tool_names"`
 }
 
-// validateTrigger enforces the shared trigger rules for create/update:
-// at least one condition, and on_tool_call requires a non-empty tool set.
+// validateTrigger checks trigger rules for create and update requests.
 func validateTrigger(req *triggerReq) string {
+	assert.That(req != nil, "trigger request must not be nil")
 	if req.IntervalSec == 0 && !req.OnFinding && !req.OnGoalMet && !req.OnTaskTimeout && !req.OnToolCall && !req.OnTaskCreate {
 		return "select at least one trigger condition (schedule / finding reported / goal met / task timeout / tool call / task created)"
 	}
 	if req.OnToolCall && len(req.ToolNames) == 0 {
 		return "a tool-call trigger needs at least one tool selected"
 	}
+	assert.That(req.IntervalSec >= 0, "interval must be non-negative")
 	return ""
 }
 
 func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
 		return
@@ -60,8 +65,8 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req triggerReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TriggerRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if req.IntervalSec < 0 {
@@ -82,10 +87,12 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(tr != nil, "created trigger must not be nil")
 	writeJSON(w, 200, tr)
 }
 
 func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -96,8 +103,8 @@ func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req triggerReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeBody(w, r, defaultAPIMaxBodyBytes, "#TriggerRequest", &req); err != nil {
+		writeErr(w, bodyErrorStatus(err), err.Error())
 		return
 	}
 	if req.IntervalSec < 0 {
@@ -117,10 +124,12 @@ func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(id > 0, "updated trigger id must be positive")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) pgDeleteTrigger(w http.ResponseWriter, r *http.Request) {
+	assert.That(s != nil && w != nil && r != nil, "server, writer, and request must not be nil")
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -134,5 +143,6 @@ func (s *Server) pgDeleteTrigger(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	assert.That(id > 0, "deleted trigger id must be positive")
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }

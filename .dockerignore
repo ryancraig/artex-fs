@@ -5,14 +5,11 @@ data
 quarantine
 screenshots
 docs
-web/node_modules
-web/out
-web/.next
-server/webui/dist
 dist
 *.log
 .env
 .env.safe
 .env.safe.local
 .env.safe.example
-artex
+bin
+.okfw

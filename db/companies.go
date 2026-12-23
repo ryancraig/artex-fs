@@ -1,18 +1,18 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"strings"
 	"unicode/utf8"
-)
 
-// =====================================================================
-// Company entity layer
-// =====================================================================
+	"github.com/infrashift/lantern/internal/assert"
+)
 
 // Company is a row in the companies table.
 type Company struct {
@@ -30,10 +30,18 @@ type CompanyWithScope struct {
 	Scope      []ScopeRule `json:"scope"`
 	AssetCount int         `json:"asset_count"`
 
-	// Auth is filled only by LoadCompanyAuth, for the operator console. The list
-	// methods leave it empty, so nothing built on them (agent tools, the MCP API)
-	// carries credentials by accident. See company_auth.go.
+	// LoadCompanyAuth fills Auth for operator endpoints.
+	// List methods leave it empty so agent tools do not carry credentials.
 	Auth []map[string]any `json:"auth,omitempty"`
+}
+
+// CompanyScopeCreateResult summarizes a created company and its initial scope rules.
+type CompanyScopeCreateResult struct {
+	ID               int64
+	Added            int
+	Skipped          int
+	Invalid          int
+	ValidationErrors []string
 }
 
 // ScopeRule is one company_scope row.
@@ -48,33 +56,28 @@ type ScopeRule struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-// CompanyStore operates on the companies + company_scope tables.
+// CompanyStore operates on the companies and company_scope tables.
 type CompanyStore struct{ db *DB }
 
-var (
-	ErrCompanyNameConflict = errors.New("company name already exists")
-	ErrCompanyNotFound     = errors.New("company not found")
+// Sentinel errors for company store operations.
+const (
+	ErrCompanyNameConflict = sentinelError("company name already exists")
+	ErrCompanyNotFound     = sentinelError("company not found")
 )
 
+// Rune length limits for company scope text values.
 const (
-	// Company scope does not limit the number of rules: scopes entered one IP / domain at a time easily reach thousands of rules, and a cap would only force users
-	// to split them across several companies. The request body size (maxCompanyMutationBodyBytes on the server side) remains the backstop.
-	//
-	// Raw and normalized textual scope payloads are bounded by Unicode rune
-	// count so multi-byte input is treated consistently by the API and DB layer.
 	MaxCompanyScopeRawRunes   = 1024
 	MaxCompanyScopeValueRunes = 1024
 )
 
 // CompanyScopeValidationError identifies a client-correctable scope error.
-// Storage and transaction failures are returned as ordinary errors instead.
 type CompanyScopeValidationError struct{ Message string }
 
+// Error returns the scope error message.
 func (e *CompanyScopeValidationError) Error() string { return e.Message }
 
-// ValidateCompanyScopeInputBounds applies request-wide limits before parsing.
-// Store methods call it again so non-HTTP callers cannot bypass the limits.
-// Only the length of a single rule is constrained; the number of rules is not limited.
+// ValidateCompanyScopeInputBounds enforces per-rule rune limits before parse.
 func ValidateCompanyScopeInputBounds(inputs []ScopeInput) error {
 	for i, input := range inputs {
 		if utf8.RuneCountInString(input.Value) > MaxCompanyScopeRawRunes {
@@ -86,29 +89,29 @@ func ValidateCompanyScopeInputBounds(inputs []ScopeInput) error {
 	return nil
 }
 
-// Scope writes rebuild derived asset ownership globally, so serialize them to
-// ensure the committed attribution always reflects the latest committed rules.
-// This key is reserved for company mutations; 7337741001 is the schema lock and
-// 7337741002 is the cross-package test-suite lock.
+// Advisory lock key for serialized company scope writes.
 const companyScopeMutationLock int64 = 7337741003
 
 // Companies returns the company store.
-func (d *DB) Companies() *CompanyStore { return &CompanyStore{db: d} }
+func (d *DB) Companies() *CompanyStore {
+	assert.That(d != nil, "DB must not be nil")
+	return &CompanyStore{db: d}
+}
 
-// companyNKey normalises a company name: lowercase + trim + collapse whitespace.
 func companyNKey(name string) string {
 	return strings.Join(strings.Fields(strings.ToLower(name)), " ")
 }
 
-// UpsertCompany creates or updates a company by name. Returns the id and whether
-// a new row was created.
+// UpsertCompany creates or updates a company by name.
 func (s *CompanyStore) UpsertCompany(name, logo string) (id int64, created bool, err error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	nkey := companyNKey(name)
 	var logoVal any
 	if logo != "" {
 		logoVal = logo
 	}
-	err = s.db.QueryRow(`
+	err = s.db.queryRowBG(`
 INSERT INTO companies(name, nkey, logo)
 VALUES ($1, $2, $3)
 ON CONFLICT (nkey) DO UPDATE SET
@@ -116,131 +119,169 @@ ON CONFLICT (nkey) DO UPDATE SET
     logo = COALESCE(EXCLUDED.logo, companies.logo),
     updated_at = now()
 RETURNING id, (xmax = 0)`, name, nkey, logoVal).Scan(&id, &created)
-	return
+	return id, created, err
 }
 
-// CreateCompanyWithScope creates a company without updating an existing row.
-// The company, its valid initial scope rules, and derived asset attribution are
-// committed atomically. Invalid inputs retain the legacy partial-validation
-// contract and are reported without preventing valid rules from being stored.
-func (s *CompanyStore) CreateCompanyWithScope(name, logo string, inputs []ScopeInput, reason string) (
-	id int64, added, skipped, invalid int, validationErrors []string, err error,
-) {
-	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
-		return 0, 0, 0, 0, nil, err
-	}
-	rules, invalid, validationErrors := parseScopeInputs(inputs)
-	if err := validateParsedScopeBounds(rules); err != nil {
-		return 0, 0, 0, invalid, validationErrors, err
-	}
-	tx, err := s.db.Begin()
+// CreateCompanyWithScope inserts a company, its valid scope rules, and derived ownership.
+func (s *CompanyStore) CreateCompanyWithScope(name, logo string, inputs []ScopeInput, reason string) (CompanyScopeCreateResult, error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	var out CompanyScopeCreateResult
+	rules, invalid, validationErrors, err := prepareCompanyScopeInputs(inputs)
+	out.Invalid = invalid
+	out.ValidationErrors = validationErrors
 	if err != nil {
-		return 0, 0, 0, invalid, validationErrors, err
+		return out, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
-		return 0, 0, 0, invalid, validationErrors, err
+	tx, err := s.db.beginBG()
+	if err != nil {
+		return out, err
 	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if lockErr := lockCompanyScopeMutation(s.db.reqCtx, tx); lockErr != nil {
+		return out, lockErr
+	}
+	out.ID, err = insertCompanyTx(s.db.reqCtx, tx, name, logo)
+	if err != nil {
+		return out, err
+	}
+	added, skipped, needsRecompute, err := insertScopeRulesTx(s.db.reqCtx, tx, out.ID, rules, reason)
+	if err != nil {
+		return out, err
+	}
+	out.Added = added
+	out.Skipped = skipped
+	if needsRecompute {
+		if recompErr := recomputeAndLogTx(s.db.reqCtx, tx); recompErr != nil {
+			return out, recompErr
+		}
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return out, commitErr
+	}
+	assert.That(out.ID > 0, "created company ID must be positive")
+	return out, nil
+}
 
+func prepareCompanyScopeInputs(inputs []ScopeInput) (rules []ParsedScope, invalid int, validationErrors []string, err error) {
+	if boundErr := ValidateCompanyScopeInputBounds(inputs); boundErr != nil {
+		return nil, 0, nil, boundErr
+	}
+	rules, invalid, validationErrors = parseScopeInputs(inputs)
+	if boundErr := validateParsedScopeBounds(rules); boundErr != nil {
+		return nil, invalid, validationErrors, boundErr
+	}
+	assert.That(len(rules)+invalid == len(inputs), "parsed plus invalid rules must equal input count")
+	return rules, invalid, validationErrors, nil
+}
+
+func insertCompanyTx(ctx context.Context, tx *sql.Tx, name, logo string) (int64, error) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	nkey := companyNKey(name)
 	var logoVal any
 	if logo != "" {
 		logoVal = logo
 	}
-	if err := tx.QueryRow(`
+	var id int64
+	err := tx.QueryRowContext(ctx, `
 INSERT INTO companies(name, nkey, logo)
 VALUES ($1, $2, $3)
 ON CONFLICT (nkey) DO NOTHING
-RETURNING id`, name, nkey, logoVal).Scan(&id); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, 0, 0, invalid, validationErrors, ErrCompanyNameConflict
-		}
-		return 0, 0, 0, invalid, validationErrors, err
-	}
-
-	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, id, rules, reason)
+RETURNING id`, name, nkey, logoVal).Scan(&id)
 	if err != nil {
-		return 0, 0, 0, invalid, validationErrors, err
-	}
-	if needsAttribution {
-		warning, err := recomputeAttributionTx(tx)
-		if err != nil {
-			return 0, 0, 0, invalid, validationErrors, err
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrCompanyNameConflict
 		}
-		logAttributionWarning(warning)
+		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, 0, invalid, validationErrors, err
-	}
-	return id, added, skipped, invalid, validationErrors, nil
+	assert.That(id > 0, "inserted company ID must be positive")
+	return id, nil
 }
 
-// GetCompany returns one company by id (nil if not found).
+func recomputeAndLogTx(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	warning, err := recomputeAttributionTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	logAttributionWarning(warning)
+	return nil
+}
+
+// GetCompany returns one company by ID, or nil when absent.
 func (s *CompanyStore) GetCompany(id int64) (*Company, error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	c := &Company{}
-	err := s.db.QueryRow(`
+	err := s.db.queryRowBG(`
 SELECT id, name, nkey, logo, created_at::text, updated_at::text
 FROM companies WHERE id = $1`, id).Scan(
 		&c.ID, &c.Name, &c.NKey, &c.Logo, &c.CreatedAt, &c.UpdatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return c, err
 }
 
-// GetCompanyByName returns one company by normalized name (nil if not found).
+// GetCompanyByName returns one company by normalized name, or nil when absent.
 func (s *CompanyStore) GetCompanyByName(name string) (*Company, error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	nkey := companyNKey(name)
 	c := &Company{}
-	err := s.db.QueryRow(`
+	err := s.db.queryRowBG(`
 SELECT id, name, nkey, logo, created_at::text, updated_at::text
 FROM companies WHERE nkey = $1`, nkey).Scan(
 		&c.ID, &c.Name, &c.NKey, &c.Logo, &c.CreatedAt, &c.UpdatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return c, err
 }
 
-// UpsertByName creates the company if it doesn't exist, then returns its id.
+// UpsertByName creates the company if absent and returns its ID.
 func (s *CompanyStore) UpsertByName(name string) (int64, error) {
+	assert.That(s != nil, "company store must not be nil")
 	id, _, err := s.UpsertCompany(name, "")
 	return id, err
 }
 
-// DeleteCompany deletes a company and re-evaluates automatic ownership against
-// the remaining companies in the same transaction. Explicitly-owned assets are
-// detached by the FK and may then fall back to a remaining scope match.
+// DeleteCompany deletes a company and recalculates automatic asset ownership.
 func (s *CompanyStore) DeleteCompany(id int64) error {
+	assert.That(s != nil, "company store must not be nil")
 	_, err := s.DeleteCompanyWithAssets(id, false)
 	return err
 }
 
-// DeleteCompanyWithAssets deletes a company and optionally all of its assets in
-// one transaction, then re-evaluates ownership against the remaining companies.
+// DeleteCompanyWithAssets deletes a company and optionally its assets, then recalculates ownership.
 func (s *CompanyStore) DeleteCompanyWithAssets(id int64, deleteAssets bool) (assetsDeleted int64, err error) {
-	tx, err := s.db.Begin()
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	tx, err := s.db.beginBG()
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
-		return 0, err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if lockErr := lockCompanyScopeMutation(s.db.reqCtx, tx); lockErr != nil {
+		return 0, lockErr
 	}
 	if deleteAssets {
-		res, err := tx.Exec(`DELETE FROM assets WHERE company_id = $1`, id)
-		if err != nil {
-			return 0, err
+		res, delErr := s.db.txExec(tx, `DELETE FROM assets WHERE company_id = $1`, id)
+		if delErr != nil {
+			return 0, delErr
 		}
 		assetsDeleted, err = res.RowsAffected()
 		if err != nil {
 			return 0, err
 		}
 	}
-	res, err := tx.Exec(`DELETE FROM companies WHERE id = $1`, id)
+	res, err := s.db.txExec(tx, `DELETE FROM companies WHERE id = $1`, id)
 	if err != nil {
 		return 0, err
 	}
+	assert.That(res != nil, "SQL result must not be nil")
 	deleted, err := res.RowsAffected()
 	if err != nil {
 		return 0, err
@@ -248,22 +289,20 @@ func (s *CompanyStore) DeleteCompanyWithAssets(id int64, deleteAssets bool) (ass
 	if deleted == 0 {
 		return 0, ErrCompanyNotFound
 	}
-	// This path has no per-request warning channel, so the log is the only place
-	// the operator can learn about unparseable ip rows here.
-	warning, err := recomputeAttributionTx(tx)
-	if err != nil {
-		return 0, err
+	if recompErr := recomputeAndLogTx(s.db.reqCtx, tx); recompErr != nil {
+		return 0, recompErr
 	}
-	logAttributionWarning(warning)
-	if err := tx.Commit(); err != nil {
-		return 0, err
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, commitErr
 	}
 	return assetsDeleted, nil
 }
 
-// ListCompanies returns all companies with scope and asset count.
-func (s *CompanyStore) ListCompanies() ([]*CompanyWithScope, error) {
-	rows, err := s.db.Query(`
+// ListCompanies returns all companies with their scope rules and asset counts.
+func (s *CompanyStore) ListCompanies() (out []*CompanyWithScope, err error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	rows, err := s.db.queryBG(`
 SELECT c.id, c.name, c.nkey, c.logo, c.created_at::text, c.updated_at::text,
        COUNT(DISTINCT a.id) AS asset_count
 FROM companies c
@@ -273,22 +312,22 @@ ORDER BY c.name`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []*CompanyWithScope
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	for rows.Next() {
 		cws := &CompanyWithScope{}
-		if err := rows.Scan(&cws.ID, &cws.Name, &cws.NKey, &cws.Logo,
-			&cws.CreatedAt, &cws.UpdatedAt, &cws.AssetCount); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&cws.ID, &cws.Name, &cws.NKey, &cws.Logo,
+			&cws.CreatedAt, &cws.UpdatedAt, &cws.AssetCount); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, cws)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
 	}
-
-	// fetch scope rules for each company
 	for _, cws := range out {
 		cws.Scope, err = s.GetScope(cws.ID)
 		if err != nil {
@@ -298,20 +337,21 @@ ORDER BY c.name`)
 	return out, nil
 }
 
-// ListCompaniesForTask exposes only task-visible ownership and explicitly
-// associated companies. Isolated tasks never receive unrelated company scopes.
-func (s *CompanyStore) ListCompaniesForTask(taskID int64) ([]*CompanyWithScope, error) {
+// ListCompaniesForTask returns companies visible to a task and explicitly linked ones.
+func (s *CompanyStore) ListCompaniesForTask(taskID int64) (out []*CompanyWithScope, err error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
 	if taskID <= 0 {
 		return s.ListCompanies()
 	}
 	var shared bool
-	if err := s.db.QueryRow(`SELECT share_global_assets FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&shared); err != nil {
-		return nil, err
+	if scanErr := s.db.queryRowBG(`SELECT share_global_assets FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&shared); scanErr != nil {
+		return nil, scanErr
 	}
 	if shared {
 		return s.ListCompanies()
 	}
-	rows, err := s.db.Query(`WITH `+directTaskContextCTE+taskAssetVisibilityCTE+`
+	rows, err := s.db.queryBG(`WITH `+directTaskContextCTE+taskAssetVisibilityCTE+`
  SELECT c.id,c.name,c.nkey,c.logo,c.created_at::text,c.updated_at::text,COUNT(a.id),
  EXISTS(SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id WHERE ts.company_id=c.id AND ts.kind='company')
  FROM companies c LEFT JOIN assets a ON a.company_id=c.id AND a.id IN (SELECT id FROM visible_assets)
@@ -320,24 +360,17 @@ func (s *CompanyStore) ListCompaniesForTask(taskID int64) ([]*CompanyWithScope, 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []*CompanyWithScope{}
-	associated := map[int64]bool{}
-	for rows.Next() {
-		c := &CompanyWithScope{Scope: []ScopeRule{}}
-		var explicit bool
-		if err := rows.Scan(&c.ID, &c.Name, &c.NKey, &c.Logo, &c.CreatedAt, &c.UpdatedAt, &c.AssetCount, &explicit); err != nil {
-			return nil, err
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
 		}
-		out = append(out, c)
-		associated[c.ID] = explicit
-	}
-	if err := rows.Err(); err != nil {
+	}()
+	out, linked, err := scanTaskCompanies(rows)
+	if err != nil {
 		return nil, err
 	}
-	// Only explicit company associations grant access to the company's scope.
 	for _, c := range out {
-		if associated[c.ID] {
+		if linked[c.ID] {
 			c.Scope, err = s.GetScope(c.ID)
 			if err != nil {
 				return nil, err
@@ -347,9 +380,32 @@ func (s *CompanyStore) ListCompaniesForTask(taskID int64) ([]*CompanyWithScope, 
 	return out, nil
 }
 
+func scanTaskCompanies(rows *sql.Rows) (out []*CompanyWithScope, linked map[int64]bool, err error) {
+	assert.That(rows != nil, "rows must not be nil")
+	out = []*CompanyWithScope{}
+	linked = map[int64]bool{}
+	for rows.Next() {
+		c := &CompanyWithScope{Scope: []ScopeRule{}}
+		var explicit bool
+		if scanErr := rows.Scan(&c.ID, &c.Name, &c.NKey, &c.Logo, &c.CreatedAt, &c.UpdatedAt, &c.AssetCount, &explicit); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		out = append(out, c)
+		linked[c.ID] = explicit
+	}
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, nil, rowErr
+	}
+	assert.That(len(linked) == len(out), "linked map must match scanned company count")
+	assert.That(out != nil, "result collection must not be nil")
+	return out, linked, nil
+}
+
 // GetScope returns all scope rules for a company.
-func (s *CompanyStore) GetScope(companyID int64) ([]ScopeRule, error) {
-	rows, err := s.db.Query(`
+func (s *CompanyStore) GetScope(companyID int64) (out []ScopeRule, err error) {
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	rows, err := s.db.queryBG(`
 SELECT id, company_id, kind,
        COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), raw, COALESCE(reason,'')
 FROM company_scope
@@ -358,31 +414,40 @@ ORDER BY id`, companyID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make([]ScopeRule, 0)
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = make([]ScopeRule, 0)
 	for rows.Next() {
 		var r ScopeRule
-		if err := rows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Reason); err != nil {
-			return nil, err
+		if scanErr := rows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Reason); scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
 }
 
-// AddScope parses and inserts scope lines for a company, then reattributes assets.
-// Returns counts of added, skipped, and invalid lines.
-func (s *CompanyStore) AddScope(companyID int64, lines []string, reason string) (added, skipped, invalid int, errors []string) {
+// AddScope parses and inserts raw scope lines for a company, then updates asset ownership.
+func (s *CompanyStore) AddScope(companyID int64, lines []string, reason string) (added, skipped, invalid int, errs []string) {
+	assert.That(s != nil, "company store must not be nil")
 	inputs := make([]ScopeInput, 0, len(lines))
 	for _, line := range lines {
 		inputs = append(inputs, ScopeInput{Value: line})
 	}
+	assert.That(len(inputs) == len(lines), "converted scope inputs must match lines")
 	return s.AddScopeInputs(companyID, inputs, reason)
 }
 
-// AddScopeInputs inserts structured scope rules. Empty kinds use the automatic
-// CIDR/IP/ICP/domain/keyword classification used by AddScope.
-func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reason string) (added, skipped, invalid int, errors []string) {
+// AddScopeInputs inserts structured scope rules for a company.
+func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reason string) (added, skipped, invalid int, errs []string) {
+	assert.That(s != nil, "company store must not be nil")
 	added, skipped, invalid, validationErrors, err := s.AddScopeInputsChecked(companyID, inputs, reason)
 	if err != nil {
 		validationErrors = append(validationErrors, err.Error())
@@ -390,50 +455,47 @@ func (s *CompanyStore) AddScopeInputs(companyID int64, inputs []ScopeInput, reas
 	return added, skipped, invalid, validationErrors
 }
 
-// AddScopeInputsChecked inserts structured scope rules while keeping input
-// validation separate from storage and transaction errors.
+// AddScopeInputsChecked inserts structured scope rules and separates input errors from storage errors.
 func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string) (
 	added, skipped, invalid int, validationErrors []string, err error,
 ) {
-	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
-		return 0, 0, 0, nil, err
-	}
-	rules, invalid, errors := parseScopeInputs(inputs)
-	if err := validateParsedScopeBounds(rules); err != nil {
-		return 0, 0, invalid, errors, err
-	}
-	tx, err := s.db.Begin()
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	rules, invalid, validationErrors, err := prepareCompanyScopeInputs(inputs)
 	if err != nil {
-		return 0, 0, invalid, errors, err
+		return 0, 0, invalid, validationErrors, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
-		return 0, 0, invalid, errors, err
+	tx, err := s.db.beginBG()
+	if err != nil {
+		return 0, 0, invalid, validationErrors, err
 	}
-	if err := ensureCompanyExistsTx(tx, companyID); err != nil {
-		return 0, 0, invalid, errors, err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if lockErr := lockCompanyScopeMutation(s.db.reqCtx, tx); lockErr != nil {
+		return 0, 0, invalid, validationErrors, lockErr
+	}
+	if existsErr := ensureCompanyExistsTx(s.db.reqCtx, tx, companyID); existsErr != nil {
+		return 0, 0, invalid, validationErrors, existsErr
 	}
 	if len(rules) == 0 {
-		if err := tx.Commit(); err != nil {
-			return 0, 0, invalid, errors, err
+		if commitErr := tx.Commit(); commitErr != nil {
+			return 0, 0, invalid, validationErrors, commitErr
 		}
-		return 0, 0, invalid, errors, nil
+		return 0, 0, invalid, validationErrors, nil
 	}
-	added, skipped, needsAttribution, err := insertScopeRulesTx(tx, companyID, rules, reason)
+	added, skipped, needsRecompute, err := insertScopeRulesTx(s.db.reqCtx, tx, companyID, rules, reason)
 	if err != nil {
-		return 0, 0, invalid, errors, err
+		return 0, 0, invalid, validationErrors, err
 	}
-	if needsAttribution {
-		warning, err := recomputeAttributionTx(tx)
-		if err != nil {
-			return 0, 0, invalid, errors, fmt.Errorf("failed to recompute company attribution: %w", err)
+	if needsRecompute {
+		if recompErr := recomputeAndLogTx(s.db.reqCtx, tx); recompErr != nil {
+			return 0, 0, invalid, validationErrors, fmt.Errorf("failed to recompute company attribution: %w", recompErr)
 		}
-		logAttributionWarning(warning)
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, invalid, errors, err
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, 0, invalid, validationErrors, commitErr
 	}
-	return added, skipped, invalid, errors, nil
+	return added, skipped, invalid, validationErrors, nil
 }
 
 func parseScopeInputs(inputs []ScopeInput) (rules []ParsedScope, invalid int, validationErrors []string) {
@@ -447,6 +509,7 @@ func parseScopeInputs(inputs []ScopeInput) (rules []ParsedScope, invalid int, va
 		}
 		rules = append(rules, rule)
 	}
+	assert.That(len(rules)+invalid == len(inputs), "parseScopeInputs must account for every input")
 	return rules, invalid, validationErrors
 }
 
@@ -466,9 +529,10 @@ func validateParsedScopeBounds(rules []ParsedScope) error {
 	return nil
 }
 
-func ensureCompanyExistsTx(tx *sql.Tx, companyID int64) error {
+func ensureCompanyExistsTx(ctx context.Context, tx *sql.Tx, companyID int64) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	var exists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM companies WHERE id = $1)`, companyID).Scan(&exists); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM companies WHERE id = $1)`, companyID).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
@@ -477,16 +541,18 @@ func ensureCompanyExistsTx(tx *sql.Tx, companyID int64) error {
 	return nil
 }
 
-func lockCompanyScopeMutation(tx *sql.Tx) error {
-	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
+func lockCompanyScopeMutation(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
 	return err
 }
 
-func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
-	added, skipped int, needsAttribution bool, err error,
+func insertScopeRulesTx(ctx context.Context, tx *sql.Tx, companyID int64, rules []ParsedScope, reason string) (
+	added, skipped int, needsRecompute bool, err error,
 ) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
 	for _, rule := range rules {
-		inserted, insertErr := insertScopeRuleTx(tx, companyID, rule, reason)
+		inserted, insertErr := insertScopeRuleTx(ctx, tx, companyID, rule, reason)
 		if insertErr != nil {
 			return 0, 0, false, insertErr
 		}
@@ -495,30 +561,31 @@ func insertScopeRulesTx(tx *sql.Tx, companyID int64, rules []ParsedScope, reason
 			continue
 		}
 		added++
-		needsAttribution = needsAttribution || rule.Kind != "keyword"
+		needsRecompute = needsRecompute || rule.Kind != "keyword"
 	}
-	return added, skipped, needsAttribution, nil
+	assert.That(added+skipped == len(rules), "added plus skipped rules must equal total rules")
+	return added, skipped, needsRecompute, nil
 }
 
-// insertScopeRuleTx inserts a scope rule. inserted=false means a duplicate was
-// ignored by ON CONFLICT, not an error.
-func insertScopeRuleTx(tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
-	var res interface{ RowsAffected() (int64, error) }
+func insertScopeRuleTx(ctx context.Context, tx *sql.Tx, companyID int64, rule ParsedScope, reason string) (inserted bool, err error) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	assert.That(companyID > 0, "company ID must be positive")
+	var res sql.Result
 	switch rule.Kind {
 	case "domain":
-		res, err = tx.Exec(`
+		res, err = tx.ExecContext(ctx, `
 INSERT INTO company_scope(company_id, kind, domain, raw, reason)
 VALUES ($1, 'domain', $2, $3, $4)
 ON CONFLICT ON CONSTRAINT uq_sv2_domain DO NOTHING`,
 			companyID, rule.Domain, rule.Raw, reason)
 	case "ip", "cidr":
-		res, err = tx.Exec(`
+		res, err = tx.ExecContext(ctx, `
 INSERT INTO company_scope(company_id, kind, net, raw, reason)
 VALUES ($1, $2, $3::cidr, $4, $5)
 ON CONFLICT ON CONSTRAINT uq_sv2_net DO NOTHING`,
 			companyID, rule.Kind, rule.Net, rule.Raw, reason)
 	case "icp", "keyword":
-		res, err = tx.Exec(`
+		res, err = tx.ExecContext(ctx, `
 INSERT INTO company_scope(company_id, kind, value, raw, reason)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING`,
@@ -529,46 +596,61 @@ ON CONFLICT (company_id, kind, value) WHERE kind IN ('icp','keyword') DO NOTHING
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	return n > 0, nil
 }
 
-// RecomputeAttribution rebuilds only scope-derived ownership. Explicit company
-// links are immutable under scope edits. Precedence is domain, IP/CIDR, then
-// normalized exact ICP; keyword rules never attribute assets.
+// RecomputeAttribution rebuilds scope-derived asset ownership while explicit links stay fixed.
 func (s *CompanyStore) RecomputeAttribution() error {
-	tx, err := s.db.Begin()
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	tx, err := s.db.beginBG()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
-		return err
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if lockErr := lockCompanyScopeMutation(s.db.reqCtx, tx); lockErr != nil {
+		return lockErr
 	}
-	warning, err := recomputeAttributionTx(tx)
-	if err != nil {
-		return err
+	if recompErr := recomputeAndLogTx(s.db.reqCtx, tx); recompErr != nil {
+		return recompErr
 	}
-	logAttributionWarning(warning)
 	return tx.Commit()
 }
 
-// recomputeAttributionTx rebuilds scope-derived ownership. It returns a warning
-// for assets whose ip column cannot be parsed: try_inet skips them instead of
-// aborting the statement, so without this they would silently never receive a
-// network-based company. Callers surface the warning and it is always logged.
-func recomputeAttributionTx(tx *sql.Tx) (string, error) {
-	// Only derived rows are cleared. Historical rows migrated without provenance
-	// are marked explicit by schema.sql, which is the non-destructive default.
-	if _, err := tx.Exec(`
-UPDATE assets
-SET company_id = NULL, company_source = 'scope'
-WHERE company_source = 'scope'`); err != nil {
+func recomputeAttributionTx(ctx context.Context, tx *sql.Tx) (string, error) {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	if err := clearScopeOwnedAssetsTx(ctx, tx); err != nil {
 		return "", err
 	}
+	if err := assignDomainOwnedAssetsTx(ctx, tx); err != nil {
+		return "", err
+	}
+	if err := assignNetworkOwnedAssetsTx(ctx, tx); err != nil {
+		return "", err
+	}
+	if err := assignICPOwnedAssetsTx(ctx, tx); err != nil {
+		return "", err
+	}
+	return malformedIPAssetWarning(ctx, tx)
+}
 
-	// Domain-based attribution (root_domain exact match).
-	if _, err := tx.Exec(`
+func clearScopeOwnedAssetsTx(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	_, err := tx.ExecContext(ctx, `
+UPDATE assets
+SET company_id = NULL, company_source = 'scope'
+WHERE company_source = 'scope'`)
+	return err
+}
+
+func assignDomainOwnedAssetsTx(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	_, err := tx.ExecContext(ctx, `
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
@@ -581,12 +663,13 @@ WITH matched AS (
 UPDATE assets a
 SET company_id = matched.company_id, company_source = 'scope'
 FROM matched
-WHERE a.id = matched.asset_id`); err != nil {
-		return "", err
-	}
+WHERE a.id = matched.asset_id`)
+	return err
+}
 
-	// IP/CIDR attribution for still-unowned assets.
-	if _, err := tx.Exec(`
+func assignNetworkOwnedAssetsTx(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	_, err := tx.ExecContext(ctx, `
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
@@ -599,12 +682,13 @@ WITH matched AS (
 UPDATE assets a
 SET company_id = matched.company_id, company_source = 'scope'
 FROM matched
-WHERE a.id = matched.asset_id`); err != nil {
-		return "", err
-	}
+WHERE a.id = matched.asset_id`)
+	return err
+}
 
-	// Exact normalized ICP attribution after domain/network precedence.
-	if _, err := tx.Exec(`
+func assignICPOwnedAssetsTx(ctx context.Context, tx *sql.Tx) error {
+	assert.That(ctx != nil && tx != nil, "context and transaction must not be nil")
+	_, err := tx.ExecContext(ctx, `
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
@@ -613,52 +697,39 @@ WITH matched AS (
         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = cs.value
         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = cs.value
       )
-	WHERE a.company_id IS NULL
+    WHERE a.company_id IS NULL
       AND (COALESCE(a.icp,'') <> '' OR COALESCE(a.app_icp,'') <> '')
     ORDER BY a.id, cs.company_id
 )
 UPDATE assets a
 SET company_id = matched.company_id, company_source = 'scope'
 FROM matched
-WHERE a.id = matched.asset_id`); err != nil {
-		return "", err
-	}
-	return malformedIPAssetWarning(tx)
+WHERE a.id = matched.asset_id`)
+	return err
 }
 
-// malformedIPAssetsSampled bounds how many offending ids one warning names, so a
-// large batch of bad rows stays readable in a toast and in the log.
 const malformedIPAssetsSampled = 5
 
-// logAttributionWarning records a recompute warning in the server log. Every
-// recompute path calls it, so the warning is reported even for triggers with no
-// per-request response (company deletion, scopesentry sync, agent asset writes).
 func logAttributionWarning(warning string) {
 	if warning != "" {
 		log.Printf("[assets] %s", warning)
 	}
 }
 
-// malformedIPAssetQueryer is satisfied by both *sql.Tx and *DB so the warning
-// can be produced inside a recompute transaction or read standalone by the API.
 type malformedIPAssetQueryer interface {
-	Query(query string, args ...any) (*sql.Rows, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-// MalformedIPAssetWarning reports assets with an unparseable ip outside of any
-// mutation, letting the API attach the warning to a scope response without
-// widening the mutation signatures — an unrelated data problem is not one of
-// this request's validation errors.
+// MalformedIPAssetWarning reports assets that have an invalid IP value.
 func (s *CompanyStore) MalformedIPAssetWarning() (string, error) {
-	return malformedIPAssetWarning(s.db)
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil && s.db.reqCtx != nil, "company store DB and context must not be nil")
+	return malformedIPAssetWarning(s.db.reqCtx, s.db)
 }
 
-// malformedIPAssetWarning describes assets whose ip column is not a valid
-// address. They are invisible to network attribution, so the operator has to be
-// told which rows to fix — silently skipping them would look like scope rules
-// that simply do not work.
-func malformedIPAssetWarning(q malformedIPAssetQueryer) (string, error) {
-	rows, err := q.Query(`
+func malformedIPAssetWarning(ctx context.Context, q malformedIPAssetQueryer) (warning string, err error) {
+	assert.That(ctx != nil && q != nil, "context and queryer must not be nil")
+	rows, err := q.QueryContext(ctx, `
 SELECT id, ip, count(*) OVER () AS total
 FROM assets
 WHERE ip IS NOT NULL AND ip <> '' AND try_inet(ip) IS NULL
@@ -668,44 +739,52 @@ LIMIT $1`, malformedIPAssetsSampled)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 	var total int
 	samples := make([]string, 0, malformedIPAssetsSampled)
 	for rows.Next() {
 		var id int64
 		var ip string
-		if err := rows.Scan(&id, &ip, &total); err != nil {
-			return "", err
+		if scanErr := rows.Scan(&id, &ip, &total); scanErr != nil {
+			return "", scanErr
 		}
 		samples = append(samples, fmt.Sprintf("#%d %s", id, ip))
 	}
-	if err := rows.Err(); err != nil {
-		return "", err
+	if rowErr := rows.Err(); rowErr != nil {
+		return "", rowErr
 	}
 	if total == 0 {
 		return "", nil
 	}
-	warning := fmt.Sprintf(
+	warning = fmt.Sprintf(
 		"%d asset(s) have an ip field that is not a valid IP and were skipped for IP/CIDR scope matching (these assets will not be attributed to a company by network-range rules): %s",
 		total, strings.Join(samples, ", "),
 	)
 	if total > len(samples) {
 		warning += fmt.Sprintf(" and others, %d in total", total)
 	}
+	assert.That(warning != "", "malformed IP warning must not be empty when total > 0")
 	return warning, nil
 }
 
-// UpdateScope replaces all scope rules for a company and reattributes.
+// UpdateScope replaces all scope rules for a company and updates asset ownership.
 func (s *CompanyStore) UpdateScope(companyID int64, lines []string, reason string) (added, invalid int, errs []string) {
+	assert.That(s != nil, "company store must not be nil")
 	inputs := make([]ScopeInput, 0, len(lines))
 	for _, line := range lines {
 		inputs = append(inputs, ScopeInput{Value: line})
 	}
+	assert.That(len(inputs) == len(lines), "converted scope inputs must match lines")
 	return s.UpdateScopeInputs(companyID, inputs, reason)
 }
 
-// UpdateScopeInputs replaces all rules with a structured set.
+// UpdateScopeInputs replaces all scope rules for a company with structured rules.
 func (s *CompanyStore) UpdateScopeInputs(companyID int64, inputs []ScopeInput, reason string) (added, invalid int, errs []string) {
+	assert.That(s != nil, "company store must not be nil")
 	added, invalid, validationErrors, err := s.UpdateScopeInputsChecked(companyID, inputs, reason)
 	if err != nil {
 		validationErrors = append(validationErrors, err.Error())
@@ -713,116 +792,148 @@ func (s *CompanyStore) UpdateScopeInputs(companyID int64, inputs []ScopeInput, r
 	return added, invalid, validationErrors
 }
 
-// UpdateScopeInputsChecked replaces all rules while separating validation
-// feedback from storage and transaction failures.
+// UpdateScopeInputsChecked replaces all rules and separates input errors from storage errors.
 func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeInput, reason string) (
 	added, invalid int, validationErrors []string, err error,
 ) {
-	if err := ValidateCompanyScopeInputBounds(inputs); err != nil {
-		return 0, 0, nil, err
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil, "company store DB must not be nil")
+	rules, invalid, validationErrors, err := prepareReplaceScopeInputs(inputs)
+	if err != nil {
+		return 0, invalid, validationErrors, err
 	}
-	rules, invalid, errs := parseScopeInputs(inputs)
+	tx, err := s.db.beginBG()
+	if err != nil {
+		return 0, invalid, validationErrors, err
+	}
+	assert.That(tx != nil, "transaction must not be nil")
+	defer rollbackTx(tx)
+	if lockErr := lockCompanyScopeMutation(s.db.reqCtx, tx); lockErr != nil {
+		return 0, invalid, validationErrors, lockErr
+	}
+	if existsErr := ensureCompanyExistsTx(s.db.reqCtx, tx, companyID); existsErr != nil {
+		return 0, invalid, validationErrors, existsErr
+	}
+	if _, delErr := s.db.txExec(tx, `DELETE FROM company_scope WHERE company_id = $1`, companyID); delErr != nil {
+		return 0, invalid, validationErrors, delErr
+	}
+	added, _, _, err = insertScopeRulesTx(s.db.reqCtx, tx, companyID, rules, reason)
+	if err != nil {
+		return 0, invalid, validationErrors, err
+	}
+	if recompErr := recomputeAndLogTx(s.db.reqCtx, tx); recompErr != nil {
+		return 0, invalid, validationErrors, fmt.Errorf("failed to recompute company attribution: %w", recompErr)
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, invalid, validationErrors, commitErr
+	}
+	return added, invalid, validationErrors, nil
+}
+
+func prepareReplaceScopeInputs(inputs []ScopeInput) (rules []ParsedScope, invalid int, validationErrors []string, err error) {
+	if boundErr := ValidateCompanyScopeInputBounds(inputs); boundErr != nil {
+		return nil, 0, nil, boundErr
+	}
+	rules, invalid, validationErrors = parseScopeInputs(inputs)
 	if invalid > 0 {
-		return 0, invalid, errs, &CompanyScopeValidationError{Message: fmt.Sprintf(
+		return nil, invalid, validationErrors, &CompanyScopeValidationError{Message: fmt.Sprintf(
 			"company scope contains %d invalid rule(s); the existing scope was not overwritten", invalid,
 		)}
 	}
-	if err := validateParsedScopeBounds(rules); err != nil {
-		return 0, invalid, errs, err
+	if boundErr := validateParsedScopeBounds(rules); boundErr != nil {
+		return nil, invalid, validationErrors, boundErr
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, invalid, errs, err
-	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
-		return 0, invalid, errs, err
-	}
-	if err := ensureCompanyExistsTx(tx, companyID); err != nil {
-		return 0, invalid, errs, err
-	}
-	if _, err := tx.Exec(`DELETE FROM company_scope WHERE company_id = $1`, companyID); err != nil {
-		return 0, invalid, errs, err
-	}
-	added, _, _, err = insertScopeRulesTx(tx, companyID, rules, reason)
-	if err != nil {
-		return 0, invalid, errs, err
-	}
-	// Rebuild even for an empty replacement because removing the old rules may
-	// detach scope-derived assets or expose a lower-precedence company match.
-	warning, err := recomputeAttributionTx(tx)
-	if err != nil {
-		return 0, invalid, errs, fmt.Errorf("failed to recompute company attribution: %w", err)
-	}
-	logAttributionWarning(warning)
-	if err := tx.Commit(); err != nil {
-		return 0, invalid, errs, err
-	}
-	return added, invalid, errs, nil
+	assert.That(len(rules) == len(inputs), "valid replacement rules must equal input count")
+	return rules, invalid, validationErrors, nil
 }
 
-// ResolveCompany returns the company_id for a given root_domain and/or ip, or nil
-// if no scope rule matches. Mirrors the attribution logic used at asset insert time.
+// ResolveCompany returns the company ID for a root domain or IP, or nil if unmatched.
 func (s *CompanyStore) ResolveCompany(rootDomain, ipStr string) (*int64, error) {
+	assert.That(s != nil, "company store must not be nil")
 	return s.ResolveCompanyWithICP(rootDomain, ipStr, "")
 }
 
-// ResolveCompanyWithICP mirrors RecomputeAttribution for insert-time ownership.
-// ICP is consulted only after domain and IP/CIDR fail to match.
+// OwnsPrefix reports if the companies own each address of the CIDR range. The
+// narrowest range that contains cidr sets the owner, and no range of a different
+// company can be inside it.
+func (s *CompanyStore) OwnsPrefix(ctx context.Context, cidr string, companyIDs []int64) (bool, error) {
+	assert.That(s != nil && s.db != nil && ctx != nil, "company store and context must not be nil")
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return false, fmt.Errorf("parse CIDR: %w", err)
+	}
+	assert.That(prefix.IsValid(), "parsed prefix must be valid")
+	var owned bool
+	err = s.db.QueryRowContext(ctx, `
+SELECT COALESCE((
+    SELECT company_id = ANY($2) FROM company_scope
+    WHERE kind IN ('ip','cidr') AND net >>= $1::cidr
+    ORDER BY masklen(net) DESC, company_id LIMIT 1), false)
+  AND NOT EXISTS (
+    SELECT 1 FROM company_scope
+    WHERE kind IN ('ip','cidr') AND net << $1::cidr AND NOT company_id = ANY($2))`,
+		prefix.Masked().String(), companyIDs).Scan(&owned)
+	return owned, err
+}
+
+// ResolveCompanyWithICP resolves company ownership by domain, IP or CIDR, then exact ICP.
 func (s *CompanyStore) ResolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {
-	return resolveCompanyWithICP(s.db, rootDomain, ipStr, icp)
+	assert.That(s != nil, "company store must not be nil")
+	assert.That(s.db != nil && s.db.reqCtx != nil, "company store DB and context must not be nil")
+	return resolveCompanyWithICP(s.db.reqCtx, s.db, rootDomain, ipStr, icp)
 }
 
 type companyScopeQueryer interface {
-	QueryRow(query string, args ...any) *sql.Row
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func resolveCompanyWithICP(q companyScopeQueryer, rootDomain, ipStr, icp string) (*int64, error) {
+func resolveCompanyWithICP(ctx context.Context, q companyScopeQueryer, rootDomain, ipStr, icp string) (*int64, error) {
+	assert.That(ctx != nil && q != nil, "context and company scope queryer must not be nil")
 	if rootDomain != "" {
-		var cid int64
-		err := q.QueryRow(`
+		cid, found, err := queryCompanyID(ctx, q, `
 SELECT company_id FROM company_scope
 WHERE kind = 'domain'
   AND domain = $1
 ORDER BY length(domain) DESC, company_id
-LIMIT 1`, rootDomain).Scan(&cid)
-		if err == nil {
-			return &cid, nil
-		}
-		if err != sql.ErrNoRows {
-			return nil, err
+LIMIT 1`, rootDomain)
+		if err != nil || found {
+			return cid, err
 		}
 	}
-	if ipStr != "" {
-		if net.ParseIP(ipStr) != nil {
-			var cid int64
-			err := q.QueryRow(`
+	if ipStr != "" && net.ParseIP(ipStr) != nil {
+		cid, found, err := queryCompanyID(ctx, q, `
 SELECT company_id FROM company_scope
 WHERE kind IN ('ip','cidr')
   AND net >>= $1::inet
 ORDER BY masklen(net) DESC, company_id
-LIMIT 1`, ipStr).Scan(&cid)
-			if err == nil {
-				return &cid, nil
-			}
-			if err != sql.ErrNoRows {
-				return nil, err
-			}
+LIMIT 1`, ipStr)
+		if err != nil || found {
+			return cid, err
 		}
 	}
 	if normalized := NormalizeICP(icp); normalized != "" {
-		var cid int64
-		err := q.QueryRow(`
+		cid, found, err := queryCompanyID(ctx, q, `
 SELECT company_id FROM company_scope
 WHERE kind = 'icp' AND value = $1
 ORDER BY company_id
-LIMIT 1`, normalized).Scan(&cid)
-		if err == nil {
-			return &cid, nil
-		}
-		if err != sql.ErrNoRows {
-			return nil, err
+LIMIT 1`, normalized)
+		if err != nil || found {
+			return cid, err
 		}
 	}
 	return nil, nil
+}
+
+func queryCompanyID(ctx context.Context, q companyScopeQueryer, query, arg string) (companyID *int64, found bool, err error) {
+	assert.That(ctx != nil && q != nil, "context and company scope queryer must not be nil")
+	assert.That(query != "", "SQL query must not be empty")
+	var cid int64
+	err = q.QueryRowContext(ctx, query, arg).Scan(&cid)
+	if err == nil {
+		return &cid, true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	return nil, false, err
 }

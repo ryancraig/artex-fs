@@ -10,21 +10,24 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/infrashift/lantern/internal/assert"
 )
 
+// Rune length limits for task template fields.
 const (
 	MaxTaskTemplateNameRunes = 120
 	MaxTaskTemplateTextRunes = 16000
 )
 
-var (
-	ErrTaskTemplateInvalid      = errors.New("invalid task template")
-	ErrTaskTemplateNameConflict = errors.New("task template name already exists")
-	ErrTaskTemplateNotFound     = errors.New("task template not found")
+// Sentinel errors for task template operations.
+const (
+	ErrTaskTemplateInvalid      = sentinelError("invalid task template")
+	ErrTaskTemplateNameConflict = sentinelError("task template name already exists")
+	ErrTaskTemplateNotFound     = sentinelError("task template not found")
 )
 
-// TaskTemplate is a reusable task preset (description/goal + optional remark,
-// worker count, category, and task-level intercept/allow rules).
+// TaskTemplate is a reusable task preset with default scope and rules.
 type TaskTemplate struct {
 	ID             int64                    `json:"id"`
 	Name           string                   `json:"name"`
@@ -39,7 +42,7 @@ type TaskTemplate struct {
 	UpdatedAt      time.Time                `json:"updated_at"`
 }
 
-// TaskTemplateInput is the create/update payload after normalization.
+// TaskTemplateInput holds fields to create or replace a task template.
 type TaskTemplateInput struct {
 	Name           string
 	Description    string
@@ -50,9 +53,7 @@ type TaskTemplateInput struct {
 	WorkerCount    int
 }
 
-// TaskTemplatePatch changes only fields flagged as set. Name/Description/Goal use
-// non-nil pointers; CategoryID/InterceptRules use explicit Set flags (so a nil
-// CategoryID can mean "clear" when SetCategoryID is true).
+// TaskTemplatePatch holds optional fields for a partial template update.
 type TaskTemplatePatch struct {
 	Name              *string
 	Description       *string
@@ -68,6 +69,7 @@ type TaskTemplatePatch struct {
 const taskTemplateCols = `id, name, nkey, description, goal, COALESCE(remark,''), category_id, intercept_rules, COALESCE(worker_count,0), created_at, updated_at`
 
 func scanTaskTemplate(row interface{ Scan(...any) error }) (TaskTemplate, error) {
+	assert.That(row != nil, "row scanner must not be nil")
 	var t TaskTemplate
 	var rulesRaw []byte
 	if err := row.Scan(&t.ID, &t.Name, &t.NKey, &t.Description, &t.Goal, &t.Remark, &t.CategoryID, &rulesRaw, &t.WorkerCount, &t.CreatedAt, &t.UpdatedAt); err != nil {
@@ -85,8 +87,6 @@ func scanTaskTemplate(row interface{ Scan(...any) error }) (TaskTemplate, error)
 	return t, nil
 }
 
-// marshalTemplateRules serializes a template's rule snapshot to JSONB text,
-// always producing a JSON array (never null).
 func marshalTemplateRules(rules []TaskInterceptRuleInput) ([]byte, error) {
 	if rules == nil {
 		rules = []TaskInterceptRuleInput{}
@@ -94,10 +94,8 @@ func marshalTemplateRules(rules []TaskInterceptRuleInput) ([]byte, error) {
 	return json.Marshal(rules)
 }
 
-// taskTemplateName normalizes display whitespace while preserving the user's case.
 func taskTemplateName(name string) string { return strings.Join(strings.Fields(name), " ") }
 
-// taskTemplateNKey is the case-insensitive identity used by the unique index.
 func taskTemplateNKey(name string) string { return strings.ToLower(taskTemplateName(name)) }
 
 func normalizeTaskTemplateInput(in TaskTemplateInput) (TaskTemplateInput, string, error) {
@@ -119,14 +117,12 @@ func normalizeTaskTemplateInput(in TaskTemplateInput) (TaskTemplateInput, string
 		return in, "", fmt.Errorf("%w: goal exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
 	}
 	in.Remark = strings.TrimSpace(in.Remark)
-	// Keep template remarks within the same shared limit as task remarks so
-	// applying a template cannot produce a rejected create-task payload.
 	if utf8.RuneCountInString(in.Remark) > MaxTaskRemarkRunes {
 		return in, "", fmt.Errorf("%w: remark exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskRemarkRunes)
 	}
 	in.WorkerCount = normalizeWorkerCount(in.WorkerCount)
 	if err := validateWorkerCount(in.WorkerCount); err != nil {
-		return in, "", fmt.Errorf("%w: %v", ErrTaskTemplateInvalid, err)
+		return in, "", fmt.Errorf("%w: %w", ErrTaskTemplateInvalid, err)
 	}
 	return in, taskTemplateNKey(in.Name), nil
 }
@@ -135,38 +131,9 @@ func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *st
 	if patch.Name == nil && patch.Description == nil && patch.Goal == nil && patch.Remark == nil && !patch.SetCategoryID && !patch.SetInterceptRules && patch.WorkerCount == nil {
 		return patch, nil, fmt.Errorf("%w: no fields supplied", ErrTaskTemplateInvalid)
 	}
-	var nkey *string
-	if patch.Name != nil {
-		name := taskTemplateName(*patch.Name)
-		if name == "" {
-			return patch, nil, fmt.Errorf("%w: name is required", ErrTaskTemplateInvalid)
-		}
-		if utf8.RuneCountInString(name) > MaxTaskTemplateNameRunes {
-			return patch, nil, fmt.Errorf("%w: name exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateNameRunes)
-		}
-		key := taskTemplateNKey(name)
-		patch.Name = &name
-		nkey = &key
-	}
-	if patch.Description != nil {
-		description := strings.TrimSpace(*patch.Description)
-		if description == "" {
-			return patch, nil, fmt.Errorf("%w: description is required", ErrTaskTemplateInvalid)
-		}
-		if utf8.RuneCountInString(description) > MaxTaskTemplateTextRunes {
-			return patch, nil, fmt.Errorf("%w: description exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
-		}
-		patch.Description = &description
-	}
-	if patch.Goal != nil {
-		goal := strings.TrimSpace(*patch.Goal)
-		if goal == "" {
-			return patch, nil, fmt.Errorf("%w: goal is required", ErrTaskTemplateInvalid)
-		}
-		if utf8.RuneCountInString(goal) > MaxTaskTemplateTextRunes {
-			return patch, nil, fmt.Errorf("%w: goal exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
-		}
-		patch.Goal = &goal
+	nkey, err := normalizeTemplatePatchText(&patch)
+	if err != nil {
+		return patch, nil, err
 	}
 	if patch.Remark != nil {
 		remark := strings.TrimSpace(*patch.Remark)
@@ -177,12 +144,50 @@ func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *st
 	}
 	if patch.WorkerCount != nil {
 		n := normalizeWorkerCount(*patch.WorkerCount)
-		if err := validateWorkerCount(n); err != nil {
-			return patch, nil, fmt.Errorf("%w: %v", ErrTaskTemplateInvalid, err)
+		if workerErr := validateWorkerCount(n); workerErr != nil {
+			return patch, nil, fmt.Errorf("%w: %w", ErrTaskTemplateInvalid, workerErr)
 		}
 		patch.WorkerCount = &n
 	}
 	return patch, nkey, nil
+}
+
+func normalizeTemplatePatchText(patch *TaskTemplatePatch) (*string, error) {
+	assert.That(patch != nil, "template patch must not be nil")
+	var nkey *string
+	if patch.Name != nil {
+		name := taskTemplateName(*patch.Name)
+		if name == "" {
+			return nil, fmt.Errorf("%w: name is required", ErrTaskTemplateInvalid)
+		}
+		if utf8.RuneCountInString(name) > MaxTaskTemplateNameRunes {
+			return nil, fmt.Errorf("%w: name exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateNameRunes)
+		}
+		key := taskTemplateNKey(name)
+		patch.Name = &name
+		nkey = &key
+	}
+	if patch.Description != nil {
+		description := strings.TrimSpace(*patch.Description)
+		if description == "" {
+			return nil, fmt.Errorf("%w: description is required", ErrTaskTemplateInvalid)
+		}
+		if utf8.RuneCountInString(description) > MaxTaskTemplateTextRunes {
+			return nil, fmt.Errorf("%w: description exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
+		}
+		patch.Description = &description
+	}
+	if patch.Goal != nil {
+		goal := strings.TrimSpace(*patch.Goal)
+		if goal == "" {
+			return nil, fmt.Errorf("%w: goal is required", ErrTaskTemplateInvalid)
+		}
+		if utf8.RuneCountInString(goal) > MaxTaskTemplateTextRunes {
+			return nil, fmt.Errorf("%w: goal exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
+		}
+		patch.Goal = &goal
+	}
+	return nkey, nil
 }
 
 func taskTemplateUniqueViolation(err error) bool {
@@ -190,8 +195,9 @@ func taskTemplateUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
-// CreateTaskTemplate inserts one globally reusable preset.
+// CreateTaskTemplate inserts one reusable task template.
 func (d *DB) CreateTaskTemplate(in TaskTemplateInput) (*TaskTemplate, error) {
+	assert.That(d != nil, "DB must not be nil")
 	in, nkey, err := normalizeTaskTemplateInput(in)
 	if err != nil {
 		return nil, err
@@ -200,12 +206,13 @@ func (d *DB) CreateTaskTemplate(in TaskTemplateInput) (*TaskTemplate, error) {
 	if err != nil {
 		return nil, err
 	}
-	t, err := scanTaskTemplate(d.QueryRow(`
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	t, err := scanTaskTemplate(d.queryRowBG(`
 INSERT INTO task_templates(name, nkey, description, goal, remark, category_id, intercept_rules, worker_count)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 ON CONFLICT (nkey) DO NOTHING
 RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Goal, in.Remark, in.CategoryID, rulesJSON, in.WorkerCount))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskTemplateNameConflict
 	}
 	if err != nil {
@@ -214,28 +221,41 @@ RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Goal, in.Remark,
 	return &t, nil
 }
 
-// ListTaskTemplates returns the most recently maintained templates first.
-func (d *DB) ListTaskTemplates() ([]*TaskTemplate, error) {
-	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates ORDER BY updated_at DESC, id DESC`)
+// ListTaskTemplates returns all templates ordered newest updated first.
+func (d *DB) ListTaskTemplates() (out []*TaskTemplate, err error) {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	rows, err := d.queryBG(`SELECT ` + taskTemplateCols + ` FROM task_templates ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []*TaskTemplate{}
+	assert.That(rows != nil, "SQL rows must not be nil")
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+	out = []*TaskTemplate{}
 	for rows.Next() {
-		t, err := scanTaskTemplate(rows)
-		if err != nil {
-			return nil, err
+		t, scanErr := scanTaskTemplate(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
 		out = append(out, &t)
 	}
-	return out, rows.Err()
+	if rowErr := rows.Err(); rowErr != nil {
+		return nil, rowErr
+	}
+	assert.That(out != nil, "result collection must not be nil")
+	return out, nil
 }
 
-// GetTaskTemplate returns nil when id does not exist.
+// GetTaskTemplate returns one template by ID, or nil when absent.
 func (d *DB) GetTaskTemplate(id int64) (*TaskTemplate, error) {
-	t, err := scanTaskTemplate(d.QueryRow(`SELECT `+taskTemplateCols+` FROM task_templates WHERE id=$1`, id))
-	if err == sql.ErrNoRows {
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	t, err := scanTaskTemplate(d.queryRowBG(`SELECT `+taskTemplateCols+` FROM task_templates WHERE id=$1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -244,8 +264,9 @@ func (d *DB) GetTaskTemplate(id int64) (*TaskTemplate, error) {
 	return &t, nil
 }
 
-// UpdateTaskTemplate replaces the editable fields of one preset.
+// UpdateTaskTemplate replaces the editable fields of one task template.
 func (d *DB) UpdateTaskTemplate(id int64, in TaskTemplateInput) (*TaskTemplate, error) {
+	assert.That(d != nil, "DB must not be nil")
 	in, _, err := normalizeTaskTemplateInput(in)
 	if err != nil {
 		return nil, err
@@ -256,10 +277,9 @@ func (d *DB) UpdateTaskTemplate(id int64, in TaskTemplateInput) (*TaskTemplate, 
 	})
 }
 
-// PatchTaskTemplate atomically changes only the supplied fields. Keeping the
-// merge in one UPDATE prevents concurrent disjoint PATCH requests from losing
-// each other's changes.
+// PatchTaskTemplate updates only the supplied fields of one template atomically.
 func (d *DB) PatchTaskTemplate(id int64, patch TaskTemplatePatch) (*TaskTemplate, error) {
+	assert.That(d != nil, "DB must not be nil")
 	patch, nkey, err := normalizeTaskTemplatePatch(patch)
 	if err != nil {
 		return nil, err
@@ -268,7 +288,8 @@ func (d *DB) PatchTaskTemplate(id int64, patch TaskTemplatePatch) (*TaskTemplate
 	if err != nil {
 		return nil, err
 	}
-	t, err := scanTaskTemplate(d.QueryRow(`UPDATE task_templates
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	t, err := scanTaskTemplate(d.queryRowBG(`UPDATE task_templates
 SET name=CASE WHEN $2 THEN $3::text ELSE name END,
     nkey=CASE WHEN $2 THEN $4::text ELSE nkey END,
     description=CASE WHEN $5 THEN $6::text ELSE description END,
@@ -288,7 +309,7 @@ RETURNING `+taskTemplateCols,
 		patch.SetInterceptRules, rulesJSON,
 		patch.WorkerCount != nil, patch.WorkerCount,
 	))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskTemplateNotFound
 	}
 	if taskTemplateUniqueViolation(err) {
@@ -300,12 +321,15 @@ RETURNING `+taskTemplateCols,
 	return &t, nil
 }
 
-// DeleteTaskTemplate deletes one preset and reports whether it existed.
+// DeleteTaskTemplate deletes one template and reports if it existed.
 func (d *DB) DeleteTaskTemplate(id int64) (bool, error) {
-	result, err := d.Exec(`DELETE FROM task_templates WHERE id=$1`, id)
+	assert.That(d != nil, "DB must not be nil")
+	assert.That(d.DB != nil, "underlying sql.DB must not be nil")
+	result, err := d.execBG(`DELETE FROM task_templates WHERE id=$1`, id)
 	if err != nil {
 		return false, err
 	}
+	assert.That(result != nil, "SQL result must not be nil")
 	n, err := result.RowsAffected()
 	return n > 0, err
 }

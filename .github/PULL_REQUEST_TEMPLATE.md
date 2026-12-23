@@ -1,30 +1,18 @@
 ## Summary
 
-<!-- Describe what this PR changes and why. -->
+<!-- Tell what this change does and why. -->
 
-## Type of Change
+## Checks
 
-- [ ] Bug fix
-- [ ] Performance improvement
-- [ ] New capability / feature
-- [ ] Security hardening
-- [ ] Documentation / OSS maintenance
-- [ ] Upstream sync (requires audit report under `audit/`)
+<!-- Name each check that you did not run. -->
 
-## Verification
+- [ ] `scripts/mk.sh check`
+- [ ] `scripts/mk.sh test` with a test PostgreSQL
+- [ ] `scripts/mk.sh image verify`, when the image or a skill changed
 
-<!-- List the commands and checks you ran locally. -->
+## Rules
 
-- [ ] `go vet ./...`
-- [ ] `go test ./internal/englishguard/...`
-- [ ] Focused Go tests / isolated PostgreSQL suite
-- [ ] Web console build (`npm ci --ignore-scripts && npm run build:static`) — if `web/` changed
-- [ ] `make build && make verify` — if Docker / runtime / skills changed
-
-## Gatekeeper Checklist
-
-- [ ] Preserves ARTEX vulnerability-finding capabilities (no unnecessary guardrails blocking authorized testing)
-- [ ] No prebuilt upstream ARTEX images, unpinned runtime installers, or re-enabled remote self-update
-- [ ] Console remains loopback-bound and CORS never allows credentials
-- [ ] Shipped code, prompts, UI copy, and docs are in English
-- [ ] No local run data, engagement artifacts, credentials, or `.env.safe` files included
+- [ ] The change does not hide Lantern from the owner of a target.
+- [ ] Each new JSON boundary has a closed CUE definition.
+- [ ] Each new dependency has a pinned version.
+- [ ] The change has no data from a pentest of a real system and no secrets.

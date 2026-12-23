@@ -2,7 +2,7 @@
 
 This is the historical audit of the original FailSafe build. Its artifact hashes
 do not describe the later `v0.3.15-failsafe.2` build. The reviewed runtime and
-prompt-cache changes are documented in `docs/reviewed-runtime-validation.md`;
+prompt-cache changes are documented in `audit/reviewed-runtime-validation.md`;
 use the final build's CI output for its binary hash and image ID.
 
 **Date:** 2026-11-10
