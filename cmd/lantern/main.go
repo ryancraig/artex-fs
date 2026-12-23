@@ -165,7 +165,12 @@ func serveRuntime(flags cliFlags, skillDir string, build server.BuildInfo) int {
 	log.Printf("[config] skill directory: %s", skillDir)
 	log.Printf("[config] tool resource limits: %s", toolguard.FromEnv().Summary())
 	srv := server.New(ctx, mgr, skillDir, flags.dataDir, config.BaseDir(), build)
-	defer srv.Close()
+	// Close waits for services that stop when ctx ends. An early return
+	// leaves ctx live, so cancel it first, or the process does not exit.
+	defer func() {
+		shutdown(agent.AbortShutdown)
+		srv.Close()
+	}()
 	server.ScrubStartupSecrets()
 
 	httpSrv, err := buildHTTPServer(flags, srv.Handler())
